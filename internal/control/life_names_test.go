@@ -161,30 +161,11 @@ func nameBefore(vm string) string {
 	return vm
 }
 
-// A data directory written while two datacenters each had a
-// "cluster-01-vm-001" holds those names in life.json. Started on, Activity
-// finds the VMs under the names they have now.
-func TestActivityFindsItsVMsInADataDirectoryWrittenBeforeTheyWereRenamed(t *testing.T) {
-	dir := t.TempDir()
-	clk := &clock{t: monday9}
-	c := newCtlAt(t, twoDatacenters(t), dir, "names-upgrade", clk.now)
-	startActivity(t, c)
-	quiet(t, c)
-	for _, key := range []string{"dc-01/cluster-01", "dc-02/cluster-01"} {
-		for i := 0; i < 3; i++ {
-			doNow(t, c, key, life.Power)
-		}
-	}
-	doNow(t, c, "dc-01/cluster-02", life.Backups)
-	play(c, clk, 3*time.Minute)
-	before, snapshots := offKeys(c), backedUp(c)
-	if len(before) != 6 || len(snapshots) == 0 || c.life.State.Jobs.Backup == nil {
-		t.Fatalf("%d VMs off, %d backed up, backup job %v: too little to test with", len(before), len(snapshots), c.life.State.Jobs.Backup)
-	}
-	c.Close()
-
-	// what the build before the renaming wrote: the same file, the VMs by
-	// the names they had then
+// writtenBefore makes a closed controller's life.json what the build
+// before the renaming wrote: the same file, the VMs by the names they had
+// then. It reports how many names it put back.
+func writtenBefore(t *testing.T, c *Controller) int {
+	t.Helper()
 	path := c.lifePath()
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -210,17 +191,48 @@ func TestActivityFindsItsVMsInADataDirectoryWrittenBeforeTheyWereRenamed(t *test
 	for i := range st.Jobs.Snapshots {
 		st.Jobs.Snapshots[i].VM = old(st.Jobs.Snapshots[i].VM)
 	}
-	for i := range st.Jobs.Backup.Pending {
-		st.Jobs.Backup.Pending[i] = old(st.Jobs.Backup.Pending[i])
+	if job := st.Jobs.Backup; job != nil {
+		for i := range job.Pending {
+			job.Pending[i] = old(job.Pending[i])
+		}
 	}
-	if renamed < len(before)+len(snapshots) {
-		t.Fatalf("only %d names were put back", renamed)
+	for i := range st.Jobs.Crashes {
+		for j := range st.Jobs.Crashes[i].VMs {
+			st.Jobs.Crashes[i].VMs[j] = old(st.Jobs.Crashes[i].VMs[j])
+		}
 	}
 	if b, err = json.Marshal(saved); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	return renamed
+}
+
+// A data directory written while two datacenters each had a
+// "cluster-01-vm-001" holds those names in life.json. Started on, Activity
+// finds the VMs under the names they have now.
+func TestActivityFindsItsVMsInADataDirectoryWrittenBeforeTheyWereRenamed(t *testing.T) {
+	dir := t.TempDir()
+	clk := &clock{t: monday9}
+	c := newCtlAt(t, twoDatacenters(t), dir, "names-upgrade", clk.now)
+	startActivity(t, c)
+	quiet(t, c)
+	for _, key := range []string{"dc-01/cluster-01", "dc-02/cluster-01"} {
+		for i := 0; i < 3; i++ {
+			doNow(t, c, key, life.Power)
+		}
+	}
+	doNow(t, c, "dc-01/cluster-02", life.Backups)
+	play(c, clk, 3*time.Minute)
+	before, snapshots := offKeys(c), backedUp(c)
+	if len(before) != 6 || len(snapshots) == 0 || c.life.State.Jobs.Backup == nil {
+		t.Fatalf("%d VMs off, %d backed up, backup job %v: too little to test with", len(before), len(snapshots), c.life.State.Jobs.Backup)
+	}
+	c.Close()
+	if renamed := writtenBefore(t, c); renamed < len(before)+len(snapshots)+1 {
+		t.Fatalf("only %d names were put back", renamed)
 	}
 
 	clk.add(time.Minute)
@@ -297,10 +309,35 @@ func TestActivityBackupCarriesOnAfterItsVMsAreRenamed(t *testing.T) {
 }
 
 // A host that has crashed when the VMs are renamed still has its VMs
-// restarted on other hosts by HA.
+// restarted on other hosts by HA: when a second datacenter is added, and
+// in a data directory written before the VMs were named for theirs.
 func TestActivityRestartsACrashedHostsVMsAfterTheyAreRenamed(t *testing.T) {
-	clk := &clock{t: monday9}
-	c := newCtlAt(t, lively(t), "", "names-crash", clk.now)
+	t.Run("second datacenter", func(t *testing.T) {
+		clk := &clock{t: monday9}
+		c := newCtlAt(t, lively(t), "", "names-crash", clk.now)
+		crashedHostsVMsAreRestarted(t, clk, c, func() *Controller {
+			secondDatacenter(t, c)
+			return c
+		})
+	})
+	t.Run("data directory", func(t *testing.T) {
+		dir := t.TempDir()
+		clk := &clock{t: monday9}
+		c := newCtlAt(t, twoDatacenters(t), dir, "names-crash", clk.now)
+		crashedHostsVMsAreRestarted(t, clk, c, func() *Controller {
+			c.Close()
+			if writtenBefore(t, c) == 0 {
+				t.Fatal("no name was put back")
+			}
+			return newCtlAt(t, twoDatacenters(t), dir, "names-crash", clk.now)
+		})
+	})
+}
+
+// crashedHostsVMsAreRestarted crashes a host of dc-01/cluster-01, lets
+// rename change the VMs' names, and plays on.
+func crashedHostsVMsAreRestarted(t *testing.T, clk *clock, c *Controller, rename func() *Controller) {
+	t.Helper()
 	startActivity(t, c)
 	quiet(t, c)
 	doNow(t, c, "dc-01/cluster-01", life.Crash)
@@ -318,7 +355,7 @@ func TestActivityRestartsACrashedHostsVMsAfterTheyAreRenamed(t *testing.T) {
 		}
 		return n
 	}
-	secondDatacenter(t, c)
+	c = rename()
 	if got := onHost(); got < vms {
 		t.Fatalf("after the rebuild %d VMs are on the crashed host, before %d", got, vms)
 	}
