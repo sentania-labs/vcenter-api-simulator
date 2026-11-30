@@ -777,8 +777,12 @@ func (s *Simulator) createVM(ctx *simulator.Context, refs *ClusterRefs, vm *topo
 	config := types.VirtualMachineConfigSpec{
 		Name:    vm.Name,
 		GuestId: string(types.VirtualMachineGuestOsIdentifierOtherGuest),
+		// The .vmx keeps the VM's name within its datacenter, as its disk
+		// files do and as a real vCenter leaves a renamed VM's files alone.
+		// vcsim draws the VM's MAC addresses from this path, so they stay
+		// the same too when the VM comes to be named for its datacenter.
 		Files: &types.VirtualMachineFileInfo{
-			VmPathName: fmt.Sprintf("[%s] %s/%s.vmx", cl.Datastore, vm.NamespaceUUID, vm.Name),
+			VmPathName: fmt.Sprintf("[%s] %s/%s.vmx", cl.Datastore, vm.NamespaceUUID, vm.Short),
 		},
 		NumCPUs:  2,
 		MemoryMB: 4096,
