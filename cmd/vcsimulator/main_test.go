@@ -114,7 +114,7 @@ func wrote(t *testing.T, tmp string) string {
 		t.Fatalf("a serving simulator has %d entries in the temporary directory, want its one directory: %v", len(got), got)
 	}
 	dir := filepath.Join(tmp, got[0])
-	if inside := names(t, dir); len(inside) < 2 {
+	if inside := names(t, dir); len(inside) == 0 {
 		t.Fatalf("the simulator wrote nothing to its temporary directory, so this test proves nothing: %v", inside)
 	}
 	return dir
@@ -211,7 +211,7 @@ func TestKilledRunIsCleanedUpByTheNextStart(t *testing.T) {
 		now[name] = true
 	}
 	for _, name := range stale {
-		if now[name] && name != ".lock" {
+		if now[name] {
 			t.Errorf("the next start kept the killed run's %s", name)
 		}
 	}

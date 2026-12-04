@@ -3,6 +3,7 @@
 package scratch
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -81,7 +82,7 @@ func TestOpenEmptiesWhatAKilledRunLeft(t *testing.T) {
 	if next.Path() != path {
 		t.Fatalf("the next start used %s, want the killed run's %s", next.Path(), path)
 	}
-	if got := entries(t, path); len(got) != 1 || got[0] != lockName {
+	if got := entries(t, path); len(got) != 0 {
 		t.Fatalf("the killed run's files were kept: %v", got)
 	}
 	if _, err := os.Stat(bystander); err != nil {
@@ -157,5 +158,106 @@ func TestUse(t *testing.T) {
 	}
 	if os.TempDir() != d.Path() {
 		t.Fatalf("temporary directory is %s, want %s", os.TempDir(), d.Path())
+	}
+}
+
+// Starts that overlap a stop of the same instance never receive the
+// directory the stop is still removing: what each is given stays, with what
+// it wrote there, after the stop has finished.
+func TestOpenDuringCloseGetsADirectoryThatStays(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	data := t.TempDir()
+	for round := 0; round < 30; round++ {
+		old := open(t, data)
+		// enough of a tree that removing it takes a while
+		for i := 0; i < 200; i++ {
+			sub := filepath.Join(old.Path(), fmt.Sprintf("govcsim-%03d", i))
+			if err := os.MkdirAll(sub, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for j := 0; j < 5; j++ {
+				if err := os.WriteFile(filepath.Join(sub, fmt.Sprint(j)), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		closed := make(chan error, 1)
+		go func() { closed <- old.Close() }()
+		// start after start for as long as the stop is running
+		type started struct {
+			dir  *Dir
+			mine string
+		}
+		var starts []started
+		for done := false; !done; {
+			select {
+			case err := <-closed:
+				if err != nil {
+					t.Fatal(err)
+				}
+				done = true
+			default:
+			}
+			next, err := Open(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mine := filepath.Join(next.Path(), "mine")
+			if err := os.WriteFile(mine, nil, 0o600); err != nil {
+				t.Fatalf("round %d: the directory handed out was already going: %v", round, err)
+			}
+			starts = append(starts, started{next, mine})
+		}
+		for _, s := range starts {
+			if _, err := os.Stat(s.mine); err != nil {
+				t.Fatalf("round %d: the stop removed a later start's file: %v", round, err)
+			}
+		}
+		for _, s := range starts {
+			if err := s.dir.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if left := entries(t, tmp); len(left) != 0 {
+			t.Fatalf("round %d: left after all closed: %v", round, left)
+		}
+	}
+}
+
+// The directory a second, overlapping run was given is reclaimed too: when
+// that run is killed, the next start of the instance removes it, while the
+// directory of a run still alive is left alone.
+func TestKilledOverlappingRunIsReclaimed(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	data := t.TempDir()
+	first := open(t, data)
+	killed := open(t, data)
+	alive := open(t, data)
+	for _, d := range []*Dir{first, killed, alive} {
+		if err := os.MkdirAll(filepath.Join(d.Path(), "govcsim-1", "datastore"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a kill: the lock goes with the process, the files stay
+	killed.lock.Close()
+
+	next := open(t, data)
+	if _, err := os.Stat(killed.Path()); !os.IsNotExist(err) {
+		t.Fatalf("the killed overlapping run's directory was not reclaimed: %v", err)
+	}
+	for _, d := range []*Dir{first, alive} {
+		if _, err := os.Stat(filepath.Join(d.Path(), "govcsim-1", "datastore")); err != nil {
+			t.Fatalf("a live run's files were removed: %v", err)
+		}
+	}
+	for _, d := range []*Dir{next, alive, first} {
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if left := entries(t, tmp); len(left) != 0 {
+		t.Fatalf("left after every live run closed: %v", left)
 	}
 }

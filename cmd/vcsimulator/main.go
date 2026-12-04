@@ -33,6 +33,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -62,9 +63,18 @@ func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
 
 func main() {
 	if err := run(); err != nil {
+		if stopping.Load() {
+			// Told to stop while still starting: the signal handler is
+			// removing the temporary files and ends the process. The error
+			// is the inventory build finding them gone, not a failed start.
+			select {}
+		}
 		log.Fatal(err)
 	}
 }
+
+// stopping is set when a stop signal arrives before the simulator serves.
+var stopping atomic.Bool
 
 // run serves until the process is told to stop. It returns instead of
 // exiting so that everything it started is closed, and the temporary files
@@ -203,6 +213,7 @@ func run() error {
 		case <-serving:
 			close(stop)
 		default:
+			stopping.Store(true)
 			tmp.Close()
 			os.Exit(0)
 		}
