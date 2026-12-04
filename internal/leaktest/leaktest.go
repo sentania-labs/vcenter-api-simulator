@@ -28,8 +28,9 @@ import (
 // The directory is named for the package's path within its module, so a
 // checkout in another place finds the same one. A run that is interrupted
 // removes it on the way out; a run that is killed, or that the testing
-// package ends at its timeout, cannot, and leaves that one directory, which
-// the next run of the same package's tests empties.
+// package ends at its timeout, cannot. On unix that leaves one directory,
+// which the next run of the same package's tests empties. Elsewhere there is
+// no lock to tell it from a live run's, so each such run leaves its own.
 func Main(m *testing.M) {
 	os.Exit(run(m.Run))
 }

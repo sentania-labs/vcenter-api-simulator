@@ -124,8 +124,9 @@ inventory. Nothing may be left there:
   `func TestMain(m *testing.M) { leaktest.Main(m) }`
   ([`internal/leaktest`](../internal/leaktest/leaktest.go)). The package's
   tests then fail if one of them leaves anything in the temporary directory,
-  and an interrupted or timed-out run leaves at most one directory, which the
-  next run of that package empties. Close what a test builds with
+  and on unix an interrupted or timed-out run leaves at most one directory,
+  which the next run of that package empties (elsewhere each such run leaves
+  its own). Close what a test builds with
   `t.Cleanup(s.Close)` and write files under `t.TempDir()`.
 
 ### Repeating the Operations check
