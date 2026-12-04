@@ -103,6 +103,26 @@ start to finish: reading each screen once, without opening collapsed sections,
 long scrolling or guessing a value, and able to tell afterwards that it worked.
 Screenshots of the current screens are in [console](console/README.md).
 
+### Temporary files
+
+The simulated vCenter keeps a directory tree per datastore under the
+temporary directory (`TMPDIR`), a few hundred files for the smallest
+inventory. Nothing may be left there:
+
+- The simulator keeps all of it in one directory, `vcsimulator-<id>`, named
+  for its data directory. It removes the directory when it stops (on an
+  error, `SIGINT` or `SIGTERM`, during start-up as well). A killed process
+  leaves that one directory, and the next start on the same data directory
+  empties and reuses it. It never removes anything else from the temporary
+  directory.
+- A test package that builds a simulator has
+  `func TestMain(m *testing.M) { leaktest.Main(m) }`
+  ([`internal/leaktest`](../internal/leaktest/leaktest.go)). The package's
+  tests then fail if one of them leaves anything in the temporary directory,
+  and an interrupted or timed-out run leaves at most one directory, which the
+  next run of that package empties. Close what a test builds with
+  `t.Cleanup(s.Close)` and write files under `t.TempDir()`.
+
 ### Repeating the Operations check
 
 Use a development Operations instance and a credential source its owner
