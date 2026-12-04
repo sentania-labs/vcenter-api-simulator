@@ -111,13 +111,15 @@ inventory. Nothing may be left there:
 
 - The simulator keeps all of it in one directory, `vcsimulator-<id>`, named
   for its data directory. It removes the directory when it stops (on an
-  error, `SIGINT` or `SIGTERM`, during start-up as well). A killed process
-  leaves that one directory, and the next start on the same data directory
-  empties and reuses it. A second simulator started on a data directory that
-  is in use gets a sibling, `vcsimulator-<id>-<random>`; when that one is
-  killed, the next start on the data directory removes it. A directory is
-  only ever removed under a lock that shows its process is gone, and nothing
-  else in the temporary directory is touched.
+  error, `SIGINT` or `SIGTERM`, during start-up as well). On unix, a killed
+  process leaves that one directory, and the next start on the same data
+  directory empties and reuses it. A second simulator started on a data
+  directory that is in use gets a sibling, `vcsimulator-<id>-<random>`; when
+  that one is killed, the next start on the data directory removes it. A
+  directory is only ever removed under a lock that shows its process is gone,
+  and nothing else in the temporary directory is touched. On other platforms
+  there is no such lock: every start gets its own directory, and a killed
+  process leaves it behind for good.
 - A test package that builds a simulator has
   `func TestMain(m *testing.M) { leaktest.Main(m) }`
   ([`internal/leaktest`](../internal/leaktest/leaktest.go)). The package's
