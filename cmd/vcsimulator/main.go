@@ -178,6 +178,11 @@ func run() error {
 		}
 		return nil
 	}
+	// Listen for the signal before the inventory is built: a large one takes
+	// a while, and a stop during the build must clean up too. Once serving,
+	// the signal ends run and its deferred calls close everything.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	// Everything the simulated vCenter writes to temporary storage goes in
 	// one directory named for this instance: removed on the way out, and
 	// emptied here when a killed run left it behind.
@@ -189,11 +194,6 @@ func run() error {
 	if err := tmp.Use(); err != nil {
 		return err
 	}
-	// Listen for the signal before the inventory is built: a large one takes
-	// a while, and a stop during the build must clean up too. Once serving,
-	// the signal ends run and its deferred calls close everything.
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	serving, stop := make(chan struct{}), make(chan struct{})
 	go func() {
 		<-sig

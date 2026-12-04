@@ -25,22 +25,22 @@ import (
 // that belongs to this package's tests, fails the run if a test leaves
 // anything in it, and removes it.
 //
-// The directory is named for the package's source directory. A run that is
-// interrupted removes it on the way out; a run that is killed, or that the
-// testing package ends at its timeout, cannot, and leaves that one
-// directory, which the next run of the same package's tests empties.
+// The directory is named for the package's path within its module, so a
+// checkout in another place finds the same one. A run that is interrupted
+// removes it on the way out; a run that is killed, or that the testing
+// package ends at its timeout, cannot, and leaves that one directory, which
+// the next run of the same package's tests empties.
 func Main(m *testing.M) {
 	os.Exit(run(m.Run))
 }
 
 func run(tests func() int) int {
-	// tests run in their package's source directory
-	wd, err := os.Getwd()
+	name, err := instance()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "leaktest:", err)
 		return 1
 	}
-	dir, err := scratch.Open(filepath.Join(wd, "leaktest"))
+	dir, err := scratch.Open(name)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "leaktest:", err)
 		return 1
@@ -78,4 +78,30 @@ func run(tests func() int) int {
 		code = 1
 	}
 	return code
+}
+
+// instance names the package under test by its path within the module,
+// whichever checkout it runs in. Tests run in their package's source
+// directory.
+func instance() (string, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	root := wd
+	for {
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			break
+		}
+		parent := filepath.Dir(root)
+		if parent == root {
+			return "", fmt.Errorf("no go.mod above %s", wd)
+		}
+		root = parent
+	}
+	rel, err := filepath.Rel(root, wd)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(string(filepath.Separator), "leaktest", rel), nil
 }
