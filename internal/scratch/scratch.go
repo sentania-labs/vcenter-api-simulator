@@ -159,10 +159,10 @@ func (d *Dir) Use() error { return os.Setenv(tempEnv, d.path) }
 // than once and from more than one goroutine.
 func (d *Dir) Close() error {
 	d.once.Do(func() {
-		// removed while the lock is still held, so a process starting now
-		// either sees the lock and keeps away or finds the directory gone
-		// more than once: a vCenter still being built may add a file while
-		// the tree is being removed
+		// Removed while the lock is still held, so a process starting now
+		// either sees the lock and keeps away or finds the directory gone.
+		// Tried more than once: a vCenter still being built may add a file
+		// while the tree is being removed.
 		for attempt := 0; attempt < 3; attempt++ {
 			if d.err = os.RemoveAll(d.path); d.err == nil {
 				break
