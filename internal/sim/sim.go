@@ -171,6 +171,10 @@ func New(opts Options) (*Simulator, error) {
 	content.About = aboutInfo(cat, topo)
 	m := &simulator.Model{ServiceContent: content, RootFolder: vpx.RootFolder}
 	if err := m.Create(); err != nil {
+		if m.Service != nil {
+			// the model made its temporary directory before it failed
+			m.Remove()
+		}
 		return nil, fmt.Errorf("sim: create model: %w", err)
 	}
 	s := &Simulator{Topology: topo, Catalog: cat, model: m, registry: opts.Registry, dcs: map[*topology.Datacenter]*dcRefs{}, hosts: map[*topology.Host]*simulator.HostSystem{}}
