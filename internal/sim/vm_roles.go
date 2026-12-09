@@ -168,10 +168,12 @@ func roleWorkload(role string, n *workloadNode, w *workload, day, drift, cpuScal
 		w.read = int64(20000 + 30000*dayN) // KBps; guest paging, read back as page-ins
 		w.usedCPU = int64(usage * 20000 * float64(n.cpus))
 		w.ready = int64(readyPct * 20000 * float64(n.cpus))
-	case roleRightSized:
+	case scenario.RoleOldSnapshot, roleRightSized:
 		// A load the VM's size fits: CPU about half used on average and up
 		// to 80% at the day's peak, memory 74 to 88% of what it has, so a
 		// capacity tool keeps it as it is. Activity's dials still move it.
+		// An old snapshot's VM has this load too: what to reclaim there is
+		// the snapshot, not the VM's size.
 		usage = min(.95, (.35+.45*dayN*drift)*n.loadCPU) * cpuScale
 		readyPct := .004 + .01*usage
 		w.cpu = int64(float64(n.cpu) * usage)
