@@ -788,8 +788,8 @@ func (s *Simulator) createVM(ctx *simulator.Context, refs *ClusterRefs, vm *topo
 		Files: &types.VirtualMachineFileInfo{
 			VmPathName: fmt.Sprintf("[%s] %s/%s.vmx", cl.Datastore, vm.NamespaceUUID, vm.Short),
 		},
-		NumCPUs:  2,
-		MemoryMB: 4096,
+		NumCPUs:  int32(vm.CPUs),
+		MemoryMB: int64(vm.MemoryMB),
 		Version:  "vmx-21",
 	}
 	var devices object.VirtualDeviceList
@@ -830,7 +830,22 @@ func (s *Simulator) createVM(ctx *simulator.Context, refs *ClusterRefs, vm *topo
 		obj.Summary.Config.Uuid = vm.UUID
 		obj.Summary.Config.InstanceUuid = vm.InstanceUUID
 		shapeVM(obj, cl, vm, s.Env.Now)
+		if vm.Role == scenario.RolePoweredOff {
+			shapeOff(obj)
+		}
+		// vcsim stamps a VM with the moment it made it, which made every VM
+		// look newly provisioned after each start; capacity tools skip new
+		// VMs when they look for idle ones
+		obj.Config.CreateDate = types.NewTime(vm.Created)
 	})
+	role := vm.Role
+	if role == "" && vm.RightSized {
+		role = roleRightSized
+	}
+	setRole(ctx, ref, role)
+	if err := s.takeOldSnapshot(ctx, obj, vm); err != nil {
+		return err
+	}
 	refs.VMs = append(refs.VMs, ref)
 	return nil
 }

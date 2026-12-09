@@ -18,10 +18,12 @@ package topology
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/sentania/vcenter-api-simulator/internal/registry"
 	"github.com/sentania/vcenter-api-simulator/internal/scenario"
@@ -109,6 +111,8 @@ type Cluster struct {
 	Spec        scenario.ClusterSpec // the effective cardinality after defaults, draws and overrides
 	// VMHigh is the highest VM number the cluster has ever used.
 	VMHigh int
+	// VMRoles is the per-VM roles the scenario pins, by VM number.
+	VMRoles map[int]string
 
 	// live, when set, is the VM list as Activity has changed it since the
 	// inventory was built. VMs stays as built; everything that answers a
@@ -330,6 +334,94 @@ type VM struct {
 	Host          int    // index into Cluster.Hosts
 	Disks         []*VDisk
 	snapshot      *atomic.Int64
+	// Role is what the VM shows capacity tools: "" (as built) or one of
+	// scenario.Roles. CPUs and MemoryMB are its configured size.
+	Role     string
+	CPUs     int
+	MemoryMB int
+	// SnapshotAge, OldSnapshotBytes and SnapshotName describe the old
+	// snapshot of a VM with the oldSnapshot role: how long before the
+	// simulator started it was taken, how much space it takes (also recorded
+	// with SetSnapshotBytes, so the storage model counts it) and its name.
+	SnapshotAge      time.Duration
+	OldSnapshotBytes int64
+	SnapshotName     string
+	// RightSized marks a VM without a role in a cluster that gives roles
+	// (vms.rightsizing or vmRoles): it carries a load its size fits, so the
+	// role VMs are the ones capacity tools single out.
+	RightSized bool
+	// Created is when the VM was made, as vCenter reports it. A VM the
+	// builder makes was made long before the simulator started: a fixed day
+	// less a number of days its identity decides, the same on every start.
+	Created time.Time
+}
+
+// createdBefore is the day VMs the builder makes were created before, at
+// most createdSpread days earlier.
+var createdBefore = time.Date(2025, time.January, 1, 9, 0, 0, 0, time.UTC)
+
+const createdSpread = 3 * 365
+
+// VM sizes: every VM is built with 2 vCPUs and 4 GiB, except oversized VMs,
+// which are given far more than their workload uses.
+const (
+	VMCPUs              = 2
+	VMMemoryMB          = 4096
+	OversizedCPUs       = 8
+	OversizedMemoryMB   = 32768
+	roleHashSpace       = 10000
+	snapshotMinGB       = 5
+	snapshotMaxGB       = 40
+	roleHashKind        = "rightsizing-role"
+	snapshotHashKind    = "rightsizing-snapshot"
+	snapshotSizeHashKey = "rightsizing-snapshot-size"
+)
+
+var snapshotNames = []string{"Before patching", "Before application upgrade", "Pre-change backup", "Test snapshot", "Before driver update"}
+
+// assignRole gives a VM its role, size and old snapshot. A VM the cluster
+// pins keeps that role; the others are dealt from the cluster's shares by a
+// hash of the VM's identity, so a VM keeps its role across restarts.
+func assignRole(cl *Cluster, vm *VM, n int) {
+	vm.CPUs, vm.MemoryMB = VMCPUs, VMMemoryMB
+	days := hashNumber(vm.Key, "created") % createdSpread
+	vm.Created = createdBefore.Add(-time.Duration(days)*24*time.Hour - time.Duration(hashNumber(vm.Key, "created-at")%36000)*time.Second)
+	rs := cl.Spec.VMs.Rightsizing
+	if pinned, ok := cl.VMRoles[n]; ok {
+		if pinned != scenario.RoleNormal {
+			vm.Role = pinned
+		}
+	} else if rs != nil {
+		// the hash places the VM on 0..9999; the roles take consecutive
+		// slices of that line in the fixed order of scenario.Roles
+		at := hashNumber(vm.Key, roleHashKind) % roleHashSpace
+		edge := uint64(0)
+		for _, role := range scenario.Roles {
+			edge += uint64(rs.Share(role)) * roleHashSpace / 100
+			if at < edge {
+				vm.Role = role
+				break
+			}
+		}
+	}
+	vm.RightSized = vm.Role == "" && (rs != nil || len(cl.VMRoles) > 0)
+	switch vm.Role {
+	case scenario.RoleOversized:
+		vm.CPUs, vm.MemoryMB = OversizedCPUs, OversizedMemoryMB
+	case scenario.RoleOldSnapshot:
+		age := rs.SnapshotAge()
+		days := age.Min + int(hashNumber(vm.Key, snapshotHashKind)%uint64(age.Max-age.Min+1))
+		vm.SnapshotAge = time.Duration(days) * 24 * time.Hour
+		gb := snapshotMinGB + int64(hashNumber(vm.Key, snapshotSizeHashKey)%(snapshotMaxGB-snapshotMinGB+1))
+		vm.OldSnapshotBytes = gb << 30
+		vm.SetSnapshotBytes(vm.OldSnapshotBytes)
+		vm.SnapshotName = snapshotNames[hashNumber(vm.Key, snapshotHashKind+"-name")%uint64(len(snapshotNames))]
+	}
+}
+
+func hashNumber(key, kind string) uint64 {
+	sum := sha256.Sum256([]byte(key + "|" + kind))
+	return binary.BigEndian.Uint64(sum[:8])
 }
 
 // VDisk is one virtual disk of a VM.
@@ -496,6 +588,7 @@ func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter,
 	// tool that lists clusters or VMs from several datacenters. Only the
 	// name changes; the key and every identity drawn from it do not.
 	cl.Name = cl.StoreName
+	cl.VMRoles = s.VMRoles(key)
 	removed := s.RemovedHosts(key)
 	for hi := 1; hi <= spec.Hosts; hi++ {
 		if removed[hi] {
@@ -669,6 +762,7 @@ func generateVM(r *registry.Registry, cl *Cluster, n int) *VM {
 	vm.UUID = r.UUID("vm-smbios", vm.Serial)
 	vm.InstanceUUID = r.UUID("vm-instance", vm.Serial)
 	vm.NamespaceUUID = r.UUID("vm-namespace", vm.Serial)
+	assignRole(cl, vm, n)
 	// A VMDK path carries the VM name on a real vCenter too
 	// ("[ds] <namespace>/<vm>.vmdk"); the pack joins it to the VM through
 	// backing.fileName, never through the name, so this is the one
