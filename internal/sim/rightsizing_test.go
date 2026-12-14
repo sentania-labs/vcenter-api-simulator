@@ -238,8 +238,9 @@ func TestRightsizingLoadsOverADay(t *testing.T) {
 	}
 }
 
-// Several undersized VMs on a small host never sum above the host's memory
-// at any hour of a day.
+// Several undersized VMs on a small host never push mem.consumed,
+// mem.capacity.usage or host quickStats past the host's 16,000 MiB, while
+// unmet guest demand stays visible through balloon and swap counters.
 func TestUndersizedVMsFitHostMemoryBudget(t *testing.T) {
 	s := workloadFixture()
 	h := s.hosts[0]
@@ -248,28 +249,62 @@ func TestUndersizedVMsFitHostMemoryBudget(t *testing.T) {
 			n.role = scenario.RoleUndersized
 		}
 	}
+	counter := func(name string) types.PerfCounterInfo {
+		return types.PerfCounterInfo{
+			GroupInfo: &types.ElementDescription{Key: "mem"},
+			NameInfo:  &types.ElementDescription{Key: name},
+		}
+	}
+	cConsumed := counter("consumed")
+	cCapUsage := counter("capacity.usage")
+	cBalloon := counter("vmmemctl")
+	cSwapUsed := counter("swapused")
 	start := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
 	for hour := 0; hour < 24; hour++ {
 		at := start.Add(time.Duration(hour) * time.Hour)
 		frame := s.sample("test", at)
-		var sum int64
+		var sum, askedSum int64
 		for ref, w := range frame {
 			if ref.Type != "VirtualMachine" {
 				continue
 			}
 			sum += w.memory
+			asked := vmWorkload("test", s.nodes[ref], at, 1, 1)
+			askedSum += asked.memory
 			if w.activeMemory != w.memory*93/100 {
 				t.Fatalf("%s at %s: active memory %d, want 93%% of %d", ref.Value, at.Format("15:04"), w.activeMemory, w.memory)
 			}
+			if unmet := asked.memory - w.memory; unmet > 0 && w.balloon+w.swapped < unmet {
+				t.Fatalf("%s at %s: unmet demand %d MB lost by cap (balloon %d + swapped %d)",
+					ref.Value, at.Format("15:04"), unmet, w.balloon, w.swapped)
+			}
 		}
-		if sum > frame[h].memCap || frame[h].memory > frame[h].memCap {
-			t.Fatalf("at %s: undersized VMs sum to %d MB (host %d MB) on a %d MB host", at.Format("15:04"), sum, frame[h].memory, frame[h].memCap)
+		hw := frame[h]
+		hn := s.nodes[h]
+		if sum > hw.memCap || hw.memory > hw.memCap {
+			t.Fatalf("at %s: undersized VMs sum to %d MB (host %d MB) on a %d MB host", at.Format("15:04"), sum, hw.memory, hw.memCap)
 		}
-		if sum != frame[h].memory {
-			t.Fatalf("at %s: host memory %d MB does not match VM sum %d MB", at.Format("15:04"), frame[h].memory, sum)
+		if sum != hw.memory || sum == 0 {
+			t.Fatalf("at %s: host memory %d MB, VM sum %d MB", at.Format("15:04"), hw.memory, sum)
 		}
-		if sum == 0 {
-			t.Fatalf("at %s: undersized VMs used no memory", at.Format("15:04"))
+		consumed, ok1 := valueAt(cConsumed, hn, hw)
+		capUsage, ok2 := valueAt(cCapUsage, hn, hw)
+		balloon, ok3 := valueAt(cBalloon, hn, hw)
+		swapUsed, ok4 := valueAt(cSwapUsed, hn, hw)
+		if !ok1 || !ok2 || !ok3 || !ok4 {
+			t.Fatalf("at %s: host memory counter lookup failed (%v %v %v %v)", at.Format("15:04"), ok1, ok2, ok3, ok4)
+		}
+		maxKB := hw.memCap * 1024
+		if consumed > maxKB || capUsage > maxKB {
+			t.Fatalf("at %s: host mem.consumed=%d KB mem.capacity.usage=%d KB exceed %d KB", at.Format("15:04"), consumed, capUsage, maxKB)
+		}
+		qs := quickStatsProperty(types.DynamicProperty{Name: "summary.quickStats", Val: types.HostListSummaryQuickStats{}}, hn, hw, at).Val.(types.HostListSummaryQuickStats)
+		if int64(qs.OverallMemoryUsage) > hw.memCap {
+			t.Fatalf("at %s: host quickStats OverallMemoryUsage=%d MB exceeds %d MB", at.Format("15:04"), qs.OverallMemoryUsage, hw.memCap)
+		}
+		if unmetKB := (askedSum - hw.memory) * 1024; unmetKB > 0 && balloon+swapUsed < unmetKB {
+			t.Fatalf("at %s: host unmet demand %d KB not exposed in mem.vmmemctl (%d KB) + mem.swapused (%d KB)",
+				at.Format("15:04"), unmetKB, balloon, swapUsed)
 		}
 	}
 }

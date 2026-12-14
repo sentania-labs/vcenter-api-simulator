@@ -391,6 +391,12 @@ func contended(w, asked workload, cpuScale, memScale float64) workload {
 	w.cpu = min(w.cpu, int64(float64(asked.cpu+1)*cpuScale))
 	w.memory = min(w.memory, int64(float64(asked.memory+1)*memScale))
 	w.activeMemory = min(w.activeMemory, w.memory)
+	if short := asked.memory - w.memory; short > 0 {
+		// ESXi reclaims what the host cannot back with physical RAM via
+		// ballooning and host swapping so unmet memory demand stays visible.
+		w.balloon = max(w.balloon, short*2/3)
+		w.swapped = max(w.swapped, short-short*2/3)
+	}
 	w.demand = max(w.demand, asked.demand)
 	w.ready += int64(.3 * (1 - cpuScale) * 20000 * float64(w.vcpus))
 	w.wait = max(0, 20000*w.vcpus-w.usedCPU-w.ready)
