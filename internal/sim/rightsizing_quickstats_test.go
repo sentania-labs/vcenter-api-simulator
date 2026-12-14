@@ -186,3 +186,90 @@ func TestRightsizingQuickStatsPerRole(t *testing.T) {
 		})
 	}
 }
+
+// Cluster summary.usageSummary CPU and memory demand follow the live
+// workload model of powered-on VMs (not their configured sizes), so a
+// cluster full of oversized VMs reports low actual demand instead of 100%
+// of their 32 GiB allocation.
+func TestClusterUsageSummaryDemandFollowsLiveWorkload(t *testing.T) {
+	sc := scenario.Phase1("cluster-demand-live")
+	sc.Datacenters[0].Clusters = 2
+	sc.Defaults.Hosts = 3
+	sc.Defaults.VMs.PerHost = scenario.IntPtr(2)
+	sc.Clusters = []scenario.ClusterOverride{
+		{Key: "dc-01/cluster-01", ClusterSpec: scenario.ClusterSpec{VMs: scenario.VMSpec{Rightsizing: &scenario.Rightsizing{Oversized: 100}}}},
+		{Key: "dc-01/cluster-02", ClusterSpec: scenario.ClusterSpec{VMs: scenario.VMSpec{Rightsizing: &scenario.Rightsizing{PoweredOff: 100}}}},
+	}
+	if err := sc.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	e := startTopology(t, topology.Generate(sc, registry.InMemory(sc.Seed)))
+	ctx := context.Background()
+	pc := property.DefaultCollector(e.client)
+
+	// Read oversized cluster via summary, summary.usageSummary, and leaf paths.
+	overRef := e.sim.Clusters[0].Ref
+	var viaSummary mo.ClusterComputeResource
+	if err := pc.RetrieveOne(ctx, overRef, []string{"summary"}, &viaSummary); err != nil {
+		t.Fatal(err)
+	}
+	u1 := viaSummary.Summary.(*types.ClusterComputeResourceSummary).UsageSummary
+
+	readProps := func(ref types.ManagedObjectReference, paths ...string) map[string]any {
+		t.Helper()
+		res, err := methods.RetrievePropertiesEx(ctx, e.client, &types.RetrievePropertiesEx{
+			This: e.client.ServiceContent.PropertyCollector,
+			SpecSet: []types.PropertyFilterSpec{{
+				PropSet:   []types.PropertySpec{{Type: ref.Type, PathSet: paths}},
+				ObjectSet: []types.ObjectSpec{{Obj: ref}},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]any{}
+		for _, obj := range res.Returnval.Objects {
+			for _, p := range obj.PropSet {
+				out[p.Name] = p.Val
+			}
+		}
+		return out
+	}
+	usageProps := readProps(overRef, "summary.usageSummary")
+	u2 := usageProps["summary.usageSummary"].(types.ClusterUsageSummary)
+	leafProps := readProps(overRef, "summary.usageSummary.cpuDemandMhz", "summary.usageSummary.memDemandMB")
+	leafCPU := leafProps["summary.usageSummary.cpuDemandMhz"].(int32)
+	leafMem := leafProps["summary.usageSummary.memDemandMB"].(int32)
+	if u1.CpuDemandMhz != u2.CpuDemandMhz || u1.MemDemandMB != u2.MemDemandMB ||
+		u1.CpuDemandMhz != leafCPU || u1.MemDemandMB != leafMem {
+		t.Fatalf("usageSummary forms disagree: summary=%+v usage=%+v leaf=(%d,%d)", u1, u2, leafCPU, leafMem)
+	}
+	configuredMem := int32(len(e.sim.Clusters[0].Cluster.VMs) * topology.OversizedMemoryMB)
+	if u1.MemDemandMB <= 0 || u1.MemDemandMB >= configuredMem/4 {
+		t.Errorf("oversized cluster MemDemandMB = %d MB (configured %d MB); want live use well under 25%%", u1.MemDemandMB, configuredMem)
+	}
+	// Sum VM quickStats on the oversized cluster and confirm cluster demand matches.
+	var sumCPU, sumMem int32
+	for _, vmRef := range e.sim.Clusters[0].VMs {
+		var vmMo mo.VirtualMachine
+		if err := pc.RetrieveOne(ctx, vmRef, []string{"summary.quickStats"}, &vmMo); err != nil {
+			t.Fatal(err)
+		}
+		sumCPU += vmMo.Summary.QuickStats.OverallCpuDemand
+		sumMem += vmMo.Summary.QuickStats.HostMemoryUsage
+	}
+	if u1.CpuDemandMhz != sumCPU || u1.MemDemandMB != sumMem {
+		t.Errorf("cluster usageSummary demand %d MHz / %d MB != sum of VM quickStats %d MHz / %d MB",
+			u1.CpuDemandMhz, u1.MemDemandMB, sumCPU, sumMem)
+	}
+
+	// Powered-off cluster reports 0 / 0.
+	var offCl mo.ClusterComputeResource
+	if err := pc.RetrieveOne(ctx, e.sim.Clusters[1].Ref, []string{"summary"}, &offCl); err != nil {
+		t.Fatal(err)
+	}
+	uOff := offCl.Summary.(*types.ClusterComputeResourceSummary).UsageSummary
+	if uOff.CpuDemandMhz != 0 || uOff.MemDemandMB != 0 {
+		t.Errorf("powered-off cluster demand = %d MHz / %d MB, want 0 / 0", uOff.CpuDemandMhz, uOff.MemDemandMB)
+	}
+}

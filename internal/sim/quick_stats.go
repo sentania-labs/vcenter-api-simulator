@@ -28,6 +28,11 @@ func quickStatsProperty(prop types.DynamicProperty, n *workloadNode, w workload,
 		q.Uptime = uptime
 		return q
 	}
+	cluster := func(u types.ClusterUsageSummary) types.ClusterUsageSummary {
+		u.CpuDemandMhz = int32(w.demand)
+		u.MemDemandMB = int32(w.memory)
+		return u
+	}
 	switch v := prop.Val.(type) {
 	case types.VirtualMachineSummary:
 		v.QuickStats = vm(v.QuickStats)
@@ -61,6 +66,28 @@ func quickStatsProperty(prop types.DynamicProperty, n *workloadNode, w workload,
 			c := host(*v)
 			prop.Val = &c
 		}
+	case types.ClusterComputeResourceSummary:
+		if v.UsageSummary != nil {
+			u := cluster(*v.UsageSummary)
+			v.UsageSummary = &u
+		}
+		prop.Val = v
+	case *types.ClusterComputeResourceSummary:
+		if v != nil {
+			c := *v
+			if c.UsageSummary != nil {
+				u := cluster(*c.UsageSummary)
+				c.UsageSummary = &u
+			}
+			prop.Val = &c
+		}
+	case types.ClusterUsageSummary:
+		prop.Val = cluster(v)
+	case *types.ClusterUsageSummary:
+		if v != nil {
+			u := cluster(*v)
+			prop.Val = &u
+		}
 	default:
 		if strings.HasPrefix(prop.Name, "summary.quickStats.") {
 			switch strings.TrimPrefix(prop.Name, "summary.quickStats.") {
@@ -78,6 +105,13 @@ func quickStatsProperty(prop types.DynamicProperty, n *workloadNode, w workload,
 				prop.Val = int32(w.swapped)
 			case "uptime", "uptimeSeconds":
 				prop.Val = uptime
+			}
+		} else if strings.HasPrefix(prop.Name, "summary.usageSummary.") {
+			switch strings.TrimPrefix(prop.Name, "summary.usageSummary.") {
+			case "cpuDemandMhz":
+				prop.Val = int32(w.demand)
+			case "memDemandMB":
+				prop.Val = int32(w.memory)
 			}
 		}
 	}

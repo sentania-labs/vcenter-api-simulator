@@ -1180,6 +1180,11 @@ func (l *Life) SetLoad(cluster string, cpu, memory float64) {
 }
 
 func (l *Life) publishLoad(ctx *simulator.Context, refs *ClusterRefs) {
+	if ccr, ok := l.reg.Get(refs.Ref).(*simulator.ClusterComputeResource); ok {
+		ctx.WithLock(ccr, func() {
+			updateLife(ctx, ccr, []types.PropertyChange{{Name: "summary", Val: ccr.Summary}})
+		})
+	}
 	for _, ref := range append(append([]types.ManagedObjectReference(nil), refs.Hosts...), refs.VMs...) {
 		obj := l.reg.Get(ref)
 		switch o := obj.(type) {
