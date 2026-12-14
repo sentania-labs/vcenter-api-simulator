@@ -271,3 +271,33 @@ func TestContentionFollowsUseNotConfiguredSize(t *testing.T) {
 		t.Fatalf("the host was never short: CPU %d, memory %d times", cpuShort, memShort)
 	}
 }
+
+// Under extreme memory contention, ballooning never exceeds ESXi's default
+// 65% ceiling and consumed + balloon + swap never exceeds configured memory.
+func TestContendedBalloonRespectsESXiCeiling(t *testing.T) {
+	s := workloadFixture()
+	h := s.hosts[0]
+	s.nodes[h].memory = 1600 // 12 VMs x 8000 MB on a 1600 MB host (60:1 overcommit)
+	for _, n := range s.nodes {
+		if n.ref.Type == "VirtualMachine" {
+			n.role = "undersized"
+		}
+	}
+	at := time.Date(2026, 11, 16, 14, 0, 0, 0, time.UTC) // peak hour
+	frame := s.sample("test", at)
+	for ref, w := range frame {
+		if ref.Type != "VirtualMachine" {
+			continue
+		}
+		if limit := w.memCap * 65 / 100; w.balloon > limit {
+			t.Fatalf("%s: balloon %d MB exceeds ESXi 65%% ceiling (%d MB of %d MB)", ref.Value, w.balloon, limit, w.memCap)
+		}
+		if w.memory+w.balloon+w.swapped > w.memCap {
+			t.Fatalf("%s: memory %d + balloon %d + swap %d exceeds configured %d MB", ref.Value, w.memory, w.balloon, w.swapped, w.memCap)
+		}
+		asked := vmWorkload("test", s.nodes[ref], at, 1, 1)
+		if w.memory+w.balloon+w.swapped < asked.memory {
+			t.Fatalf("%s: memory %d + balloon %d + swap %d lost unmet demand (asked %d MB)", ref.Value, w.memory, w.balloon, w.swapped, asked.memory)
+		}
+	}
+}
