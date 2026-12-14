@@ -19,6 +19,9 @@ const users = (await import('./users.js')).default;
 const security = (await import('./security.js')).default;
 const faults = (await import('./faults.js')).default;
 const requests = (await import('./requests.js')).default;
+const configModule = await import('./config.js');
+const config = configModule.default;
+const { defaultsCard, rightsizingCard } = await import('./rightsizing.js');
 
 const text = (markup) => String(markup).replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ');
 const clean = (markup, name) => { for (const bad of ['undefined', 'NaN', '[object Object]', 'null']) assert.ok(!text(markup).includes(bad), `${name} shows "${bad}": ${text(markup).slice(0, 400)}`); };
@@ -101,6 +104,8 @@ test('Home says what is running, who is connected and what needs attention', () 
   assert.match(t, /Show the other 1/);
   assert.match(t, /The password you chose for this account in step 2 of setup\. It is not the console password\./);
   assert.ok(!t.includes('Every request is being captured'), 'only the three most serious are shown at first');
+  assert.match(t, /One configuration, changed by the forms or as a YAML document\. Configuration as YAML/);
+  assert.ok(String(out).includes('href="#/config"'));
 
   const fresh = home.screen(['home']).render(ctxOf({ ...homeView, tools: [], attention: [], scheduled: [] }));
   clean(fresh, 'Home, fresh');
@@ -591,4 +596,133 @@ test('Rightsizing shows server validation beside its fields and clears it on rel
     globalThis.fetch = realFetch;
     globalThis.document = realDocument;
   }
+});
+
+test('Configuration as YAML shows each state the mockup has', () => {
+  const doc = '# header\nseed: lab\ndatacenters:\n  - name: dc-01\n    clusters: 2\n';
+  const form = { title: 'Configuration as YAML', intro: 'The whole configuration as one document.', values: { yaml: doc, base: 'abc' }, options: { limit: 1048576 }, crumbs: [['Home', '/home']], mix: true };
+  const screen = config.screen(['config'], {});
+  const ctx = { ...ctxOf(homeView), F: { text: doc, base: doc, print: 'abc', checked: null, from: '' } };
+  const draw = () => { const out = screen.render(ctx, { form }); clean(out, 'Configuration as YAML'); return { out: String(out), t: text(out) }; };
+
+  let { out, t } = draw();
+  assert.match(t, /Home (›|&rsaquo;) Configuration as YAML/);
+  assert.match(t, /The current configuration\./);
+  assert.match(t, /Nothing has changed yet\. Edit the document, or upload a file, and press Validate/);
+  assert.match(t, /Sign-in accounts and the certificate are not in this document\./);
+  assert.match(t, /Tab leaves the editor\./);
+  assert.ok(out.includes('aria-label="The configuration as YAML"') && out.includes('data-keep='));
+  assert.ok(/data-act="yDiscard" disabled/.test(out), 'nothing to discard yet');
+  assert.match(t, /Apply this configuration/);
+  assert.match(t, /When should this happen\? Right away/);
+
+  ctx.F.text = doc.replace('clusters: 2', 'clusters: 3');
+  ({ out, t } = draw());
+  assert.match(t, /Changed, not checked yet\./);
+  assert.match(t, /The document has changed\. Press Validate/);
+  assert.ok(!/data-act="yDiscard" disabled/.test(out));
+
+  ctx.F.checked = { idle: 'Fix the 2 problems listed under the editor, then press Validate again.', extra: { problems: [
+    { line: 2, key: 'seed', msg: 'The seed is lab, and it cannot be changed here.' },
+    { line: 5, key: 'datacenters[dc-01].clusters', msg: 'Must be a whole number, not x.' }] } };
+  ({ out, t } = draw());
+  assert.match(t, /2 problems\. Nothing can be applied until they are fixed\./);
+  assert.match(t, /Line 2, seed The seed is lab, and it cannot be changed here\. Go to line/);
+  assert.match(t, /Line 5, datacenters\[dc-01\]\.clusters/);
+  assert.match(t, /Fix the 2 problems listed under the editor/);
+  assert.ok(out.includes('<b>2</b>') && out.includes('<b>5</b>'), 'the gutter marks the lines');
+
+  ctx.F.checkedText = ctx.F.text;
+  ctx.F.checked = { go: 'Apply and remove…', extra: { valid: true, danger: 1, rebuild: 0 }, sum: [{ t: '**cluster-02 is removed:** its 3 hosts and 3 VMs disappear.' }, { t: 'Anything not listed stays as it is.', note: true }] };
+  ({ out, t } = draw());
+  assert.match(t, /Valid\./);
+  assert.match(t, /This removes inventory\. Hosts, VMs or datastores a tool can see will be deleted\. You will be asked to confirm\./);
+  assert.ok(out.includes('<b>cluster-02 is removed:</b>'));
+  assert.ok(out.includes('lat-btn--danger') && t.includes('Apply and remove…'));
+
+  ctx.F.checked = { idle: 'The document is valid and the same as the current configuration. Nothing would change.', extra: { valid: true } };
+  ({ t } = draw());
+  assert.match(t, /The document is valid and the same as the current configuration\. Nothing would change\./);
+
+  ctx.F.from = 'lab.yaml';
+  ({ t } = draw());
+  assert.match(t, /Loaded from lab\.yaml \. Nothing is applied until you press Apply\./);
+});
+
+test('the rightsizing cards link to the YAML page', () => {
+  const ctx = ctxOf(homeView);
+  const d = { rows: [{ key: 'dc-01/cluster-01', name: 'cluster-01', dc: 'dc-01', vms: 4, followRightsizing: true }], rightsizingDefaults: { idle: 10 }, rightsizingAge: { min: 20, max: 120 } };
+  assert.match(text(defaultsCard(ctx, d)), /Change the defaults Edit as YAML/);
+  const c = { key: 'dc-01/cluster-01', vms: 4, rightsizing: { follow: true, shares: {}, counts: { normal: 4 }, pins: [], age: { min: 20, max: 120 } } };
+  const out = rightsizingCard(ctx, c);
+  assert.match(text(out), /Change rightsizing Edit as YAML/);
+  assert.ok(String(out).includes('href="#/config"'));
+});
+
+test('a late Validate answer does not mark newer text valid or move focus', async () => {
+  const realFetch = globalThis.fetch, realDocument = globalThis.document;
+  const screen = config.screen(['config'], {});
+  const doc = 'seed: lab\n';
+  const ctx = { ...ctxOf(homeView), F: { text: doc, base: doc, print: 'abc', checked: null, from: '' }, rerender() {}, say() {} };
+  let release, focused = 0;
+  globalThis.document = { getElementById: () => ({ focus() { focused++; }, value: '' }), querySelector: () => null };
+  globalThis.fetch = (url, o) => new Promise((resolve) => {
+    const data = { idle: 'The document is valid and the same as the current configuration. Nothing would change.', extra: { valid: true } };
+    release = () => resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) });
+  });
+  try {
+    const pending = screen.actions.yValidate(ctx);
+    // the person types while the answer is on its way
+    screen.input(ctx, { id: 'y-ta', value: doc + 'nonsense: 1\n', dataset: {} });
+    release();
+    await pending;
+    assert.equal(ctx.F.checked, null, 'the old answer marked the new text');
+    assert.equal(focused, 0, 'focus moved for an answer nobody waits for');
+    // a current answer is used and focus goes back to Validate
+    const again = screen.actions.yValidate(ctx);
+    release();
+    await again;
+    assert.equal(ctx.F.checked.extra.valid, true);
+    assert.equal(ctx.F.checkedText, doc + 'nonsense: 1\n');
+    assert.equal(focused, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.document = realDocument;
+  }
+});
+
+test('saying yes to a removal sends the document and time the box was about, confirmed', async () => {
+  const realFetch = globalThis.fetch, realDocument = globalThis.document, realWindow = globalThis.window, sent = [];
+  globalThis.window = { scrollTo() {} };
+  const screen = config.screen(['config'], {});
+  const doc = 'seed: lab\n';
+  const F = { text: doc, base: 'seed: lab\nx: 1\n', print: 'abc', checked: null, from: '', when: 'later', at: '2026-12-14T23:30:00Z' };
+  globalThis.document = { getElementById: () => null, querySelector: () => null };
+  globalThis.fetch = async (url, o) => {
+    const body = JSON.parse(o.body);
+    sent.push([url, body]);
+    const data = url.endsWith('/preview') ? { go: 'Apply and remove…', extra: { valid: true, danger: 1 }, sum: [] }
+      : body.confirmed ? { scheduled: { id: 1, at: body.at } } : { confirm: { title: 'Remove inventory?', ok: 'Remove and apply', body: ['Applying this document deletes things a monitoring tool can see:', '• **The datastore nfs-a is removed.**'] } };
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) };
+  };
+  try {
+    const ctx = { ...ctxOf(homeView), F, rerender() {}, say() {}, reload: async () => {},
+      confirm: async () => { F.text = 'seed: other\n'; F.at = '2026-12-14T23:45:00Z'; return true; } };
+    await screen.actions.yApply(ctx);
+    const runs = sent.filter(([u]) => u === '/api/task/config');
+    assert.equal(runs.length, 2);
+    assert.equal(runs[0][1].confirmed, undefined);
+    assert.equal(runs[1][1].confirmed, true);
+    assert.deepEqual(runs[1][1].params, runs[0][1].params, 'the document in the box is the one sent');
+    assert.equal(runs[1][1].at, '2026-12-14T23:30:00Z');
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.document = realDocument;
+    globalThis.window = realWindow;
+  }
+});
+
+test('a file just over the limit is not said to be the size of the limit', () => {
+  const t = configModule.tooLarge('big.yaml', 1048577, 1048576);
+  assert.match(t, /big\.yaml is 1,048,577 bytes, 1 byte more than this page takes \(1 MiB, 1,048,576 bytes\)/);
 });

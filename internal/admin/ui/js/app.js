@@ -16,9 +16,10 @@ import security from './security.js';
 import activity from './activity.js';
 import faults from './faults.js';
 import requests from './requests.js';
+import config from './config.js';
 
 const TABS = [['home', 'Home'], ['clusters', 'Clusters'], ['storage', 'Storage'], ['versions', 'Versions'], null, ['users', 'Users'], ['security', 'Security'], null, ['activity', 'Activity'], ['faults', 'Slowness and faults'], ['requests', 'Requests']];
-const MODULES = { home, clusters, cluster: clusters, storage, versions, users, security, activity, faults, requests };
+const MODULES = { home, clusters, cluster: clusters, storage, versions, users, security, activity, faults, requests, config };
 // addresses of the console before the redesign still land somewhere sensible
 const OLD = { overview: 'home', topology: 'clusters', telemetry: 'faults', 'api-activity': 'requests', api: 'requests', compat: 'requests/supported', compatibility: 'requests/supported', settings: 'security' };
 
@@ -99,7 +100,7 @@ window.addEventListener('hashchange', navigate);
 window.addEventListener('resize', () => render());
 
 // ---- shell --------------------------------------------------------------------
-const tabOf = (p0) => (p0 === 'cluster' ? 'clusters' : p0);
+const tabOf = (p0) => (p0 === 'cluster' ? 'clusters' : p0 === 'config' ? 'home' : p0);
 function tabBadge(k) {
   const h = ctx.home;
   if (!h) return '';
@@ -187,12 +188,20 @@ function render() {
     const keep = act && act.id && app.contains(act) ? { id: act.id, s: act.selectionStart, e: act.selectionEnd } : null;
     const scrolls = [...app.querySelectorAll('[data-scroll]')].map((e) => [e.dataset.scroll, e.scrollTop]);
     const y = window.scrollY;
+    // an element marked data-keep (an editor) is carried over as it is, with
+    // its text, cursor and undo, while its data-keep value stays the same
+    const kept = [...app.querySelectorAll('[data-keep][id]')];
     app.innerHTML = out;
+    for (const old of kept) {
+      const now = document.getElementById(old.id);
+      if (now && now !== old && now.dataset.keep === old.dataset.keep) { const top = old.scrollTop; now.replaceWith(old); old.scrollTop = top; }
+    }
     for (const [k, top] of scrolls) { const e = app.querySelector(`[data-scroll="${CSS.escape(k)}"]`); if (e) e.scrollTop = top; }
     if (keep) { const el = document.getElementById(keep.id); if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(keep.s, keep.e); } catch (e) { /* not a text box */ } } }
     window.scrollTo(0, scrollTop ? 0 : y);
   }
   scrollTop = false;
+  if (ctx.screen && ctx.screen.after && !(ctx.home && ctx.home.accountNeeded)) ctx.screen.after(ctx);
   const ov = document.getElementById('overlay');
   if (ctx.menu && !current) { ov.hidden = false; ov.innerHTML = String(menu()); } else if (!current) { ov.hidden = true; ov.innerHTML = ''; }
 }
