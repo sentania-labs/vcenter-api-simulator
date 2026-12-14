@@ -236,6 +236,21 @@ such as VCF Operations look for: reclamation (idle VMs, powered-off VMs, old
 snapshots) and rightsizing (oversized and undersized VMs). The shares are
 percentages, a VM has one role, and the shares add up to at most 100.
 
+In the console, open **Clusters** to change **Rightsizing defaults**, or open a
+cluster and choose **Change rightsizing**. **Follow the defaults** inherits the
+shares and snapshot age together. Turning it off creates that cluster's own
+group of settings. Pins always belong to the cluster, and the console offers
+only VMs that currently exist. The form previews the actual role counts before
+you save. Apply right away or schedule the change for later today.
+
+The console writes `defaults.vms.rightsizing`,
+`clusters[].vms.rightsizing` and `clusters[].vmRoles` to the saved scenario
+in `console.json`. The same fields and validation rules apply when loading a
+scenario file. Applied changes survive a restart. A rightsizing change rebuilds
+the simulated vCenter with the same VM identities, so connected tools sign in
+again. Activity skips power and backups for VMs with a role and explains when
+that leaves a cluster with no eligible VMs.
+
 | Role | Configured | What a tool sees |
 |---|---|---|
 | `idle` | 2 vCPU, 4 GiB | CPU usage well under 100 MHz, memory about 12% used, almost no disk or network I/O |
