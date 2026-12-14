@@ -500,8 +500,8 @@ The console's Requests screen shows what your tool asked for that got no answer.
 
 ## Standard vSphere performance
 
-`QueryPerf`, `QueryPerfComposite`, counter discovery and host and VM quickStats
-share one workload model. Six VM groups range from idle to busy, with a daily
+`QueryPerf`, `QueryPerfComposite`, counter discovery, host and VM quickStats and
+cluster `summary.usageSummary` CPU and memory demand share one workload model. Six VM groups range from idle to busy, with a daily
 cycle, a weekly cycle, smooth shorter variation and brief daily peaks of
 contention and latency. Values depend on the telemetry seed, the VM's identity
 and the sample time, with no stored series and no random noise at request time.
@@ -518,7 +518,10 @@ with overcommitted hosts now show higher VM CPU and memory usage than before,
 because overcommit alone no longer scales VMs down while their combined use fits
 the host. When the VMs on a host
 use more CPU or memory than it has, each gets the same share of what it asks
-for, its ready time rises and its demand stays what it asked for. Host values sum their VMs, clusters sum hosts,
+for, its ready time rises and its demand stays what it asked for. What a VM
+asks for in memory but does not get from a memory-short host shows as ballooned
+and swapped memory (two thirds balloon up to ESXi's default 65% ceiling, and
+the rest swap) on every VM of that host, not only rightsizing role VMs. Host values sum their VMs, clusters sum hosts,
 and datacenters sum clusters. Datastore I/O is split among each VM's datastores,
 and unused datastores have zero I/O. Datastore capacity, used and provisioned
 counters use the same space as the datastore summary, vSAN capacity reads and each
@@ -609,13 +612,13 @@ of these roll up to datacenters.
 | `mem.entitlement` | KiB | VirtualMachine | 110% of VM consumed memory, capped at configured VM memory |
 | `mem.overheadMax` | KiB | VirtualMachine | Twice VM overhead (5% of consumed memory) |
 | `mem.overheadTouched` | KiB | VirtualMachine | 60% of VM overhead |
-| `mem.vmmemctltarget` | KiB | VirtualMachine | VM ballooned memory (4% of configured memory for `undersized` VMs, 0 otherwise) |
+| `mem.vmmemctltarget` | KiB | VirtualMachine | VM ballooned memory: at least 4% of configured memory for `undersized` VMs, and two thirds (up to 65% of VM memory) of what a memory-short host cannot back |
 | `mem.zipped` | KiB | VirtualMachine | Always 0 (compression idle) |
 | `mem.zipSaved` | KiB | VirtualMachine | Always 0 (compression idle) |
 | `mem.latency` | % (hundredths) | HostSystem, VirtualMachine | 150 (1.5%) while swapped memory is above 0, otherwise 0 |
 | `mem.activewrite` | KiB | HostSystem, VirtualMachine | One quarter of active memory |
 | `mem.swapin` | KiB | HostSystem, VirtualMachine | Half of swapped memory |
-| `mem.swapout` | KiB | HostSystem, VirtualMachine | Swapped memory (2% of configured memory for `undersized` VMs, summed on host) |
+| `mem.swapout` | KiB | HostSystem, VirtualMachine | Swapped memory: at least 2% of configured memory for `undersized` VMs, and the remainder beyond ballooning of what a memory-short host cannot back (summed on host) |
 | `mem.llSwapInRate` | KiB/s | HostSystem, VirtualMachine | Always 0 (host cache swap idle) |
 | `mem.llSwapOutRate` | KiB/s | HostSystem, VirtualMachine | Always 0 (host cache swap idle) |
 | `mem.llSwapUsed` | KiB | HostSystem, VirtualMachine | Always 0 (host cache swap idle) |

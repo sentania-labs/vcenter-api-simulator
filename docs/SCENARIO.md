@@ -241,23 +241,32 @@ percentages, a VM has one role, and the shares add up to at most 100.
 | `idle` | 2 vCPU, 4 GiB | CPU usage well under 100 MHz, memory about 12% used, almost no disk or network I/O |
 | `poweredOff` | 2 vCPU, 4 GiB | powered off from the start: no boot time, guest not running, zero quick stats and no performance samples |
 | `oversized` | 8 vCPU, 32 GiB | CPU usage and demand 3 to 7%, memory 12 to 18% used |
-| `undersized` | 2 vCPU, 4 GiB | CPU demand from 92% to 125% of the VM's capacity over the day (above 100% as turbo boost and contention allow), usage near full, 8 to 15% ready time; the memory the guest needs fills the VM, with paging, ballooning and swapping |
+| `undersized` | 2 vCPU, 4 GiB | CPU demand from 92% to 125% of the VM's capacity over the day (above 100% as turbo boost and contention allow), usage near full, 8 to 15% ready time; the memory the guest needs fills the VM while the host has room, with paging, ballooning and swapping |
 | `oldSnapshot` | 2 vCPU, 4 GiB | one snapshot (a real snapshot object, tree and files) dated `snapshotAgeDays` back from when the simulator started, its file 5 to 40 GB; the load of a right-sized VM (below), so its size is not what a tool finds to reclaim |
 
 Which VMs get a role is decided by a hash of each VM's identity, never by the
 other VMs, so a VM keeps its role across restarts and when VMs come and go. With
 few VMs the counts are near the shares rather than exact; `vmRoles` on a
-cluster's entry pins single VMs by number (`normal` pins a VM to no role). The
+cluster's entry pins single VMs by number (`normal` pins a VM to no role). Each
+pin must name a VM number from 1 to the cluster's highest VM number; if the
+console removes hosts or lowers VMs per host so a pinned VM goes away, that pin
+is dropped and noted in the change record. The
 roles take consecutive slices of the hash in the order of the table, so changing
-one share can move VMs between that role and the ones below it. In a cluster that gives roles (`rightsizing` or `vmRoles`), a VM without a role
+one share can move VMs between that role and the ones below it. In a cluster that gives roles (`rightsizing`, or `vmRoles` while at least one pin matches a live VM), a VM without a role
 carries a load its size fits: CPU about 50% on average and up to 80% at the day's
-peak, memory 74 to 88% used. So the role VMs are the ones a capacity tool singles
+peak, memory 74 to 88% used. If Activity removes the only pinned VM in a cluster
+with no `rightsizing` shares, the other VMs keep the right-sized load until the
+next rebuild and then return to the usual model. So the role VMs are the ones a capacity tool singles
 out, rather than every lightly loaded VM. Clusters without roles keep the usual
 model. Every VM the builder makes reports a creation date long before the
 simulator started, the same on every start, so a tool never takes it for newly
 provisioned (idle-VM detection skips new VMs); a VM Activity adds is made now. A role does not
 follow Activity's CPU and memory dials, and Activity does not power off, remove
-or back up a VM with a role, so a role lasts while Activity runs. A snapshot's
+or back up a VM with a role, so a role lasts while Activity runs. Each old
+snapshot gets its own reserved identity range in `registry.json`, so its MoRef
+stays stable across restarts even after Activity adds or removes VMs (a data
+directory created with `oldSnapshots` on an earlier build of this branch gets
+new snapshot MoRefs once on first start, with all other identities unchanged). A snapshot's
 age counts from when the simulator starts, so a restart makes it as old as the
 scenario says again.
 
