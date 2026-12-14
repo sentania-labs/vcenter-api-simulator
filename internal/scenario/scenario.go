@@ -533,6 +533,10 @@ func StorageNumber(name string) uint32 {
 
 // Validate checks the file and fills Defaults from the built-in defaults.
 func (s *Scenario) Validate() error {
+	// before anything is made in proportion to what the scenario asks for
+	if err := s.CheckSize(); err != nil {
+		return err
+	}
 	if err := s.validateVersions(); err != nil {
 		return err
 	}
