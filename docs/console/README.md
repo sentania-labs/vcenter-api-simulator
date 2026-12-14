@@ -21,7 +21,24 @@ or VCF Operations was involved.
 | Make requests slow or fail | [Slowness and faults](33-slowness-and-faults.png), [set one up](34-set-up-a-fault.png) |
 | See what a tool asks for, and report what got no answer | [Requests](36-requests.png), [one request](37-request-details.png) |
 | Make the environment change by itself | [Activity, not started](51a-activity-before-start.png), [starting asks first](51b-activity-start-asks-first.png), [running](51-activity.png), [one cluster's dials](52-activity-one-cluster.png), ["Do it now" asks first](52b-activity-do-it-now-asks-first.png), [an exact number](53-activity-exact-number.png), [what has happened](55-what-has-happened.png), [Home with Activity](56-home-with-activity.png) |
+| Change the whole configuration as one document | Configuration as YAML (below) |
 | Dark theme and phone | [Home, dark](42-home-dark.png), [Activity, dark](59-activity-dark.png), [Home on a phone](45-phone-home.png), [the menu](46-phone-menu.png), [Activity on a phone](57-phone-activity.png) |
+
+## Configuration as YAML
+
+Home's **What it contains** card links to **Configuration as YAML**: the
+whole configuration as one document, in the [scenario file
+format](../SCENARIO.md#the-configuration-as-one-document). The forms change
+this same document. Edit it in the page, or **Upload a file…**, then press
+**Validate**. Problems are listed under the editor with their line, and
+**Go to line** selects that line. **What will happen** lists what applying it
+would add, remove and change, whether objects are made again, and whether
+tools have to sign in again. A document that removes inventory turns the
+button into **Apply and remove…** and asks once, before it is applied or
+scheduled; a scheduled one then runs at its time. **Download** saves the
+editor's text as `vcsim-config.yaml`.
+Tab leaves the editor. Sign-in accounts and the certificate are not in the
+document.
 
 ## Rightsizing
 
