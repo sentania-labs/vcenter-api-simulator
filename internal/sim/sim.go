@@ -883,10 +883,8 @@ func (s *Simulator) createVM(ctx *simulator.Context, refs *ClusterRefs, vm *topo
 		return err
 	}
 	devices = append(devices, scsi)
-	for _, d := range vm.Disks {
-		disk := devices.CreateDisk(scsi.(types.BaseVirtualController), refs.Datastore, fmt.Sprintf("[%s] %s", cl.Datastore, d.Path))
-		disk.CapacityInKB = d.CapacityKB
-		devices = append(devices, disk)
+	if devices, err = attachDisks(devices, scsi.(types.BaseVirtualController), refs.Datastore, cl.Datastore, vm.Disks); err != nil {
+		return fmt.Errorf("sim: create %s: %w", vm.Name, err)
 	}
 	pg := dc.pgs["pg-vm"]
 	backing := &types.VirtualEthernetCardDistributedVirtualPortBackingInfo{
@@ -1313,4 +1311,20 @@ func invalidLogin(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 	w.WriteHeader(http.StatusInternalServerError)
 	fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><soapenv:Fault><faultcode>ServerFaultCode</faultcode><faultstring>Login failure</faultstring><detail><InvalidLoginFault xmlns="urn:vim25" xsi:type="InvalidLogin"></InvalidLoginFault></detail></soapenv:Fault></soapenv:Body></soapenv:Envelope>`)
+}
+
+// attachDisks adds a VM's disks to its SCSI controller. A controller has
+// scenario.MaxDisksPerVM free units; past that the device list has none
+// left (unit -1), and the next disk would index outside it, so that is an
+// error, not a panic.
+func attachDisks(devices object.VirtualDeviceList, scsi types.BaseVirtualController, ds types.ManagedObjectReference, store string, disks []*topology.VDisk) (object.VirtualDeviceList, error) {
+	for _, d := range disks {
+		disk := devices.CreateDisk(scsi, ds, fmt.Sprintf("[%s] %s", store, d.Path))
+		if disk.UnitNumber == nil || *disk.UnitNumber < 0 {
+			return devices, fmt.Errorf("a VM's SCSI controller takes at most %d disks, and this VM has %d", scenario.MaxDisksPerVM, len(disks))
+		}
+		disk.CapacityInKB = d.CapacityKB
+		devices = append(devices, disk)
+	}
+	return devices, nil
 }
