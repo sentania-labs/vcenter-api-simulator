@@ -723,6 +723,16 @@ func (l *Life) counts(ctx *simulator.Context, refs *ClusterRefs) {
 		if !ok || sum.UsageSummary == nil {
 			return
 		}
+		var cpuDemand, memDemand int32
+		for name, lv := range l.vms[key] {
+			if l.off[key][name] {
+				continue
+			}
+			cpuDemand += int32(lv.vm.CPUs) * 450
+			memDemand += int32(lv.vm.MemoryMB)
+		}
+		sum.UsageSummary.CpuDemandMhz = cpuDemand
+		sum.UsageSummary.MemDemandMB = memDemand
 		sum.UsageSummary.TotalVmCount = int32(len(l.vms[key]))
 		sum.UsageSummary.PoweredOffVmCount = int32(len(l.off[key]))
 		sum.NumVmsPerDrsScoreBucket = []int32{0, 0, 0, 0, int32(len(l.vms[key]) - len(l.off[key]))}

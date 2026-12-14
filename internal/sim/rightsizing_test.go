@@ -297,3 +297,38 @@ func TestActivityAddedVMIsNew(t *testing.T) {
 	}
 	t.Fatalf("added VM %s not found", name)
 }
+
+// Cluster summary demand uses powered-on VMs' real configured sizes and
+// skips powered-off VMs, both at build and after Activity changes power.
+func TestClusterSummaryDemandFollowsConfiguredSizesAndPower(t *testing.T) {
+	s := rightsizingSim(t)
+	l := s.Life()
+	for _, refs := range s.Clusters {
+		var wantCPU, wantMem int32
+		for _, vm := range refs.Cluster.VMs {
+			if vm.Role == scenario.RolePoweredOff {
+				continue
+			}
+			wantCPU += int32(vm.CPUs) * 450
+			wantMem += int32(vm.MemoryMB)
+		}
+		sum := l.reg.Get(refs.Ref).(*simulator.ClusterComputeResource).Summary.(*types.ClusterComputeResourceSummary)
+		if sum.UsageSummary.CpuDemandMhz != wantCPU || sum.UsageSummary.MemDemandMB != wantMem {
+			t.Errorf("%s: summary demand %d MHz / %d MB, want %d MHz / %d MB",
+				refs.Cluster.Key, sum.UsageSummary.CpuDemandMhz, sum.UsageSummary.MemDemandMB, wantCPU, wantMem)
+		}
+	}
+
+	refs := s.Clusters[0]
+	before := *l.reg.Get(refs.Ref).(*simulator.ClusterComputeResource).Summary.(*types.ClusterComputeResourceSummary).UsageSummary
+	name := l.PowerOff(refs.Cluster.Key, 1)
+	if name == "" {
+		t.Fatal("expected Activity to power off a VM")
+	}
+	vm := l.vms[refs.Cluster.Key][name].vm
+	after := *l.reg.Get(refs.Ref).(*simulator.ClusterComputeResource).Summary.(*types.ClusterComputeResourceSummary).UsageSummary
+	if after.CpuDemandMhz != before.CpuDemandMhz-int32(vm.CPUs)*450 || after.MemDemandMB != before.MemDemandMB-int32(vm.MemoryMB) {
+		t.Errorf("after powering off %s (%d vCPU, %d MB): demand %d MHz / %d MB, was %d MHz / %d MB",
+			name, vm.CPUs, vm.MemoryMB, after.CpuDemandMhz, after.MemDemandMB, before.CpuDemandMhz, before.MemDemandMB)
+	}
+}

@@ -227,16 +227,19 @@ func shapeClusterSummary(obj *simulator.ClusterComputeResource, cl *topology.Clu
 	sum.CurrentFailoverLevel = 1
 	sum.AdmissionControlInfo = &types.ClusterFailoverResourcesAdmissionControlInfo{CurrentCpuFailoverResourcesPercent: 95, CurrentMemoryFailoverResourcesPercent: 90}
 	sum.DrsScore = 97
-	off := int32(0)
+	var off, cpuDemand, memDemand int32
 	for _, vm := range cl.VMs {
 		if vm.Role == scenario.RolePoweredOff {
 			off++
+			continue
 		}
+		cpuDemand += int32(vm.CPUs) * 450
+		memDemand += int32(vm.MemoryMB)
 	}
 	sum.NumVmsPerDrsScoreBucket = []int32{0, 0, 0, 0, int32(len(cl.VMs)) - off}
 	sum.UsageSummary = &types.ClusterUsageSummary{
 		TotalCpuCapacityMhz: sum.EffectiveCpu, TotalMemCapacityMB: int32(sum.EffectiveMemory),
-		CpuDemandMhz: int32(len(cl.VMs)) * 900, MemDemandMB: int32(len(cl.VMs)) * 4096,
+		CpuDemandMhz: cpuDemand, MemDemandMB: memDemand,
 		TotalVmCount: int32(len(cl.VMs)), PoweredOffVmCount: off,
 	}
 	sum.ClusterMaintenanceModeStatus = "notInMaintenanceMode"
