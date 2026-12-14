@@ -752,3 +752,18 @@ test('the page polls, and an unedited editor follows the configuration when it c
     globalThis.fetch = realFetch;
   }
 });
+
+test('a document that starts with a blank line is put in the editor as it is', () => {
+  const realDocument = globalThis.document;
+  const screen = config.screen(['config'], {});
+  const text = '\nseed: lab\nspeed: 1\n';
+  // what parsing <textarea>${text}</textarea> leaves: the first newline is gone
+  const ta = { id: 'y-ta', value: text.slice(1), scrollTop: 0 };
+  globalThis.document = { getElementById: (id) => (id === 'y-ta' ? ta : null) };
+  try {
+    screen.after({ F: { text } });
+    assert.equal(ta.value, text);
+  } finally {
+    globalThis.document = realDocument;
+  }
+});

@@ -128,7 +128,14 @@ const screen = {
       <section class="lat-card m-sum"><h2>What will happen</h2><div id="sum">${summary(F)}</div>${whenBox(ctx, F, form)}
         <div class="m-go" id="gowrap">${goButtons(F)}</div></section></form></div>`;
   },
-  after() { sync(); },
+  // HTML drops a textarea's first newline, so a document that starts with a
+  // blank line would sit one line off its gutter and its problems: the text
+  // is set through the element itself
+  after(ctx) {
+    const t = typeof document !== 'undefined' && document.getElementById ? document.getElementById('y-ta') : null;
+    if (t && ctx && ctx.F && typeof ctx.F.text === 'string' && t.value !== ctx.F.text) t.value = ctx.F.text;
+    sync();
+  },
   input(ctx, el) {
     const F = ctx.F;
     if (el.id === 'y-ta') {
