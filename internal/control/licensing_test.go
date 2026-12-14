@@ -161,7 +161,7 @@ func TestLicensingTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	form.Values["state"] = "expired"
-	res, err := c2.TaskRun("licensing", params(t, form.Values), &at, false, Caller{})
+	res, err := c2.TaskRun("licensing", params(t, form.Values), &at, "", Caller{})
 	if err != nil || res.Scheduled == nil {
 		t.Fatalf("scheduling: %v %+v", err, res)
 	}

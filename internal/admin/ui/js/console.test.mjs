@@ -409,8 +409,8 @@ test('"Do it now" on a scheduled change asks again, and sends nothing more when 
   const box = { title: 'Replace the whole environment?', ok: 'Yes, replace everything', body: ['2 clusters and everything in them will be removed.'] };
   globalThis.fetch = async (url, o = {}) => {
     const body = JSON.parse(o.body || '{}');
-    sent.push([url, body.confirmed === true]);
-    const data = body.confirmed ? { outcome: { done: 'Built.' } } : { confirm: box };
+    sent.push([url, body.approval || '']);
+    const data = body.approval === 'tok-1' ? { outcome: { done: 'Built.' } } : { confirm: { ...box, approval: 'tok-1' } };
     return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) };
   };
   try {
@@ -420,10 +420,39 @@ test('"Do it now" on a scheduled change asks again, and sends nothing more when 
     assert.equal(asked[0].danger, true);
     assert.equal(asked[0].ok, 'Yes, replace everything');
     assert.match(text(asked[0].body), /2 clusters and everything in them will be removed/);
-    assert.deepEqual(sent, [['/api/scheduled/3/now', false]], 'declining makes no second request');
+    assert.deepEqual(sent, [['/api/scheduled/3/now', '']], 'declining makes no second request');
     sent.length = 0;
     const r = await runScheduledNow(3, async () => true);
     assert.equal(r.outcome.done, 'Built.');
-    assert.deepEqual(sent, [['/api/scheduled/3/now', false], ['/api/scheduled/3/now', true]]);
+    assert.deepEqual(sent, [['/api/scheduled/3/now', ''], ['/api/scheduled/3/now', 'tok-1']]);
   } finally { globalThis.fetch = realFetch; }
+});
+
+test('saying yes sends the request the box was about, not a rebuilt one', async () => {
+  const realFetch = globalThis.fetch, sent = [];
+  globalThis.fetch = async (url, o = {}) => {
+    const body = JSON.parse(o.body || '{}');
+    sent.push(body);
+    const data = body.approval ? { scheduled: { id: 1 }, dest: '/clusters' } : { confirm: { title: 'Replace?', ok: 'Yes', approval: 'tok-9', body: ['It will happen at {{time:2026-11-12T23:30:00Z}}, not now.'] } };
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) };
+  };
+  try {
+    const screen = taskScreen('replace-everything', {}, 'clusters', 'Replace');
+    const F = { start: 'tiny', key: 'lab-b', when: 'later', at: '2026-11-12T23:30:00Z' };
+    const ctx = { ...ctxOf(homeView), F, data: { form: { crumbs: [['Clusters', '/clusters']] } }, screen, rerender() {}, go() {},
+      confirm: async () => { F.at = '2026-11-12T23:35:00Z'; return true; } }; // the form moved on while the box was open
+    await screen.actions.taskGo(ctx);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].approval, 'tok-9');
+    assert.equal(sent[1].at, '2026-11-12T23:30:00Z', 'the time in the box is the time sent');
+    assert.deepEqual(sent[1].params, sent[0].params);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('a scheduled change that needs approving again says so on Home', () => {
+  const view = { ...homeView, scheduled: [{ id: 4, at: now, text: 'Replace everything with a new environment of 10 clusters', needsConfirm: true }] };
+  const t = text(home.screen(['home']).render(ctxOf(view)));
+  assert.match(t, /Needs your approval again/);
+  assert.match(t, /nothing was done/);
+  assert.ok(!/Nothing has changed yet/.test(t));
 });

@@ -125,7 +125,11 @@ func do(t *testing.T, c *Controller, kind string, q map[string]string, set map[s
 	for k, v := range set {
 		form.Values[k] = v
 	}
-	r, err := c.TaskRun(kind, params(t, form.Values), nil, true, Caller{Host: "console.test:9090"})
+	who := Caller{Host: "console.test:9090"}
+	r, err := c.TaskRun(kind, params(t, form.Values), nil, "", who)
+	if err == nil && r.Confirm != nil {
+		r, err = c.TaskRun(kind, params(t, form.Values), nil, r.Confirm.Approval, who)
+	}
 	if err != nil {
 		t.Fatalf("%s: %v", kind, err)
 	}
@@ -370,7 +374,7 @@ func TestReplaceEverythingAsksFirstThenBuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	form.Values["start"], form.Values["key"] = "tiny", "lab-b"
-	r, err := c.TaskRun("replace-everything", params(t, form.Values), nil, false, Caller{})
+	r, err := c.TaskRun("replace-everything", params(t, form.Values), nil, "", Caller{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1241,7 +1245,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 	must(t, c, "add-cluster", nil, map[string]any{"hosts": 3, "vms": 1})
 	at := ck.now().Add(4 * time.Minute)
 	form, _ := c.TaskForm("add-hosts", map[string]string{"cluster": "dc-01/cluster-02"}, Caller{})
-	r, err := c.TaskRun("add-hosts", params(t, form.Values), &at, false, Caller{})
+	r, err := c.TaskRun("add-hosts", params(t, form.Values), &at, "", Caller{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1261,7 +1265,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 
 	// a second one, then cancel it
 	later := ck.now().Add(9 * time.Minute)
-	r, err = c.TaskRun("idle", params(t, map[string]any{"idle": "1 hour"}), &later, false, Caller{})
+	r, err = c.TaskRun("idle", params(t, map[string]any{"idle": "1 hour"}), &later, "", Caller{})
 	if err != nil || r.Scheduled == nil {
 		t.Fatalf("second schedule: %+v %v", r, err)
 	}
@@ -1276,7 +1280,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 
 	// "Do it now" makes the first one
 	id := c.Home().Scheduled[0].ID
-	now, err := c.ScheduledNow(id, false)
+	now, err := c.ScheduledNow(id, "", Caller{})
 	if err != nil || now.Outcome == nil {
 		t.Fatalf("do it now: %+v %v", now, err)
 	}
@@ -1289,14 +1293,14 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 
 	// a change scheduled for a cluster that is then removed fails cleanly,
 	// with its own values kept for "Try again"
-	r, err = c.TaskRun("add-hosts", params(t, form.Values), &at, false, Caller{})
+	r, err = c.TaskRun("add-hosts", params(t, form.Values), &at, "", Caller{})
 	if err != nil || r.Scheduled == nil {
 		t.Fatal("schedule again")
 	}
 	if _, err := c.RemoveCluster("dc-01/cluster-02"); err != nil {
 		t.Fatal(err)
 	}
-	res, err := c.ScheduledNow(r.Scheduled.ID, false)
+	res, err := c.ScheduledNow(r.Scheduled.ID, "", Caller{})
 	if err != nil || !res.Failed {
 		t.Fatalf("a change to a removed cluster: %+v %v", res, err)
 	}
@@ -1312,7 +1316,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 
 	// a time that has passed is refused
 	past := ck.now().Add(-time.Minute)
-	r, _ = c.TaskRun("idle", params(t, map[string]any{"idle": "1 hour"}), &past, false, Caller{})
+	r, _ = c.TaskRun("idle", params(t, map[string]any{"idle": "1 hour"}), &past, "", Caller{})
 	if r.Errors["at"] == "" {
 		t.Error("a time in the past was accepted")
 	}
@@ -1321,7 +1325,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 func TestScheduledChangeFiresOnItsOwn(t *testing.T) {
 	c := newCtl(t, small(t), "", "t")
 	at := time.Now().Add(300 * time.Millisecond)
-	r, err := c.TaskRun("idle", params(t, map[string]any{"idle": "8 hours"}), &at, false, Caller{})
+	r, err := c.TaskRun("idle", params(t, map[string]any{"idle": "8 hours"}), &at, "", Caller{})
 	if err != nil || r.Scheduled == nil {
 		t.Fatalf("%+v %v", r, err)
 	}
@@ -1383,7 +1387,7 @@ func TestStateSurvivesRestart(t *testing.T) {
 	must(t, c, "add-nfs", nil, nil)
 	must(t, c, "fault", map[string]string{"preset": "slow"}, nil)
 	at := time.Now().Add(time.Hour)
-	if r, err := c.TaskRun("idle", params(t, map[string]any{"idle": "1 day"}), &at, false, Caller{}); err != nil || r.Scheduled == nil {
+	if r, err := c.TaskRun("idle", params(t, map[string]any{"idle": "1 day"}), &at, "", Caller{}); err != nil || r.Scheduled == nil {
 		t.Fatal("schedule")
 	}
 	before := identities(c)
@@ -1739,7 +1743,7 @@ func TestScheduledReplaceEverythingNeedsConfirmation(t *testing.T) {
 	before := identities(c)
 	at := ck.now().Add(10 * time.Minute)
 
-	r, err := c.TaskRun("replace-everything", raw, &at, false, Caller{})
+	r, err := c.TaskRun("replace-everything", raw, &at, "", Caller{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1748,20 +1752,20 @@ func TestScheduledReplaceEverythingNeedsConfirmation(t *testing.T) {
 	}
 	wantContains(t, strings.Join(r.Confirm.Body, "\n"), timeToken(at))
 
-	r, err = c.TaskRun("replace-everything", raw, &at, true, Caller{})
+	r, err = c.TaskRun("replace-everything", raw, &at, r.Confirm.Approval, Caller{})
 	if err != nil || r.Scheduled == nil {
 		t.Fatalf("confirmed schedule: %+v %v", r, err)
 	}
 	id := r.Scheduled.ID
 
-	r, err = c.ScheduledNow(id, false)
+	r, err = c.ScheduledNow(id, "", Caller{})
 	if err != nil || r.Confirm == nil || r.Outcome != nil {
 		t.Fatalf("run early without a yes: %+v %v", r, err)
 	}
 	if len(c.Home().Scheduled) != 1 || fmt.Sprint(identities(c)) != fmt.Sprint(before) {
 		t.Fatal("asking changed something")
 	}
-	r, err = c.ScheduledNow(id, true)
+	r, err = c.ScheduledNow(id, r.Confirm.Approval, Caller{})
 	if err != nil || r.Outcome == nil {
 		t.Fatalf("confirmed run early: %+v %v", r, err)
 	}

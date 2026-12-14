@@ -141,19 +141,20 @@ type Controller struct {
 	// deployment, so it cannot be changed here.
 	ConsoleManaged func() bool
 
-	mu       sync.Mutex // guards everything below
-	reg      *registry.Registry
-	base     *scenario.Scenario
-	timeline []TimelineEntry
-	started  time.Time
-	pausedAt time.Time // when the API last stopped serving
-	buildMs  int64
-	seq      int // ids of scheduled changes and conditions
-	sched    []*Scheduled
-	failure  *Failure
-	unsaved  string // why the state file could not be written, while it cannot
-	ended    []EndedCondition
-	expiry   *time.Timer
+	mu        sync.Mutex // guards everything below
+	reg       *registry.Registry
+	base      *scenario.Scenario
+	timeline  []TimelineEntry
+	started   time.Time
+	pausedAt  time.Time // when the API last stopped serving
+	buildMs   int64
+	seq       int // ids of scheduled changes and conditions
+	sched     []*Scheduled
+	approvals map[string]approval // single-use yeses, see approval.go
+	failure   *Failure
+	unsaved   string // why the state file could not be written, while it cannot
+	ended     []EndedCondition
+	expiry    *time.Timer
 
 	signMu    sync.Mutex // guards the two below; taken after mu when both are held, never the other way round
 	signins   map[string]time.Time

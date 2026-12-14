@@ -136,8 +136,8 @@ function bars() {
   if (!h.running) out.push(html`<div class="m-topbar warn" role="status"><span><b>The simulator is paused.</b> It refuses every connection until you resume. Nothing has been lost.</span><span class="acts">${btn('Resume', 'resume', 'lat-btn--primary')}</span></div>`);
   if (h.failure) out.push(html`<div class="m-topbar bad" role="alert"><span><b>${h.failure.what}</b> ${h.failure.why} ${h.failure.fix}</span><span class="acts">${btn('Try again', 'retry', 'lat-btn--primary')}${btn('Hide this', 'dismissFailure')}</span></div>`);
   const s = h.scheduled;
-  if (s.length === 1 && !onHome) out.push(html`<div class="m-topbar info" role="status"><span><b>Scheduled for ${timeText(s[0].at)}:</b> ${s[0].text}. Nothing has changed yet.</span><span class="acts">${btn('Do it now', 'schedNow', '', { id: s[0].id })}${btn('Cancel it', 'schedCancel', '', { id: s[0].id })}</span></div>`);
-  else if (s.length > 1 && !onHome) out.push(html`<div class="m-topbar info" role="status"><span><b>${s.length} changes are scheduled.</b> The next is at ${timeText(s[0].at)}: ${s[0].text.charAt(0).toLowerCase() + s[0].text.slice(1)}. Nothing has changed yet.</span><span class="acts">${lbtn('See them all on Home', '/home')}</span></div>`);
+  if (s.length === 1 && !onHome) out.push(html`<div class="m-topbar info" role="status"><span>${s[0].needsConfirm ? html`<b>Needs your approval again:</b> ${s[0].text}. It was due at ${timeText(s[0].at)}, but what the simulator contains changed after you approved it, so nothing was done.` : html`<b>Scheduled for ${timeText(s[0].at)}:</b> ${s[0].text}. Nothing has changed yet.`}</span><span class="acts">${btn('Do it now', 'schedNow', '', { id: s[0].id })}${btn('Cancel it', 'schedCancel', '', { id: s[0].id })}</span></div>`);
+  else if (s.length > 1 && !onHome) out.push(html`<div class="m-topbar info" role="status"><span><b>${s.length} changes are scheduled${s.some((x) => x.needsConfirm) ? ', and some need your approval again' : ''}.</b> The next is at ${timeText(s[0].at)}: ${s[0].text.charAt(0).toLowerCase() + s[0].text.slice(1)}. Nothing has changed yet.</span><span class="acts">${lbtn('See them all on Home', '/home')}</span></div>`);
   return join(out);
 }
 
@@ -212,10 +212,12 @@ function dialog({ title, body, ok, cancel, danger, wide }) {
     const ov = document.getElementById('overlay');
     const back = document.activeElement;
     ctx.menu = false;
-    current = (v) => { current = null; ov.hidden = true; ov.innerHTML = ''; if (back && document.contains(back)) back.focus(); resolve(v); };
+    current = (v) => { current = null; const app = document.getElementById('app'); if (app) app.inert = false; ov.hidden = true; ov.innerHTML = ''; if (back && document.contains(back)) back.focus(); resolve(v); };
     ov.hidden = false;
     ov.innerHTML = String(html`<div class="m-dlg" role="dialog" aria-modal="true" aria-label="${title}" ${wide ? raw('style="max-width:640px"') : ''}><h2>${title}</h2>${body}
       <div class="m-row">${ok ? html`${btn(cancel || 'Cancel', 'dlgCancel')}${btn(ok, 'dlgOk', danger ? 'lat-btn--danger' : 'lat-btn--primary')}` : btn('Close', 'dlgCancel', 'lat-btn--primary')}</div></div>`);
+    const app = document.getElementById('app');
+    if (app) app.inert = true;
     const first = ov.querySelector('[data-act=dlgCancel]');
     if (first) first.focus();
   });
@@ -318,6 +320,16 @@ document.addEventListener('submit', (ev) => {
   if (name) { const fn = handler(name); if (fn) fn(ctx, ev.target, ev); return; }
   const b = ev.target.querySelector('.m-go [data-act]');
   if (b) b.click();
+});
+// Tab and Shift+Tab stay inside an open dialog.
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Tab' || !current) return;
+  const box = document.querySelector('#overlay .m-dlg');
+  const items = box ? [...box.querySelectorAll('button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])')].filter((e) => !e.disabled) : [];
+  if (!items.length) { ev.preventDefault(); return; }
+  const at = items.indexOf(document.activeElement);
+  if (ev.shiftKey && at <= 0) { ev.preventDefault(); items[items.length - 1].focus(); }
+  else if (!ev.shiftKey && (at === -1 || at === items.length - 1)) { ev.preventDefault(); items[0].focus(); }
 });
 document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Escape') return;
