@@ -16,6 +16,7 @@ import (
 
 	"github.com/sentania/vcenter-api-simulator/internal/life"
 	"github.com/sentania/vcenter-api-simulator/internal/registry"
+	"github.com/sentania/vcenter-api-simulator/internal/scenario"
 	"github.com/sentania/vcenter-api-simulator/internal/topology"
 )
 
@@ -93,11 +94,16 @@ func (s *Simulator) Life() *Life {
 		l := &Life{s: s, reg: s.model.Service.Context.Map, vms: map[string]map[string]*lifeVM{}, off: map[string]map[string]bool{}, posted: map[string]int{}, ctxs: map[string]*simulator.Context{}}
 		for _, refs := range s.Clusters {
 			idx := map[string]*lifeVM{}
+			off := map[string]bool{}
 			for i, vm := range refs.Cluster.VMs {
 				idx[vm.Name] = &lifeVM{ref: refs.VMs[i], vm: vm}
+				if vm.Role == scenario.RolePoweredOff {
+					// built powered off; Activity never powers it on
+					off[vm.Name] = true
+				}
 			}
 			l.vms[refs.Cluster.Key] = idx
-			l.off[refs.Cluster.Key] = map[string]bool{}
+			l.off[refs.Cluster.Key] = off
 		}
 		l.reg.Put(&clusterLoad{ManagedObjectReference: loadRef})
 		// vcsim's event catalogue has no words for some of what a real
@@ -631,19 +637,7 @@ func (l *Life) setPower(ctx *simulator.Context, obj *simulator.VirtualMachine, v
 			obj.Summary.Runtime = obj.Runtime
 			obj.Summary.QuickStats.UptimeSeconds = 0
 		} else {
-			obj.Runtime.PowerState = types.VirtualMachinePowerStatePoweredOff
-			obj.Runtime.BootTime = nil
-			obj.Summary.Runtime = obj.Runtime
-			obj.Guest.GuestState = string(types.VirtualMachineGuestStateNotRunning)
-			obj.Guest.ToolsStatus = types.VirtualMachineToolsStatusToolsNotRunning
-			obj.Guest.ToolsRunningStatus = string(types.VirtualMachineToolsRunningStatusGuestToolsNotRunning)
-			obj.Guest.IpAddress = ""
-			obj.Guest.GuestOperationsReady = types.NewBool(false)
-			obj.Summary.Guest.ToolsStatus = obj.Guest.ToolsStatus
-			obj.Summary.Guest.ToolsRunningStatus = obj.Guest.ToolsRunningStatus
-			obj.Summary.Guest.IpAddress = ""
-			obj.Summary.QuickStats = types.VirtualMachineQuickStats{GuestHeartbeatStatus: types.ManagedEntityStatusGray}
-			obj.GuestHeartbeatStatus = types.ManagedEntityStatusGray
+			shapeOff(obj)
 		}
 		updateLife(ctx, obj, append([]types.PropertyChange{
 			{Name: "runtime", Val: obj.Runtime}, {Name: "summary", Val: obj.Summary}, {Name: "guest", Val: obj.Guest}, {Name: "guestHeartbeatStatus", Val: obj.GuestHeartbeatStatus},
@@ -683,10 +677,16 @@ func (l *Life) power(cluster, name string, on bool) bool {
 	return true
 }
 
+// PowerableVMCount is how many running VMs in cluster Activity may power off.
+func (l *Life) PowerableVMCount(cluster string) int {
+	off := l.off[cluster]
+	return len(l.names(cluster, func(vm *lifeVM) bool { return !off[vm.vm.Name] && vm.vm.Role == "" }))
+}
+
 // PowerOff implements life.World.
 func (l *Life) PowerOff(cluster string, pick uint64) string {
 	off := l.off[cluster]
-	names := l.names(cluster, func(vm *lifeVM) bool { return !off[vm.vm.Name] })
+	names := l.names(cluster, func(vm *lifeVM) bool { return !off[vm.vm.Name] && vm.vm.Role == "" })
 	if len(names) == 0 {
 		return ""
 	}
@@ -729,6 +729,16 @@ func (l *Life) counts(ctx *simulator.Context, refs *ClusterRefs) {
 		if !ok || sum.UsageSummary == nil {
 			return
 		}
+		var cpuDemand, memDemand int32
+		for name, lv := range l.vms[key] {
+			if l.off[key][name] {
+				continue
+			}
+			cpuDemand += int32(lv.vm.CPUs) * 450
+			memDemand += int32(lv.vm.MemoryMB)
+		}
+		sum.UsageSummary.CpuDemandMhz = cpuDemand
+		sum.UsageSummary.MemDemandMB = memDemand
 		sum.UsageSummary.TotalVmCount = int32(len(l.vms[key]))
 		sum.UsageSummary.PoweredOffVmCount = int32(len(l.off[key]))
 		sum.NumVmsPerDrsScoreBucket = []int32{0, 0, 0, 0, int32(len(l.vms[key]) - len(l.off[key]))}
@@ -788,6 +798,18 @@ func (l *Life) AddVM(cluster string, pick uint64) (string, string, error) {
 	l.s.tasks = newTaskWaiter(ctx)
 	err := l.s.createVM(ctx, refs, vm)
 	vm.Host = built
+	var ref types.ManagedObjectReference
+	if err == nil {
+		ref = refs.VMs[len(refs.VMs)-1]
+		if l.s.vmRefSpan > 0 {
+			start := refNumber(ref) - l.s.vmRefOffset
+			l.s.registry.SetMorefRange(vm.Serial, registry.MorefRange{Start: start, End: start + l.s.vmRefSpan})
+		}
+		if vm.Role == scenario.RoleOldSnapshot {
+			obj := l.reg.Get(ref).(*simulator.VirtualMachine)
+			err = l.s.takeReservedOldSnapshot(ctx, obj, vm)
+		}
+	}
 	ctx.Map.RemoveHandler(l.s.tasks)
 	l.s.tasks = nil
 	if ds != nil {
@@ -797,18 +819,15 @@ func (l *Life) AddVM(cluster string, pick uint64) (string, string, error) {
 		return "", "", err
 	}
 	cl.VMHigh = number
-	ref := refs.VMs[len(refs.VMs)-1]
-	if l.s.vmRefSpan > 0 {
-		start := refNumber(ref) - l.s.vmRefOffset
-		l.s.registry.SetMorefRange(vm.Serial, registry.MorefRange{Start: start, End: start + l.s.vmRefSpan})
-	}
 	lv := &lifeVM{ref: ref, vm: vm}
 	l.vms[cluster][vm.Name] = lv
 	cl.SetLiveVMs(append(append([]*topology.VM(nil), cl.LiveVMs()...), vm))
 	obj := l.reg.Get(ref).(*simulator.VirtualMachine)
 	l.publishMembership(ctx, obj, true)
-	// the builder shaped the VM after vcsim announced it; say what it is now
+	// the builder shaped the VM after vcsim announced it; say what it is now,
+	// made now rather than on the builder's long-ago day
 	ctx.WithLock(obj, func() {
+		obj.Config.CreateDate = types.NewTime(l.now())
 		updateLife(ctx, obj, append([]types.PropertyChange{{Name: "config", Val: obj.Config}, {Name: "runtime", Val: obj.Runtime}, {Name: "summary", Val: obj.Summary}, {Name: "guest", Val: obj.Guest}}, storageChanges(obj)...))
 	})
 	var made types.ManagedObjectReference
@@ -832,10 +851,16 @@ func (l *Life) AddVM(cluster string, pick uint64) (string, string, error) {
 			e.InstanceUuid = vm.InstanceUUID
 		}
 	}
-	ev := l.vmEvent(refs, lv, to.ref)
-	ev.Ds = nil
-	on := l.begin(ctx, ev.Event, ref, vm.Name, "PowerOnVM_Task", "VirtualMachine.powerOn", byUser())
-	l.post(ctx, on, &types.VmStartingEvent{VmEvent: ev}, &types.VmPoweredOnEvent{VmEvent: ev})
+	if vm.Role == scenario.RolePoweredOff {
+		// a new VM whose rightsizing role is powered off is left off,
+		// as a rebuild would make it
+		l.off[cluster][vm.Name] = true
+	} else {
+		ev := l.vmEvent(refs, lv, to.ref)
+		ev.Ds = nil
+		on := l.begin(ctx, ev.Event, ref, vm.Name, "PowerOnVM_Task", "VirtualMachine.powerOn", byUser())
+		l.post(ctx, on, &types.VmStartingEvent{VmEvent: ev}, &types.VmPoweredOnEvent{VmEvent: ev})
+	}
 	l.counts(ctx, refs)
 	l.space(ctx, refs)
 	if l.VMAdded != nil {
@@ -849,6 +874,10 @@ func (l *Life) AddVM(cluster string, pick uint64) (string, string, error) {
 func (l *Life) RemoveVM(cluster string, pick uint64) (string, error) {
 	refs := l.refs(cluster)
 	names := l.names(cluster, func(vm *lifeVM) bool {
+		if vm.vm.Role != "" {
+			// a VM with a rightsizing role stays for capacity tools to find
+			return false
+		}
 		ctx := l.as("")
 		_, maint, down := l.hostState(ctx, l.hostOf(ctx, vm))
 		if maint || down {
@@ -1151,6 +1180,11 @@ func (l *Life) SetLoad(cluster string, cpu, memory float64) {
 }
 
 func (l *Life) publishLoad(ctx *simulator.Context, refs *ClusterRefs) {
+	if ccr, ok := l.reg.Get(refs.Ref).(*simulator.ClusterComputeResource); ok {
+		ctx.WithLock(ccr, func() {
+			updateLife(ctx, ccr, []types.PropertyChange{{Name: "summary", Val: ccr.Summary}})
+		})
+	}
 	for _, ref := range append(append([]types.ManagedObjectReference(nil), refs.Hosts...), refs.VMs...) {
 		obj := l.reg.Get(ref)
 		switch o := obj.(type) {
@@ -1226,7 +1260,7 @@ func (l *Life) Snapshot() Live {
 			if h := name[l.hostOf(ctx, vm)]; h != "" && h != cl.Hosts[vm.vm.Host%len(cl.Hosts)].Name {
 				out.Hosts[vm.vm.Key] = h
 			}
-			if l.off[cl.Key][vm.vm.Name] {
+			if l.off[cl.Key][vm.vm.Name] && vm.vm.Role != scenario.RolePoweredOff {
 				out.Off = append(out.Off, vm.vm.Key)
 			}
 		}

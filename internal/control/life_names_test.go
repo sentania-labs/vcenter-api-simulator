@@ -320,6 +320,19 @@ func TestActivityRestartsACrashedHostsVMsAfterTheyAreRenamed(t *testing.T) {
 			return c
 		})
 	})
+	t.Run("second datacenter with role VMs", func(t *testing.T) {
+		clk := &clock{t: monday9}
+		sc := lively(t)
+		sc.Defaults.VMs.Rightsizing = &scenario.Rightsizing{Idle: 20, Oversized: 20, Undersized: 20, OldSnapshots: 20}
+		if err := sc.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		c := newCtlAt(t, sc, "", "names-crash-roles", clk.now)
+		crashedHostsVMsAreRestarted(t, clk, c, func() *Controller {
+			secondDatacenter(t, c)
+			return c
+		})
+	})
 	t.Run("data directory", func(t *testing.T) {
 		dir := t.TempDir()
 		clk := &clock{t: monday9}

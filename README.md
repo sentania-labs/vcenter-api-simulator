@@ -128,9 +128,10 @@ The exact list is in the [reference](docs/REFERENCE.md#what-is-and-is-not-answer
 - Fibre Channel storage, and vSAN acting as a file server or an iSCSI server,
   are reported as absent. NFS 4.1, CHAP and rescans are not modelled.
 - Alarms. Only a crashed host, which Activity can raise, sets one off: the host
-  connection and HA host status alarms. The other proposed extras (datastore-full
-  alarms, hot VMs, lost network links, forgotten snapshots, a permanent
-  powered-off VM share) are not built.
+  connection and HA host status alarms. Datastore-full alarms and lost network
+  links are not built. Permanent powered-off VMs, old snapshots, and rightsizing
+  VM roles (`idle`, `oversized`, `undersized`) are configured in the scenario
+  file under `vms.rightsizing`.
 - Session tickets (`AcquireSessionTicket`) and an unfiltered lookup list.
 
 **Made up**
@@ -183,6 +184,11 @@ console settings carry over.
 - **From 0.3.x:** the old default password is gone. With no account, every sign-in
   is refused until the console's set-up chooses a password. Existing accounts keep
   theirs.
+- Every VM built from the scenario now reports a fixed `config.createDate` in
+  the past (up to three years before 2025-01-01 UTC), even in clusters with no
+  rightsizing roles, instead of the simulator's start time. VMs on overcommitted
+  hosts also show higher CPU and memory usage than before when their combined
+  use fits the host.
 - With more than one datacenter, clusters and VMs are now named for their
   datacenter the same way their vSAN datastores are: `dc-02-cluster-01` and
   `dc-02-cluster-01-vm-001`, instead of a `cluster-01` and `cluster-01-vm-001` in

@@ -38,6 +38,7 @@ type workloadNode struct {
 	// 1 is as built.
 	loadCPU, loadMem float64
 	boot             time.Time
+	role             string // a VM's rightsizing role, "" as built
 }
 
 func readPerformanceState(ctx *simulator.Context) *performanceState {
@@ -99,6 +100,7 @@ func readPerformanceSubset(ctx *simulator.Context, selected *perfRef) *performan
 					}
 					n.cpus = int(o.Summary.Config.NumCpu)
 					n.cpuInstances = n.cpus
+					n.role = roleOf(ctx, o.Self)
 					n.memory = int64(o.Summary.Config.MemorySizeMB)
 					n.datastores = append([]perfRef(nil), o.Datastore...)
 					if o.Runtime.BootTime != nil {
@@ -190,6 +192,7 @@ type workload struct {
 	latency                           int64 // microseconds, weighted by IOPS at aggregation
 	ios                               int64
 	cpuCap, memCap, vcpus             int64
+	balloon, swapped                  int64 // MiB
 }
 
 func (w *workload) add(v workload) {
@@ -207,6 +210,8 @@ func (w *workload) add(v workload) {
 	w.latency += v.latency
 	w.ios += v.ios
 	w.vcpus += v.vcpus
+	w.balloon += v.balloon
+	w.swapped += v.swapped
 }
 func seedNumber(seed, identity string) uint64 {
 	h := fnv.New64a()
@@ -257,6 +262,7 @@ func vmWorkload(seed string, n *workloadNode, t time.Time, cpuScale, memScale fl
 	w.wait = max(0, 20000*int64(n.cpus)-w.usedCPU-w.ready)
 	w.ios = max(1, (w.read+w.write)/32)
 	w.latency = int64(900+4000*usage+35000*pulse) * w.ios
+	roleWorkload(n.role, n, &w, day, drift, cpuScale, memScale)
 	return w
 }
 
@@ -385,6 +391,14 @@ func contended(w, asked workload, cpuScale, memScale float64) workload {
 	w.cpu = min(w.cpu, int64(float64(asked.cpu+1)*cpuScale))
 	w.memory = min(w.memory, int64(float64(asked.memory+1)*memScale))
 	w.activeMemory = min(w.activeMemory, w.memory)
+	if short := asked.memory - w.memory; short > 0 {
+		// ESXi reclaims what the host cannot back with physical RAM via
+		// ballooning (up to its default 65% ceiling) and host swapping so
+		// unmet memory demand stays visible.
+		balloon := min(short*2/3, w.memCap*65/100)
+		w.balloon = max(w.balloon, balloon)
+		w.swapped = max(w.swapped, short-balloon)
+	}
 	w.demand = max(w.demand, asked.demand)
 	w.ready += int64(.3 * (1 - cpuScale) * 20000 * float64(w.vcpus))
 	w.wait = max(0, 20000*w.vcpus-w.usedCPU-w.ready)

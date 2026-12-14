@@ -284,6 +284,57 @@ type step struct {
 	run    func() error
 }
 
+// runReserved runs fn inside the vcsim counter interval reserved for serial,
+// or past MorefHigh if serial has no reservation yet (recording it).
+func (s *Simulator) runReserved(ctx *simulator.Context, serial int, fn func() error) error {
+	if s.registry == nil {
+		return fn()
+	}
+	reserved, known := s.registry.MorefRange(serial)
+	start, err := counter(ctx)
+	if err != nil {
+		return err
+	}
+	target := start
+	if known {
+		target = reserved.Start
+	} else if high := s.registry.MorefHigh(); high > target {
+		target = high
+	}
+	if err := setCounter(ctx, target); err != nil {
+		return err
+	}
+	if err := fn(); err != nil {
+		return err
+	}
+	end, err := counter(ctx)
+	if err != nil {
+		return err
+	}
+	if known && end > reserved.End {
+		return fmt.Errorf("sim: inventory step %d exceeds its reserved identity range", serial)
+	}
+	if !known {
+		s.registry.SetMorefRange(serial, registry.MorefRange{Start: target, End: end})
+	}
+	return nil
+}
+
+// takeReservedOldSnapshot creates a VM's old snapshot inside its own
+// reserved registry range so its MoRef stays stable across restarts.
+func (s *Simulator) takeReservedOldSnapshot(ctx *simulator.Context, obj *simulator.VirtualMachine, vm *topology.VM) error {
+	if vm.Role != scenario.RoleOldSnapshot {
+		return nil
+	}
+	if s.registry == nil {
+		return s.takeOldSnapshot(ctx, obj, vm)
+	}
+	serial := s.registry.Serial("snapshot/" + vm.Key)
+	return s.runReserved(ctx, serial, func() error {
+		return s.takeOldSnapshot(ctx, obj, vm)
+	})
+}
+
 // build creates the inventory in serial order.
 func (s *Simulator) build() error {
 	ctx := s.model.Service.Context
@@ -356,40 +407,14 @@ func (s *Simulator) build() error {
 	}
 	sort.SliceStable(steps, func(i, j int) bool { return steps[i].order < steps[j].order })
 	for _, st := range steps {
-		if s.registry == nil {
-			if err := st.run(); err != nil {
-				return err
-			}
-			continue
-		}
-		reserved, known := s.registry.MorefRange(st.serial)
-		start, err := counter(ctx)
-		if err != nil {
+		if err := s.runReserved(ctx, st.serial, st.run); err != nil {
 			return err
-		}
-		target := start
-		if known {
-			target = reserved.Start
-		} else if high := s.registry.MorefHigh(); high > target {
-			target = high
-		}
-		if err := setCounter(ctx, target); err != nil {
-			return err
-		}
-		if err := st.run(); err != nil {
-			return err
-		}
-		end, err := counter(ctx)
-		if err != nil {
-			return err
-		}
-		if known && end > reserved.End {
-			return fmt.Errorf("sim: inventory step %d exceeds its reserved identity range", st.serial)
-		}
-		if !known {
-			s.registry.SetMorefRange(st.serial, registry.MorefRange{Start: target, End: end})
 		}
 	}
+	// Old snapshots get their own reserved identity ranges outside each VM's
+	// range, so enabling oldSnapshots never overflows an existing VM's range
+	// and snapshot MoRefs stay stable across restarts even after Activity
+	// adds or removes VMs.
 	for _, refs := range s.Clusters {
 		// Creation follows serial order; a re-added object can have a later
 		// serial than objects that follow it in topology order.
@@ -406,8 +431,27 @@ func (s *Simulator) build() error {
 		}
 		for i, vm := range refs.Cluster.VMs {
 			refs.VMs[i] = vms[vm.Name]
+			if vm.Role == scenario.RoleOldSnapshot {
+				obj := ctx.Map.Get(refs.VMs[i]).(*simulator.VirtualMachine)
+				if err := s.takeReservedOldSnapshot(ctx, obj, vm); err != nil {
+					return err
+				}
+			}
 		}
 		s.finishCluster(ctx, refs)
+	}
+	// Leave the vcsim counter past every reserved range so runtime creations
+	// (such as Activity adding VMs) never land inside an earlier reservation.
+	if s.registry != nil {
+		cur, err := counter(ctx)
+		if err != nil {
+			return err
+		}
+		if high := s.registry.MorefHigh(); high > cur {
+			if err := setCounter(ctx, high); err != nil {
+				return err
+			}
+		}
 	}
 	for _, dc := range s.Topology.Datacenters {
 		for _, nfs := range dc.NFS {
@@ -788,8 +832,8 @@ func (s *Simulator) createVM(ctx *simulator.Context, refs *ClusterRefs, vm *topo
 		Files: &types.VirtualMachineFileInfo{
 			VmPathName: fmt.Sprintf("[%s] %s/%s.vmx", cl.Datastore, vm.NamespaceUUID, vm.Short),
 		},
-		NumCPUs:  2,
-		MemoryMB: 4096,
+		NumCPUs:  int32(vm.CPUs),
+		MemoryMB: int64(vm.MemoryMB),
 		Version:  "vmx-21",
 	}
 	var devices object.VirtualDeviceList
@@ -830,7 +874,19 @@ func (s *Simulator) createVM(ctx *simulator.Context, refs *ClusterRefs, vm *topo
 		obj.Summary.Config.Uuid = vm.UUID
 		obj.Summary.Config.InstanceUuid = vm.InstanceUUID
 		shapeVM(obj, cl, vm, s.Env.Now)
+		if vm.Role == scenario.RolePoweredOff {
+			shapeOff(obj)
+		}
+		// vcsim stamps a VM with the moment it made it, which made every VM
+		// look newly provisioned after each start; capacity tools skip new
+		// VMs when they look for idle ones
+		obj.Config.CreateDate = types.NewTime(vm.Created)
 	})
+	role := vm.Role
+	if role == "" && vm.RightSized {
+		role = roleRightSized
+	}
+	setRole(ctx, ref, role)
 	refs.VMs = append(refs.VMs, ref)
 	return nil
 }
