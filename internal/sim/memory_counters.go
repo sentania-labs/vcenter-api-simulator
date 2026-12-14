@@ -4,26 +4,30 @@ package sim
 // answers. Without the host's reservation and VMkernel counters a capacity
 // tool cannot work out a host's memory utilization (VCF Operations builds it
 // from the VMs' utilization plus reservations and overhead), so cluster
-// memory demand stays empty. Which object has which counter follows the
-// vSphere API reference (memory counters); "aggregate" counters also roll up
-// to clusters and datacenters.
+// memory demand stays empty. Which object serves which counter follows the
+// vendored vpx per-entity lists and the vSphere memory counter reference:
+// only mem.reservedCapacity rolls up to ClusterComputeResource; the rest
+// stay on HostSystem, VirtualMachine, or both, and none of these roll up
+// to Datacenter.
 
 // memoryEntities says where each added counter is served.
 var memoryEntities = map[string]map[string]bool{}
 
 func init() {
-	host := []string{"HostSystem", "ClusterComputeResource", "Datacenter"}
-	vm := []string{"VirtualMachine"}
-	both := []string{"HostSystem", "VirtualMachine", "ClusterComputeResource", "Datacenter"}
+	hostOnly := []string{"HostSystem"}
+	hostAndCluster := []string{"HostSystem", "ClusterComputeResource"}
+	vmOnly := []string{"VirtualMachine"}
+	hostAndVM := []string{"HostSystem", "VirtualMachine"}
 	for kinds, names := range map[*[]string][]string{
-		&host: {"mem.sysUsage", "mem.heap", "mem.heapfree", "mem.lowfreethreshold", "mem.totalCapacity", "mem.unreserved",
-			"mem.reservedCapacity", "mem.reservedCapacity.vm", "mem.reservedCapacity.vmOvhd", "mem.reservedCapacity.vmkOvrhd",
+		&hostOnly: {"mem.sysUsage", "mem.heap", "mem.heapfree", "mem.lowfreethreshold", "mem.totalCapacity", "mem.unreserved",
+			"mem.reservedCapacity.vm", "mem.reservedCapacity.vmOvhd", "mem.reservedCapacity.vmkOvrhd",
 			"mem.reservedCapacity.userworld", "mem.reservedCapacityPct", "mem.sharedcommon", "mem.consumed.userworlds",
 			"mem.capacity.usage.vmkOvrhd", "mem.capacity.usage.userworld", "mem.swapunreserved", "mem.llSwapIn", "mem.llSwapOut",
 			"mem.vmfs.pbc.capMissRatio", "mem.vmfs.pbc.overhead", "mem.vmfs.pbc.size", "mem.vmfs.pbc.sizeMax",
 			"mem.vmfs.pbc.workingSet", "mem.vmfs.pbc.workingSetMax"},
-		&vm:   {"mem.entitlement", "mem.overheadMax", "mem.overheadTouched", "mem.vmmemctltarget", "mem.zipped", "mem.zipSaved"},
-		&both: {"mem.latency", "mem.activewrite", "mem.swapin", "mem.swapout", "mem.llSwapInRate", "mem.llSwapOutRate", "mem.llSwapUsed"},
+		&hostAndCluster: {"mem.reservedCapacity"},
+		&vmOnly:         {"mem.entitlement", "mem.overheadMax", "mem.overheadTouched", "mem.vmmemctltarget", "mem.zipped", "mem.zipSaved"},
+		&hostAndVM:      {"mem.latency", "mem.activewrite", "mem.swapin", "mem.swapout", "mem.llSwapInRate", "mem.llSwapOutRate", "mem.llSwapUsed"},
 	} {
 		for _, name := range names {
 			memoryEntities[name] = map[string]bool{}

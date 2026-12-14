@@ -106,3 +106,99 @@ func TestMemoryCountersPerEntity(t *testing.T) {
 		t.Errorf("VM entitled to %d KB, consumes %d KB", v["mem.entitlement"], v["mem.consumed"])
 	}
 }
+
+// Only mem.reservedCapacity rolls up to clusters; host-only and host+VM
+// memory counters stay off clusters and datacenters.
+func TestMemoryCountersClusterAndDatacenterRollup(t *testing.T) {
+	e := start(t, "memory-rollup")
+	ctx := context.Background()
+	pm := *e.client.ServiceContent.PerfManager
+	var perf mo.PerformanceManager
+	if err := property.DefaultCollector(e.client).RetrieveOne(ctx, pm, []string{"perfCounter"}, &perf); err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]int32{}
+	for _, c := range perf.PerfCounter {
+		if c.RollupType == types.PerfSummaryTypeAverage || c.RollupType == types.PerfSummaryTypeLatest {
+			keys[c.GroupInfo.GetElementDescription().Key+"."+c.NameInfo.GetElementDescription().Key] = c.Key
+		}
+	}
+	advertised := func(ref types.ManagedObjectReference, interval int32) map[int32]bool {
+		r, err := methods.QueryAvailablePerfMetric(ctx, e.client, &types.QueryAvailablePerfMetric{This: pm, Entity: ref, IntervalId: interval})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[int32]bool{}
+		for _, id := range r.Returnval {
+			out[id.CounterId] = true
+		}
+		return out
+	}
+	cl := e.cl().Ref
+	dc := firstOf(t, e, "Datacenter")
+	onCluster, onDC := advertised(cl, 300), advertised(dc, 300)
+
+	if key := keys["mem.reservedCapacity"]; key == 0 || !onCluster[key] || onDC[key] {
+		t.Errorf("mem.reservedCapacity: key %d, on cluster %v, on datacenter %v; want cluster only", key, onCluster[key], onDC[key])
+	}
+
+	notRolledUp := []string{
+		"mem.sysUsage", "mem.heap", "mem.heapfree", "mem.lowfreethreshold", "mem.totalCapacity", "mem.unreserved",
+		"mem.reservedCapacity.vm", "mem.reservedCapacity.vmOvhd", "mem.reservedCapacity.vmkOvrhd",
+		"mem.reservedCapacity.userworld", "mem.reservedCapacityPct", "mem.sharedcommon", "mem.consumed.userworlds",
+		"mem.capacity.usage.vmkOvrhd", "mem.capacity.usage.userworld", "mem.swapunreserved", "mem.llSwapIn", "mem.llSwapOut",
+		"mem.vmfs.pbc.capMissRatio", "mem.vmfs.pbc.overhead", "mem.vmfs.pbc.size", "mem.vmfs.pbc.sizeMax",
+		"mem.vmfs.pbc.workingSet", "mem.vmfs.pbc.workingSetMax",
+		"mem.entitlement", "mem.overheadMax", "mem.overheadTouched", "mem.vmmemctltarget", "mem.zipped", "mem.zipSaved",
+		"mem.latency", "mem.activewrite", "mem.swapin", "mem.swapout", "mem.llSwapInRate", "mem.llSwapOutRate", "mem.llSwapUsed",
+	}
+	for _, name := range notRolledUp {
+		key := keys[name]
+		if key == 0 {
+			t.Errorf("%s: missing from perfCounter catalog", name)
+			continue
+		}
+		if onCluster[key] {
+			t.Errorf("%s: unexpectedly advertised on ClusterComputeResource", name)
+		}
+		if onDC[key] {
+			t.Errorf("%s: unexpectedly advertised on Datacenter", name)
+		}
+	}
+
+	// QueryPerf on cluster returns mem.reservedCapacity and omits host-only counters.
+	r, err := methods.QueryPerf(ctx, e.client, &types.QueryPerf{
+		This: pm,
+		QuerySpec: []types.PerfQuerySpec{{
+			Entity:     cl,
+			IntervalId: 300,
+			MaxSample:  1,
+			MetricId: []types.PerfMetricId{
+				{CounterId: keys["mem.reservedCapacity"]},
+				{CounterId: keys["mem.heap"]},
+				{CounterId: keys["mem.lowfreethreshold"]},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[int32]int64{}
+	for _, m := range r.Returnval {
+		for _, v := range m.(*types.PerfEntityMetric).Value {
+			s := v.(*types.PerfMetricIntSeries)
+			if len(s.Value) > 0 {
+				got[s.Id.CounterId] = s.Value[len(s.Value)-1]
+			}
+		}
+	}
+	if got[keys["mem.reservedCapacity"]] <= 0 {
+		t.Errorf("cluster mem.reservedCapacity = %d, want > 0", got[keys["mem.reservedCapacity"]])
+	}
+	if _, ok := got[keys["mem.heap"]]; ok {
+		t.Errorf("cluster QueryPerf returned host-only mem.heap")
+	}
+	if _, ok := got[keys["mem.lowfreethreshold"]]; ok {
+		t.Errorf("cluster QueryPerf returned host-only mem.lowfreethreshold")
+	}
+}
