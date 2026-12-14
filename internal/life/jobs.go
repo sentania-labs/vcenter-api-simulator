@@ -88,6 +88,13 @@ func (e *Engine) jobWait(t int64, c Cluster, b, why string) {
 	e.add(t, Entry{Kind: KindWait, Cluster: c.Key, Why: b, Text: why, Counts: map[string]int{"wait": 1}})
 }
 
+func backupVMNames(w JobWorld, cluster string) []string {
+	if b, ok := w.(interface{ BackupVMNames(string) []string }); ok {
+		return b.BackupVMNames(cluster)
+	}
+	return w.VMNames(cluster)
+}
+
 func (e *Engine) startJob(t int64, world World, c Cluster, b string) bool {
 	w, ok := world.(JobWorld)
 	if !ok || e.State.Held[b] != 0 {
@@ -117,7 +124,7 @@ func (e *Engine) startJob(t int64, world World, c Cluster, b string) bool {
 			e.jobWait(t, c, b, "Backups are waiting for the current patch or backup to finish.")
 			return false
 		}
-		names := w.VMNames(c.Key)
+		names := backupVMNames(w, c.Key)
 		j.Backup = &BackupJob{Cluster: c.Key, Pending: names, Batch: max(1, (len(names)+29)/30), Manual: e.you}
 		e.add(t, Entry{Kind: "backup", Cluster: c.Key, Why: b, Text: "Started backups in " + c.Name + ". Each snapshot stays for ten minutes."})
 	case Crash:
@@ -325,7 +332,7 @@ func (e *Engine) jobs(t int64, world World) {
 		window := b.Manual || at.Hour() >= 22 || at.Hour() < 3 || (at.Hour() == 3 && at.Minute() < 50)
 		if window {
 			live := map[string]bool{}
-			for _, vm := range w.VMNames(b.Cluster) {
+			for _, vm := range backupVMNames(w, b.Cluster) {
 				live[vm] = true
 			}
 			n := min(b.Batch, len(b.Pending))

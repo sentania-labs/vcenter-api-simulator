@@ -16,9 +16,15 @@ import (
 
 var _ life.JobWorld = (*Life)(nil)
 
-// VMNames is the VMs Activity's backups take snapshots of: not those with a
-// rightsizing role, whose old snapshot or state a backup would disturb.
+// VMNames lists every VM in a cluster, including VMs with a rightsizing role,
+// so name reconciliation after a rebuild finds every VM the engine tracks.
 func (l *Life) VMNames(cluster string) []string {
+	return l.names(cluster, nil)
+}
+
+// BackupVMNames lists the VMs Activity's backups take snapshots of: not those
+// with a rightsizing role, whose old snapshot or state a backup would disturb.
+func (l *Life) BackupVMNames(cluster string) []string {
 	return l.names(cluster, func(vm *lifeVM) bool { return vm.vm.Role == "" })
 }
 

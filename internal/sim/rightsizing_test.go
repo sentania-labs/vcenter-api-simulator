@@ -139,7 +139,10 @@ func TestActivityLeavesRoleVMsAlone(t *testing.T) {
 		for _, vm := range refs.Cluster.VMs {
 			role[vm.Name] = vm.Role
 		}
-		for _, name := range l.VMNames(key) {
+		if got := len(l.VMNames(key)); got != len(refs.Cluster.VMs) {
+			t.Errorf("%s: VMNames returned %d of %d VMs", key, got, len(refs.Cluster.VMs))
+		}
+		for _, name := range l.BackupVMNames(key) {
 			if role[name] != "" {
 				t.Errorf("backups would snapshot %s (%s)", name, role[name])
 			}
