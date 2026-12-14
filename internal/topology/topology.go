@@ -113,6 +113,9 @@ type Cluster struct {
 	VMHigh int
 	// VMRoles is the per-VM roles the scenario pins, by VM number.
 	VMRoles map[int]string
+	// hasPinnedVM reports whether at least one live VM in this cluster
+	// matches a pin in VMRoles.
+	hasPinnedVM bool
 
 	// live, when set, is the VM list as Activity has changed it since the
 	// inventory was built. VMs stays as built; everything that answers a
@@ -404,7 +407,7 @@ func assignRole(cl *Cluster, vm *VM, n int) {
 			}
 		}
 	}
-	vm.RightSized = vm.Role == "" && (rs != nil || len(cl.VMRoles) > 0)
+	vm.RightSized = vm.Role == "" && (rs != nil || cl.hasPinnedVM)
 	switch vm.Role {
 	case scenario.RoleOversized:
 		vm.CPUs, vm.MemoryMB = OversizedCPUs, OversizedMemoryMB
@@ -601,6 +604,12 @@ func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter,
 		cl.Hosts = append(cl.Hosts, host)
 	}
 	numbers, high := s.VMNumbers(key, len(cl.Hosts)*scenario.Int(spec.VMs.PerHost))
+	for _, vi := range numbers {
+		if _, ok := cl.VMRoles[vi]; ok {
+			cl.hasPinnedVM = true
+			break
+		}
+	}
 	// Size disks from the scenario's own population, not the current one, so
 	// VMs Activity or the console added or removed never resize the survivors
 	// when the inventory is rebuilt.

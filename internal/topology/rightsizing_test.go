@@ -96,6 +96,25 @@ func TestRightsizingRoles(t *testing.T) {
 			t.Fatalf("%s without shares: role %q, right-sized %v, %d vCPU %d MB", vm.Name, vm.Role, vm.RightSized, vm.CPUs, vm.MemoryMB)
 		}
 	}
+
+	// a pin that matches no live VM (e.g. a removed VM) never flips the
+	// cluster's other VMs to the right-sized workload
+	unmatched := scenario.Phase1("unmatched-pin")
+	unmatched.Defaults.VMs.PerHost = scenario.IntPtr(2)
+	unmatched.Clusters = []scenario.ClusterOverride{{
+		Key:        "dc-01/cluster-01",
+		RemovedVMs: []int{1},
+		VMRoles:    map[int]string{1: scenario.RoleNormal},
+	}}
+	if err := unmatched.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	tp := Generate(unmatched, registry.InMemory(unmatched.Seed))
+	for _, vm := range tp.Datacenters[0].Clusters[0].VMs {
+		if vm.RightSized {
+			t.Errorf("%s became right-sized from a pin that matched no live VM", vm.Name)
+		}
+	}
 }
 
 func equal(a, b map[string]string) bool {

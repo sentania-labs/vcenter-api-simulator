@@ -687,8 +687,8 @@ func (s *Scenario) Validate() error {
 			return fmt.Errorf("scenario: clusters[%s]: vmHigh must not be negative", c.Key)
 		}
 		for n, role := range c.VMRoles {
-			if n < 1 || !ValidRole(role) {
-				return fmt.Errorf("scenario: clusters[%s]: vmRoles: %d: %q is not a VM number and role (roles: normal, idle, poweredOff, oversized, undersized, oldSnapshot)", c.Key, n, role)
+			if !ValidRole(role) {
+				return fmt.Errorf("scenario: clusters[%s]: vmRoles: %d: %q is not a valid role (roles: normal, idle, poweredOff, oversized, undersized, oldSnapshot)", c.Key, n, role)
 			}
 		}
 		for name, list := range map[string][]int{"removedVMs": c.RemovedVMs, "addedVMs": c.AddedVMs} {
@@ -719,6 +719,25 @@ func (s *Scenario) Validate() error {
 	for name, r := range map[string]*Range{"vmsPerHost": s.Vary.VMsPerHost, "domWorlds": s.Vary.DomWorlds} {
 		if r != nil && (r.Min < 0 || r.Max < r.Min) {
 			return fmt.Errorf("scenario: vary.%s: need 0 <= min <= max", name)
+		}
+	}
+	for _, c := range s.Clusters {
+		if len(c.VMRoles) == 0 {
+			continue
+		}
+		_, high := s.clusterVMNumbers(c.Key)
+		nums := make([]int, 0, len(c.VMRoles))
+		for n := range c.VMRoles {
+			nums = append(nums, n)
+		}
+		sort.Ints(nums)
+		for _, n := range nums {
+			if high == 0 {
+				return fmt.Errorf("scenario: clusters[%s]: vmRoles: VM %d does not exist (cluster has no VMs)", c.Key, n)
+			}
+			if n < 1 || n > high {
+				return fmt.Errorf("scenario: clusters[%s]: vmRoles: VM %d is outside the cluster's VM range 1..%d", c.Key, n, high)
+			}
 		}
 	}
 	// Host faults must refer to a host the resolved topology will actually
@@ -982,6 +1001,22 @@ func (s *Scenario) RemovedHosts(key string) map[int]bool {
 		}
 	}
 	return nil
+}
+
+// clusterVMNumbers resolves a cluster's VM numbers using the same Vary draws
+// as package topology: first hosts, then vmsPerHost.
+func (s *Scenario) clusterVMNumbers(key string) (numbers []int, high int) {
+	r := registry.InMemory(s.Seed)
+	rng := DrawSource(r.Sub(key))
+	var d ClusterSpec
+	d.Hosts = s.Vary.DrawHosts(rng)
+	u := rng.Uint64()
+	if rg := s.Vary.VMsPerHost; rg != nil {
+		d.VMs.PerHost = IntPtr(rg.Min + int(u%uint64(rg.Max-rg.Min+1)))
+	}
+	spec := s.Resolve(key, d)
+	liveHosts := spec.Hosts - len(s.RemovedHosts(key))
+	return s.VMNumbers(key, liveHosts*Int(spec.VMs.PerHost))
 }
 
 // VMNumbers is the VM numbers a cluster has, in order: the ones its hosts
