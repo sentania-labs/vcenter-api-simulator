@@ -92,3 +92,22 @@ func TestVMRolesPinOutOfRangeRejected(t *testing.T) {
 		t.Errorf("pin to added VM should be valid: %v", err)
 	}
 }
+
+// Each rightsizing share validation error names the key as written in YAML.
+func TestRightsizingShareErrorUsesYAMLKeyNames(t *testing.T) {
+	base := "seed: rs\ndatacenters: [{name: dc-01, clusters: 1}]\ndefaults:\n  hosts: 3\n  host: {threads: 4, domWorlds: 0, vsanPnics: 1, claimedDevices: 1, localDevices: 0}\n  vms: {perHost: 1, disksPerVM: 1, rightsizing: {"
+	for _, key := range []string{"idle", "poweredOff", "oversized", "undersized", "oldSnapshots"} {
+		for _, bad := range []string{"101", "-1"} {
+			t.Run(key+"="+bad, func(t *testing.T) {
+				_, err := Parse([]byte(base + key + ": " + bad + "}}\n"))
+				if err == nil {
+					t.Fatalf("expected error for %s: %s", key, bad)
+				}
+				want := "vms.rightsizing." + key + " "
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name YAML key %q", err.Error(), "vms.rightsizing."+key)
+				}
+			})
+		}
+	}
+}

@@ -254,13 +254,22 @@ func (r *Rightsizing) check(where string) error {
 	if r == nil {
 		return nil
 	}
+	shares := []struct {
+		key string
+		v   int
+	}{
+		{"idle", r.Idle},
+		{"poweredOff", r.PoweredOff},
+		{"oversized", r.Oversized},
+		{"undersized", r.Undersized},
+		{"oldSnapshots", r.OldSnapshots},
+	}
 	total := 0
-	for _, role := range Roles {
-		v := r.Share(role)
-		if v < 0 || v > 100 {
-			return fmt.Errorf("scenario: %s: vms.rightsizing.%s must be a percentage from 0 to 100", where, role)
+	for _, s := range shares {
+		if s.v < 0 || s.v > 100 {
+			return fmt.Errorf("scenario: %s: vms.rightsizing.%s must be a percentage from 0 to 100", where, s.key)
 		}
-		total += v
+		total += s.v
 	}
 	if total > 100 {
 		return fmt.Errorf("scenario: %s: vms.rightsizing shares add up to %d%%; a VM has one role, so they must add up to at most 100", where, total)
