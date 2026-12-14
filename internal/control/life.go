@@ -309,11 +309,12 @@ type ActRow struct {
 
 // ActCluster is one cluster in the "for which cluster" choice.
 type ActCluster struct {
-	Key   string `json:"key"`
-	Label string `json:"label"`
-	Hosts int    `json:"hosts"`
-	VMs   int    `json:"vms"`
-	Own   int    `json:"own"` // how many behaviours it has its own setting for
+	Key     string `json:"key"`
+	Label   string `json:"label"`
+	Hosts   int    `json:"hosts"`
+	VMs     int    `json:"vms"`
+	Own     int    `json:"own"` // how many behaviours it has its own setting for
+	RoleVMs int    `json:"roleVMs"`
 }
 
 // ActLine is one line of "What has happened".
@@ -354,10 +355,10 @@ var loadLabels = map[float64]string{0.5: "Half", 0.75: "Lighter", 1: "As built",
 
 var lifeWhat = map[string]string{
 	life.Patching:    "From 6 PM, each cluster is patched host by host: VMs move off, the host gets a new build, reboots and returns after half an hour.",
-	life.Backups:     "Between 10 PM and 4 AM, every VM gets a temporary snapshot. Clusters take turns, after patching finishes.",
+	life.Backups:     "Between 10 PM and 4 AM, each VM without a rightsizing role gets a temporary snapshot. Clusters take turns, after patching finishes.",
 	life.Crash:       "A host stops responding, its alarms turn red, and HA restarts its VMs on other hosts within two minutes. The host returns by itself.",
 	life.Moves:       "As DRS does: when the load shifts, a few VMs move to other hosts by vMotion.",
-	life.Power:       "People shut VMs down and start them again, mostly while they are at work.",
+	life.Power:       "People shut VMs down and start them again, mostly while they are at work. Only VMs without a rightsizing role.",
 	life.Adds:        "New VMs are provisioned, mostly while people are at work.",
 	life.Removes:     "Old VMs are decommissioned, mostly while people are at work.",
 	life.Maintenance: "A share of the hosts is in maintenance mode. A host's VMs move off it first, and other hosts take their turn.",
@@ -551,7 +552,8 @@ func (c *Controller) Activity(scope string) (*ActivityView, error) {
 		sc = s
 	}
 	for _, cl := range cs {
-		v.Clusters = append(v.Clusters, ActCluster{Key: cl.Key, Label: clusterLabel(r.sc, cl.Key), Hosts: len(cl.Hosts), VMs: cl.VMs, Own: len(e.Settings.Clusters[cl.Key])})
+		roles := cl.VMs - len(r.sim.Life().BackupVMNames(cl.Key))
+		v.Clusters = append(v.Clusters, ActCluster{Key: cl.Key, Label: clusterLabel(r.sc, cl.Key), Hosts: len(cl.Hosts), VMs: cl.VMs, Own: len(e.Settings.Clusters[cl.Key]), RoleVMs: roles})
 	}
 	for _, b := range life.Order {
 		d := e.Settings.Global[b]
@@ -1148,10 +1150,10 @@ func (c *Controller) ActivityDoNow(cluster, b string, confirmed bool) (*ActDone,
 	if !confirmed {
 		what := map[string][2]string{
 			life.Patching: {"Patch this cluster now?", "Hosts in " + label + " take turns entering maintenance mode, changing build, rebooting and returning. Each takes half an hour. Backups wait."},
-			life.Backups:  {"Back up this cluster now?", "Every VM in " + label + " gets a snapshot, spread over half an hour. Each snapshot is removed ten minutes later. Patching waits."},
+			life.Backups:  {"Back up this cluster now?", "Each VM without a rightsizing role in " + label + " gets a snapshot, spread over half an hour. Each snapshot is removed ten minutes later. Patching waits."},
 			life.Crash:    {"Crash a host now?", "One available host in " + label + " stops responding. Its alarms turn red, and HA restarts its VMs on other hosts within two minutes. The host returns by itself and its alarms clear."},
 			life.Moves:    {"Move some VMs now?", "DRS balances the load in " + label + " straight away: 2 to 6 of its VMs move by vMotion from its fullest hosts to its emptiest."},
-			life.Power:    {"Power a VM off now?", "One VM in " + label + " is powered off straight away, and powered on again between 5 minutes and 2 hours later."},
+			life.Power:    {"Power a VM off now?", "One VM without a rightsizing role in " + label + " is powered off straight away, and powered on again between 5 minutes and 2 hours later."},
 			life.Adds:     {"Add a VM now?", "One new VM is added to " + label + " straight away, on its emptiest host."},
 			life.Removes:  {"Remove a VM now?", "One VM in " + label + " is powered off and removed straight away. It is gone for good: its name and identity are never used again."},
 		}[b]

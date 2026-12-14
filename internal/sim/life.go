@@ -626,6 +626,12 @@ func (l *Life) names(cluster string, keep func(*lifeVM) bool) []string {
 	return out
 }
 
+// VMHasRole reports which VMs Activity must leave out of power and backups.
+func (l *Life) VMHasRole(cluster, name string) bool {
+	vm := l.vms[cluster][name]
+	return vm != nil && vm.vm.Role != ""
+}
+
 // setPower gives a VM the state, guest and heartbeat of a VM that is on or
 // off, and tells whoever is waiting.
 func (l *Life) setPower(ctx *simulator.Context, obj *simulator.VirtualMachine, vm *topology.VM, on bool) {
@@ -1334,10 +1340,10 @@ func (l *Life) Restore(live Live) {
 					updateLife(ctx, obj, []types.PropertyChange{{Name: "runtime.connectionState", Val: types.VirtualMachineConnectionStateDisconnected}, {Name: "summary.runtime.connectionState", Val: types.VirtualMachineConnectionStateDisconnected}})
 				})
 			}
-			if at, ok := live.Backups[vm.vm.Key]; ok {
+			if at, ok := live.Backups[vm.vm.Key]; ok && vm.vm.Role == "" {
 				ctx.WithLock(obj, func() { l.restoreBackup(ctx, obj, vm.vm, at) })
 			}
-			if off[vm.vm.Key] {
+			if off[vm.vm.Key] && vm.vm.Role == "" {
 				if obj, ok := l.reg.Get(vm.ref).(*simulator.VirtualMachine); ok {
 					l.setPower(ctx, obj, vm.vm, false)
 					l.off[cl.Key][name] = true

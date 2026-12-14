@@ -250,7 +250,8 @@ func (r *Rightsizing) SnapshotAge() Range {
 	return *r.SnapshotAgeDays
 }
 
-func (r *Rightsizing) check(where string) error {
+// Validate checks the shares and age range for a scenario location.
+func (r *Rightsizing) Validate(where string) error {
 	if r == nil {
 		return nil
 	}
@@ -891,7 +892,7 @@ func (c ClusterSpec) check(where string) error {
 	case c.VMs.DisksPerVM < 1:
 		return fmt.Errorf("scenario: %s: vms.disksPerVM must be at least 1", where)
 	}
-	return c.VMs.Rightsizing.check(where)
+	return c.VMs.Rightsizing.Validate(where)
 }
 
 // merge overlays the non-zero fields of over onto base.
