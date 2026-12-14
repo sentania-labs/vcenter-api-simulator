@@ -2,6 +2,7 @@ package control
 
 import (
 	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,14 +21,15 @@ func TestRightsizingTaskValidation(t *testing.T) {
 	}{
 		{"missing share", "idle", "whole number", map[string]any{"idle": nil}},
 		{"fractional share", "idle", "whole number", map[string]any{"idle": 1.5}},
-		{"negative share", "_", "vms.rightsizing.idle", map[string]any{"idle": -1}},
-		{"share above 100", "_", "vms.rightsizing.oversized", map[string]any{"oversized": 101}},
-		{"sum above 100", "_", "add up to 101%", map[string]any{"idle": 50, "undersized": 51}},
+		{"negative share", "idle", "A share cannot be below 0%.", map[string]any{"idle": -1}},
+		{"share above 100", "oversized", "At most 100%.", map[string]any{"oversized": 101}},
+		{"sum above 100", "total", "The shares add up to 101%. Together they can be 100% at most, so take 1 off one or more.", map[string]any{"idle": 50, "undersized": 51}},
 		{"missing age", "min", "whole number", map[string]any{"min": ""}},
 		{"fractional age", "max", "whole number", map[string]any{"max": "30.5"}},
-		{"age below 1", "_", "snapshotAgeDays", map[string]any{"min": 0}},
-		{"age above 3650", "_", "snapshotAgeDays", map[string]any{"max": 3651}},
-		{"reversed range", "_", "min no more than max", map[string]any{"min": 100, "max": 99}},
+		{"age below 1", "min", "From 1 to 3,650 days.", map[string]any{"min": 0}},
+		{"age above 3650", "max", "From 1 to 3,650 days.", map[string]any{"max": 3651}},
+		{"reversed range", "min", "The youngest is older than the oldest. Make it 99 days or less, or raise the oldest.", map[string]any{"min": 100, "max": 99}},
+		{"huge share", "idle", "At most 100%.", map[string]any{"idle": 1_000_000_000_000}},
 		{"unknown role", "pins", "valid role", map[string]any{"pins": map[int]string{1: "large"}}},
 		{"VM removed by Activity", "pins", "VM 3 no longer exists", map[string]any{"pins": map[int]string{3: "idle"}}},
 		{"number reserved but never added", "pins", "VM 46 no longer exists", map[string]any{"pins": map[int]string{46: "normal"}}},
@@ -218,6 +220,78 @@ func TestRightsizingChangeSettlesActivityOnNewRoleVMs(t *testing.T) {
 	for _, h := range c.applied().sim.Life().Clusters() {
 		if h.Key == key && h.Off != 1 {
 			t.Errorf("VM pinned powered off is not off: %+v", h)
+		}
+	}
+}
+
+func TestRightsizingZeroSharesRestoreUsualWorkload(t *testing.T) {
+	sc := lively(t)
+	sc.Defaults.VMs.Rightsizing = &scenario.Rightsizing{Idle: 100}
+	c := newCtl(t, sc, "", "rightsizing-zero")
+	key := "dc-01/cluster-01"
+	q := map[string]string{"cluster": key}
+	assertUsualWorkload := func(key string) {
+		t.Helper()
+		for _, vm := range c.findCluster(key).LiveVMs() {
+			if vm.Role != "" || vm.RightSized {
+				t.Fatalf("%s with zero shares has role %q and RightSized=%t", vm.Name, vm.Role, vm.RightSized)
+			}
+		}
+	}
+	must(t, c, "rightsizing", q, map[string]any{"follow": false, "idle": 0})
+	assertUsualWorkload(key)
+	detail, err := c.Cluster(key)
+	if err != nil || detail.Rightsizing.Follow {
+		t.Fatalf("zero shares must still override the nonzero defaults: %+v, %v", detail, err)
+	}
+	must(t, c, "rightsizing", nil, map[string]any{"idle": 0})
+	if rs := c.applied().sc.Defaults.VMs.Rightsizing; rs != nil {
+		t.Errorf("zero defaults with the built-in age should be omitted, got %+v", rs)
+	}
+	assertUsualWorkload("dc-01/cluster-02")
+
+	must(t, c, "rightsizing", q, map[string]any{"min": 42, "max": 42})
+	assertUsualWorkload(key)
+	must(t, c, "rightsizing", q, map[string]any{"pins": map[int]string{1: scenario.RoleOldSnapshot}})
+	vms := c.findCluster(key).LiveVMs()
+	if vms[0].Role != scenario.RoleOldSnapshot || vms[0].SnapshotAge != 42*24*time.Hour {
+		t.Errorf("pinned snapshot did not use the custom age with zero shares: role %q, age %s", vms[0].Role, vms[0].SnapshotAge)
+	}
+	if vms[1].Role != "" || !vms[1].RightSized {
+		t.Errorf("the remaining VMs should keep the workload used when pins give roles: role %q, RightSized=%t", vms[1].Role, vms[1].RightSized)
+	}
+}
+
+func TestRightsizingUnusedDefaultsKeepRunningSimulator(t *testing.T) {
+	sc := lively(t)
+	for _, key := range sc.ClusterKeys() {
+		override(sc, key).VMs.Rightsizing = &scenario.Rightsizing{Idle: 100}
+	}
+	c := newCtl(t, sc, "", "rightsizing-unused-defaults")
+	before := c.applied()
+	plan := preview(t, c, "rightsizing", nil, map[string]any{"oversized": 100})
+	wantContains(t, plan, "No cluster follows the defaults")
+	if strings.Contains(plan, "sign in again") {
+		t.Errorf("the preview promises a sign-in for unused defaults: %s", plan)
+	}
+	must(t, c, "rightsizing", nil, map[string]any{"oversized": 100})
+	after := c.applied()
+	if after.sim != before.sim || after.topo != before.topo || after.version != before.version {
+		t.Error("changing unused defaults rebuilt the served inventory")
+	}
+	stored, err := loadState(c.statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := decodeScenarioJSON(stored.Scenario, sc)
+	if err != nil || saved.Defaults.VMs.Rightsizing.Share(scenario.RoleOversized) != 100 {
+		t.Fatalf("new defaults did not persist: %+v, %v", saved, err)
+	}
+	key := "dc-01/cluster-01"
+	must(t, c, "rightsizing", map[string]string{"cluster": key}, map[string]any{"follow": true})
+	for _, vm := range c.findCluster(key).LiveVMs() {
+		if vm.Role != scenario.RoleOversized {
+			t.Errorf("%s did not receive the newly followed defaults: %q", vm.Name, vm.Role)
 		}
 	}
 }

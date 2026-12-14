@@ -632,6 +632,11 @@ func decodeScenarioJSON(b []byte, base *scenario.Scenario) (*scenario.Scenario, 
 // in place.
 func topologyForm(sc *scenario.Scenario) string {
 	s := Strip(sc)
+	// Unused rightsizing defaults affect only the saved scenario. Any cluster
+	// that starts inheriting them also changes the topology form.
+	if s.Defaults.VMs.Rightsizing != nil && !hasRightsizingFollowers(s) {
+		s.Defaults.VMs.Rightsizing = nil
+	}
 	b, _ := json.Marshal(struct {
 		Seed, Tel       string
 		DC              []scenario.Datacenter

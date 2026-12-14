@@ -242,6 +242,12 @@ func (r *Rightsizing) Share(role string) int {
 	return 0
 }
 
+// HasShares reports whether the shares assign any roles. An empty group can
+// override nonzero defaults or set an age for pinned snapshots.
+func (r *Rightsizing) HasShares() bool {
+	return r != nil && (r.Idle > 0 || r.PoweredOff > 0 || r.Oversized > 0 || r.Undersized > 0 || r.OldSnapshots > 0)
+}
+
 // SnapshotAge is the range of old-snapshot ages in days, with its default.
 func (r *Rightsizing) SnapshotAge() Range {
 	if r == nil || r.SnapshotAgeDays == nil {

@@ -391,7 +391,7 @@ func assignRole(cl *Cluster, vm *VM) {
 	vm.Created = createdBefore.Add(-time.Duration(days)*24*time.Hour - time.Duration(hashNumber(vm.Key, "created-at")%36000)*time.Second)
 	rs := cl.Spec.VMs.Rightsizing
 	vm.Role = RoleForVM(vm, rs, cl.VMRoles)
-	vm.RightSized = vm.Role == "" && (rs != nil || cl.hasPinnedVM)
+	vm.RightSized = vm.Role == "" && (rs.HasShares() || cl.hasPinnedVM)
 	switch vm.Role {
 	case scenario.RoleOversized:
 		vm.CPUs, vm.MemoryMB = OversizedCPUs, OversizedMemoryMB

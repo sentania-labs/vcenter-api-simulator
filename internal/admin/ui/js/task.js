@@ -256,7 +256,14 @@ export function taskScreen(kind, query, tab, title) {
       if (!k) return;
       F[k] = el.type === 'checkbox' ? el.checked : el.value;
       if (k === 'pw') F.copied = false;
-      if (F._err) { delete F._err[k]; delete F._err._; }
+      if (F._err) {
+        delete F._err[k];
+        delete F._err._;
+        if (rightsizing && !LOCAL.has(k) && !k.startsWith('_')) {
+          delete F._err.total;
+          if (k === 'max') delete F._err.min;
+        }
+      }
       if (ctx.data) follow(F, k, ctx.data.form);
       if (el.type === 'radio' || el.type === 'checkbox' || el.tagName === 'SELECT' || el.dataset.rr !== undefined) ctx.rerender();
       if (!LOCAL.has(k) && !k.startsWith('_') && !k.endsWith('_find')) preview(ctx);
@@ -331,7 +338,11 @@ export function taskScreen(kind, query, tab, title) {
     catch (e) { F._busy = false; F._err = { _: e.message }; ctx.rerender(); window.scrollTo(0, 0); return; }
     F._busy = false;
     if (r.errors) {
-      F._err = r.errors; ctx.rerender();
+      F._err = r.errors;
+      if (rightsizing && Object.keys(r.errors).some((k) => k !== 'at' && k !== '_')) {
+        ctx.data.plan = { ...fixPlan, extra: ctx.data.plan?.extra };
+      }
+      ctx.rerender();
       const first = document.querySelector('.lat-hint--bad');
       if (first) first.scrollIntoView({ block: 'center' }); else window.scrollTo(0, 0);
       return;

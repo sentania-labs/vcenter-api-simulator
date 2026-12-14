@@ -34,6 +34,19 @@ func followsRightsizing(sc *scenario.Scenario, key string) bool {
 	return spec.VMs.Rightsizing == nil
 }
 
+func hasRightsizingFollowers(sc *scenario.Scenario) bool {
+	own := make(map[string]bool, len(sc.Clusters))
+	for _, cl := range sc.Clusters {
+		own[cl.Key] = cl.VMs.Rightsizing != nil
+	}
+	for _, key := range sc.ClusterKeys() {
+		if !own[key] {
+			return true
+		}
+	}
+	return false
+}
+
 func roleKey(role string) string {
 	if role == "" {
 		return scenario.RoleNormal
@@ -142,21 +155,52 @@ func formRightsizing(c *Controller, q map[string]string, _ Caller) (*Form, error
 }
 
 func (in rightsizingFields) settings(p *Plan) *scenario.Rightsizing {
+	total := 0
+	sharesOK := true
 	for _, field := range []struct {
 		key string
 		in  N
 	}{
 		{"idle", in.Idle}, {"poweredOff", in.PoweredOff}, {"oversized", in.Oversized},
 		{"undersized", in.Undersized}, {"oldSnapshots", in.OldSnapshots},
-		{"min", in.Min}, {"max", in.Max},
 	} {
-		if !field.in.OK {
-			p.bad(field.key, "Type a whole number.")
+		switch {
+		case !field.in.OK:
+			p.bad(field.key, "Type a whole number from 0 to 100.")
+		case field.in.V < 0:
+			p.bad(field.key, "A share cannot be below 0%%.")
+		case field.in.V > 100:
+			p.bad(field.key, "At most 100%%.")
+		default:
+			total += field.in.V
+			continue
 		}
+		sharesOK = false
+	}
+	if sharesOK && total > 100 {
+		p.bad("total", "The shares add up to %d%%. Together they can be 100%% at most, so take %d off one or more.", total, total-100)
+	}
+	for _, field := range []struct {
+		key string
+		in  N
+	}{{"min", in.Min}, {"max", in.Max}} {
+		if !field.in.OK {
+			p.bad(field.key, "Type a whole number of days from 1 to 3,650.")
+		} else if !field.in.in(1, 3650) {
+			p.bad(field.key, "From 1 to 3,650 days.")
+		}
+	}
+	if p.Errors["min"] == "" && p.Errors["max"] == "" && in.Min.V > in.Max.V {
+		p.bad("min", "The youngest is older than the oldest. Make it %s days or less, or raise the oldest.", num(in.Max.V))
+	}
+	var empty *scenario.Rightsizing
+	age := scenario.Range{Min: in.Min.V, Max: in.Max.V}
+	if len(p.Errors) == 0 && total == 0 && age == empty.SnapshotAge() {
+		return nil
 	}
 	return &scenario.Rightsizing{
 		Idle: in.Idle.V, PoweredOff: in.PoweredOff.V, Oversized: in.Oversized.V, Undersized: in.Undersized.V,
-		OldSnapshots: in.OldSnapshots.V, SnapshotAgeDays: &scenario.Range{Min: in.Min.V, Max: in.Max.V},
+		OldSnapshots: in.OldSnapshots.V, SnapshotAgeDays: &age,
 	}
 }
 
@@ -187,6 +231,11 @@ func planRightsizing(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error
 			if err := rs.Validate("rightsizing"); err != nil {
 				p.bad("_", "%s", err)
 			}
+		}
+		if cl != nil && rs == nil {
+			// A missing override follows the defaults. An empty group gives
+			// this cluster zero shares even when the defaults are nonzero.
+			rs = &scenario.Rightsizing{}
 		}
 	}
 	if cl != nil && len(in.Pins) > 0 {
@@ -239,7 +288,9 @@ func planRightsizing(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error
 		p.Extra["unchanged"] = true
 		return p, nil
 	}
-	p.Sum = append(p.Sum, note("Connected tools will need to sign in again. VMs keep their identities."))
+	if cl != nil || hasRightsizingFollowers(r.sc) {
+		p.Sum = append(p.Sum, note("Connected tools will need to sign in again. VMs keep their identities."))
+	}
 	p.apply = func() (*Outcome, error) {
 		next := clone(r.sc)
 		done := "Changed the rightsizing defaults."
@@ -310,7 +361,7 @@ func previewRoles(cl *topology.Cluster, rs *scenario.Rightsizing, pins map[int]s
 
 func planRightsizingDefaults(p *Plan, r *running, rs *scenario.Rightsizing, counts map[string]int) {
 	cur := r.sc.Defaults.VMs.Rightsizing
-	changed := !sameRightsizing(cur, rs)
+	changed := !sameRightsizing(cur, rs) || (cur != nil && rs == nil)
 	own := []string{}
 	for _, cl := range r.topo.Clusters() {
 		label := bold(cl.Name + " in " + cl.Datacenter.Name)

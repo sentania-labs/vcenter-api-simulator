@@ -537,3 +537,58 @@ test('Rightsizing saves through the task endpoint immediately or at the chosen t
     globalThis.document = realDocument;
   }
 });
+
+test('Rightsizing labels actual role counts and explains pins in the panel and editor', () => {
+  const pins = roleVMs.map((vm, i) => ({ ...vm, pin: i === 0 ? 'idle' : 'normal' }));
+  const counts = { idle: 1, normal: 1 };
+  const cluster = {
+    key: rightsizingKey, name: 'cluster-01', dc: 'dc-01', hosts: [], vms: 2, storage: [],
+    vsan: 'vSAN ESA', version: 'ESX 9.1.1',
+    rightsizing: { follow: false, shares: {}, age: { min: 20, max: 120 }, counts, pins },
+  };
+  const screen = clusters.screen(['cluster', 'dc-01', 'cluster-01'], {});
+  const panel = text(screen.render(ctxOf(homeView), cluster));
+  assert.match(panel, /Share of VMs VMs with this role Idle 0% 1/);
+  assert.match(panel, /Counts include 2 pinned VMs\./);
+
+  const draft = { ...defaultShares, cluster: rightsizingKey, pins: { 1: 'idle', 9: 'normal' } };
+  const plan = { extra: { counts } };
+  const editor = text(rightsizingFields(draft, rightsizingOptions, plan));
+  assert.match(editor, /Share of VMs VMs with this role/);
+  assert.match(editor, /Counts include 2 pinned VMs\./);
+  const unpinned = text(rightsizingFields({ ...draft, pins: {} }, rightsizingOptions, plan));
+  assert.doesNotMatch(unpinned, /Counts include/);
+  const defaults = text(rightsizingFields(defaultShares, { ...rightsizingOptions, following: 1, vmCount: 2 }, plan));
+  assert.match(defaults, /Share of VMs VMs with this role/);
+  assert.doesNotMatch(defaults, /VMs it gives/);
+});
+
+test('Rightsizing shows server validation beside its fields and clears it on related edits', async () => {
+  const realFetch = globalThis.fetch, realDocument = globalThis.document;
+  const options = { ...rightsizingOptions, following: 1, vmCount: 2 };
+  const form = { title: 'Rightsizing defaults', options, crumbs: [['Clusters', '/clusters']] };
+  const screen = taskScreen('rightsizing', {}, 'clusters', form.title);
+  const ctx = { ...ctxOf(homeView, { ...defaultShares }), data: { form, plan: { sum: [{ t: 'This preview is stale.' }] } }, rerender() {} };
+  const render = () => String(screen.render(ctx, ctx.data));
+  try {
+    globalThis.document = { querySelector: () => ({ scrollIntoView() {} }) };
+    globalThis.fetch = async () => ({
+      ok: true, status: 200, headers: { get: () => 'application/json' },
+      json: async () => ({ errors: { total: 'Server total error.', min: 'Server age error.' } }),
+    });
+    await screen.actions.taskGo(ctx);
+    assert.match(render(), /id="e-total" role="alert">Server total error\./);
+    assert.match(render(), /id="e-min" role="alert">Server age error\./);
+    assert.match(render(), /Fix what is marked in red/);
+    assert.doesNotMatch(render(), /This preview is stale/);
+
+    screen.input(ctx, { dataset: { f: 'idle' }, value: '12' });
+    assert.doesNotMatch(render(), /Server total error/);
+    assert.match(render(), /Server age error/);
+    screen.input(ctx, { dataset: { f: 'max' }, value: '140' });
+    assert.doesNotMatch(render(), /Server age error/);
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.document = realDocument;
+  }
+});

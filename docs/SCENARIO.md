@@ -246,10 +246,12 @@ you save. Apply right away or schedule the change for later today.
 The console writes `defaults.vms.rightsizing`,
 `clusters[].vms.rightsizing` and `clusters[].vmRoles` to the saved scenario
 in `console.json`. The same fields and validation rules apply when loading a
-scenario file. Applied changes survive a restart. A rightsizing change rebuilds
-the simulated vCenter with the same VM identities, so connected tools sign in
-again. Activity skips power and backups for VMs with a role and explains when
-that leaves a cluster with no eligible VMs.
+scenario file. Applied changes survive a restart. Changes to a cluster's
+rightsizing rebuild the simulated vCenter with the same VM identities, so
+connected tools sign in again. Defaults saved while every cluster uses its own
+shares take effect when a cluster starts following them. Activity skips power
+and backups for VMs with a role and explains when that leaves a cluster with
+no eligible VMs.
 
 | Role | Configured | What a tool sees |
 |---|---|---|
@@ -267,7 +269,8 @@ pin must name a VM number from 1 to the cluster's highest VM number; if the
 console removes hosts or lowers VMs per host so a pinned VM goes away, that pin
 is dropped and noted in the change record. The
 roles take consecutive slices of the hash in the order of the table, so changing
-one share can move VMs between that role and the ones below it. In a cluster that gives roles (`rightsizing`, or `vmRoles` while at least one pin matches a live VM), a VM without a role
+one share can move VMs between that role and the ones below it. In a cluster
+with a positive rightsizing share or a pin on a live VM, a VM without a role
 carries a load its size fits: CPU about 50% on average and up to 80% at the day's
 peak, memory 74 to 88% used. If Activity removes the only pinned VM in a cluster
 with no `rightsizing` shares, the other VMs keep the right-sized load until the

@@ -14,10 +14,12 @@ const currentRole = (role) => !role ? 'VM no longer exists' : role === 'normal' 
 const countKey = (key) => key === 'oldSnapshots' ? 'oldSnapshot' : key;
 const total = (shares) => roles.reduce((sum, [key]) => sum + (shares[key] || 0), 0);
 const range = (age) => `${num(age.min)} to ${num(age.max)} days`;
+const countLabel = 'VMs with this role';
+const pinCountNote = (n) => n ? html`<p class="m-small" style="margin-top:4px">Counts include ${num(n)} pinned VMs.</p>` : '';
 
 function sharesTable(shares, counts, vms) {
   const cols = [{ h: 'Role', k: 'role' }, { h: 'Share of VMs', k: 'share', cls: 'num' }];
-  if (counts) cols.push({ h: 'VMs it gives', k: 'count', cls: 'num' });
+  if (counts) cols.push({ h: countLabel, k: 'count', cls: 'num' });
   const rows = roles.map(([key, name]) => ({ role: name, share: html`<b>${shares[key] || 0}%</b>`, count: counts && html`<b>${num(counts[countKey(key)])}</b>` }));
   rows.push({ _cls: 'rs-sum', role: 'Total', share: html`<b>${total(shares)}%</b> of 100`, count: counts && html`<b>${num(vms - (counts.normal || 0))}</b> of ${num(vms)}` });
   return html`<div class="rs-ro">${table(cols, rows)}</div>`;
@@ -42,6 +44,7 @@ export function rightsizingCard(ctx, c) {
   }
   return card('Rightsizing', html`<p class="m-small" style="margin-bottom:8px">${r.follow ? html`Follows the ${link('defaults', '/clusters')}` : 'Its own shares'}. A share of the VMs is given a lasting role that capacity tools look for; each VM keeps its role across restarts.</p>
     ${sharesTable(shares, r.counts, c.vms)}
+    ${pinCountNote(r.pins.filter((vm) => vm.role).length)}
     <dl class="m-kv rs-kv"><dt>Old snapshots</dt><dd>dated ${range(r.age)} back</dd>
       <dt>Pinned VMs</dt><dd>${r.pins.length ? join(r.pins.map((vm) => html`<code>${vm.name}</code> ${pinNames[vm.pin].toLowerCase()}${vm.role ? '' : ' (VM no longer exists)'}`), ', ') : 'None'}</dd>
       <dt>Without a role</dt><dd>${normal ? `${plural(normal, 'VM')}, carrying a normal load. Activity may power them off and back them up.` : c.vms ? html`None. ${badge('warn', 'Activity skips this cluster')} Activity never powers off or backs up a VM with a role.` : 'None. This cluster has no VMs.'}</dd></dl>
@@ -133,11 +136,12 @@ export function rightsizingFields(F, O, plan) {
     <span class="m-small">${F.follow ? html`The shares and snapshot age below are the ${link('defaults', '/clusters')}. Turn this off to give ${O.name} its own; they replace the defaults as a group.` : 'This cluster has its own shares and snapshot age. Turn this on to follow the defaults again; your numbers here are dropped.'}</span></div>`;
   return html`<div class="rs-sec"><h3>${isCluster ? 'Share of VMs given each role' : 'Default share of VMs given each role'}</h3>
     ${isCluster ? follow : ''}
-    <div class="rs-grid"><div class="h">Role</div><div class="h num">Share of VMs</div><div class="h num">VMs it gives</div>${rows}</div>
+    <div class="rs-grid"><div class="h">Role</div><div class="h num">Share of VMs</div><div class="h num">${countLabel}</div>${rows}</div>
     <div class="rs-meter ${sum > 100 ? 'over' : ''}" aria-hidden="true">${roles.filter(([key]) => shares[key]).map(([key]) => html`<i style="width:${shares[key] * 100 / Math.max(100, sum)}%"></i>`)}</div>
     <div class="rs-total"><span><b>Total ${sum} of 100%</b></span><span class="left">${sum > 100 ? `${sum - 100}% too much` : `${100 - sum}% left${counts ? `: ${plural(counts.normal || 0, 'VM')} of ${num(vms)} without a role` : ''}`}</span></div>
     ${hint('total', errors.total)}
-    <p class="m-small">${isCluster ? `Shares are whole percent of this cluster's VMs. With ${plural(vms, 'VM')} the counts are near the shares rather than exact, and changing one share can move VMs between that role and the ones below it.` : `Whole percent of each cluster's VMs. "VMs it gives" counts the ${plural(O.following, 'cluster')} that follow the defaults.`}</p></div>
+    ${isCluster ? pinCountNote(O.vms.filter((vm) => F.pins?.[vm.number]).length) : ''}
+    <p class="m-small">${isCluster ? `Shares are whole percent of this cluster's VMs. With ${plural(vms, 'VM')} the counts are near the shares rather than exact, and changing one share can move VMs between that role and the ones below it.` : `Whole percent of each cluster's VMs. Counts cover the ${plural(O.following, 'cluster')} that follow the defaults.`}</p></div>
     <div class="rs-sec"><h3>${isCluster ? 'Old snapshot age' : 'Default old snapshot age'}</h3>
     ${F.follow ? html`<p class="m-small">From the defaults: dated <b>${range(age)}</b> back.</p>` : html`<div class="rs-age"><label for="f-min">Dated between</label>${input('min', 'Youngest, in days', F, errors)}<span>days and</span>${input('max', 'Oldest, in days', F, errors)}<span>days back</span></div>
       ${hint('min', errors.min)}${hint('max', errors.max && `Oldest: ${errors.max}`)}
