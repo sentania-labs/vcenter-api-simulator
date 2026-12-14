@@ -102,7 +102,9 @@ const screen = {
   async load(ctx) {
     const form = await api('/task/config');
     const F = ctx.F;
-    if (F.text === undefined) {
+    // an editor nobody has typed in follows the configuration, also when it
+    // changed while the page was open (a scheduled change, Do it now)
+    if (F.text === undefined || (F.text === F.base && F.print !== form.values.base)) {
       F.text = form.values.yaml; F.base = form.values.yaml; F.print = form.values.base;
       F.checked = null; F.from = ''; rev++;
     }

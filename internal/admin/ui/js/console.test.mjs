@@ -726,3 +726,28 @@ test('a file just over the limit is not said to be the size of the limit', () =>
   const t = configModule.tooLarge('big.yaml', 1048577, 1048576);
   assert.match(t, /big\.yaml is 1,048,577 bytes, 1 byte more than this page takes \(1 MiB, 1,048,576 bytes\)/);
 });
+
+test('an unedited editor follows the configuration when it changed meanwhile; an edited one is kept', async () => {
+  const realFetch = globalThis.fetch;
+  const screen = config.screen(['config'], {});
+  let doc = 'seed: lab\nx: 1\n', print = 'p1';
+  globalThis.fetch = async () => {
+    const data = { title: 'Configuration as YAML', values: { yaml: doc, base: print }, options: { limit: 1048576 }, crumbs: [['Home', '/home']] };
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) };
+  };
+  try {
+    const ctx = { F: {} };
+    await screen.load(ctx);
+    assert.equal(ctx.F.text, 'seed: lab\nx: 1\n');
+    doc = 'seed: lab\n'; print = 'p2';
+    await screen.load(ctx);
+    assert.equal(ctx.F.text, 'seed: lab\n', 'the unedited editor kept the old document');
+    assert.equal(ctx.F.print, 'p2');
+    ctx.F.text = 'seed: lab\nmine: 1\n';
+    doc = 'seed: other\n'; print = 'p3';
+    await screen.load(ctx);
+    assert.equal(ctx.F.text, 'seed: lab\nmine: 1\n', 'typing was thrown away');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
