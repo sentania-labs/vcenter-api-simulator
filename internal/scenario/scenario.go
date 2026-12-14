@@ -902,7 +902,7 @@ func (c ClusterSpec) check(where string) error {
 	case c.VMs.DisksPerVM < 1:
 		return fmt.Errorf("scenario: %s: vms.disksPerVM must be at least 1", where)
 	case c.VMs.DisksPerVM > MaxDisksPerVM:
-		return fmt.Errorf("scenario: %s: vms.disksPerVM can be at most %d, the disks one SCSI controller takes", where, MaxDisksPerVM)
+		return fmt.Errorf("scenario: %s: a VM has one SCSI controller, which takes %d disks, so vms.disksPerVM can be at most %d", where, MaxDisksPerVM, MaxDisksPerVM)
 	}
 	return c.VMs.Rightsizing.Validate(where)
 }

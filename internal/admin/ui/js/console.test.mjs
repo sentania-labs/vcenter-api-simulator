@@ -767,3 +767,13 @@ test('a document that starts with a blank line is put in the editor as it is', (
     globalThis.document = realDocument;
   }
 });
+
+test('a long key in the problem list wraps inside the card', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const css = await readFile(new URL('../app.css', import.meta.url), 'utf8');
+  // every block for exactly this selector, together
+  const rule = (sel) => css.split('}').filter((b) => b.split('{')[0].trim().split('\n').pop().trim() === sel).join(';');
+  assert.match(rule('.y-errs li > span'), /overflow-wrap: anywhere/);
+  assert.match(rule('.y-errs li > span'), /min-width: 0/);
+  assert.match(rule('.y-errs li'), /min-width: 0/);
+});
