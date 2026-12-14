@@ -797,11 +797,19 @@ func (l *Life) AddVM(cluster string, pick uint64) (string, string, error) {
 	te, chain := l.head(ctx, types.Event{Datacenter: l.where(refs, to.ref).Datacenter}, types.TaskInfo{Name: "CreateVM_Task", DescriptionId: "Folder.createVm", Entity: &folder.Self, EntityName: folder.Name, Reason: byUser(), QueueTime: queued})
 	l.s.tasks = newTaskWaiter(ctx)
 	err := l.s.createVM(ctx, refs, vm)
-	if err == nil && vm.Role == scenario.RoleOldSnapshot {
-		obj := l.reg.Get(refs.VMs[len(refs.VMs)-1]).(*simulator.VirtualMachine)
-		err = l.s.takeOldSnapshot(ctx, obj, vm)
-	}
 	vm.Host = built
+	var ref types.ManagedObjectReference
+	if err == nil {
+		ref = refs.VMs[len(refs.VMs)-1]
+		if l.s.vmRefSpan > 0 {
+			start := refNumber(ref) - l.s.vmRefOffset
+			l.s.registry.SetMorefRange(vm.Serial, registry.MorefRange{Start: start, End: start + l.s.vmRefSpan})
+		}
+		if vm.Role == scenario.RoleOldSnapshot {
+			obj := l.reg.Get(ref).(*simulator.VirtualMachine)
+			err = l.s.takeReservedOldSnapshot(ctx, obj, vm)
+		}
+	}
 	ctx.Map.RemoveHandler(l.s.tasks)
 	l.s.tasks = nil
 	if ds != nil {
@@ -811,11 +819,6 @@ func (l *Life) AddVM(cluster string, pick uint64) (string, string, error) {
 		return "", "", err
 	}
 	cl.VMHigh = number
-	ref := refs.VMs[len(refs.VMs)-1]
-	if l.s.vmRefSpan > 0 {
-		start := refNumber(ref) - l.s.vmRefOffset
-		l.s.registry.SetMorefRange(vm.Serial, registry.MorefRange{Start: start, End: start + l.s.vmRefSpan})
-	}
 	lv := &lifeVM{ref: ref, vm: vm}
 	l.vms[cluster][vm.Name] = lv
 	cl.SetLiveVMs(append(append([]*topology.VM(nil), cl.LiveVMs()...), vm))

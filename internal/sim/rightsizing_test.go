@@ -490,6 +490,11 @@ func TestActivityAddOldSnapshotVMRebuilds(t *testing.T) {
 	if addedBefore == nil || addedBefore.vm.Role != scenario.RoleOldSnapshot {
 		t.Fatalf("added VM %s: got %+v, want oldSnapshot role", name, addedBefore)
 	}
+	addedObj := l.reg.Get(addedBefore.ref).(*simulator.VirtualMachine)
+	if addedObj.Snapshot == nil || len(addedObj.Snapshot.RootSnapshotList) != 1 {
+		t.Fatalf("added VM %s missing old snapshot before rebuild", name)
+	}
+	snapBefore := addedObj.Snapshot.RootSnapshotList[0].Snapshot
 	if err := reg1.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -519,10 +524,149 @@ func TestActivityAddOldSnapshotVMRebuilds(t *testing.T) {
 			obj := ctx.Map.Get(s2.Clusters[0].VMs[i]).(*simulator.VirtualMachine)
 			if obj.Snapshot == nil || len(obj.Snapshot.RootSnapshotList) != 1 {
 				t.Errorf("rebuilt added VM %s missing old snapshot", vm.Name)
+			} else if got := obj.Snapshot.RootSnapshotList[0].Snapshot; got != snapBefore {
+				t.Errorf("rebuilt added VM %s snapshot MoRef changed: before %v, after %v", vm.Name, snapBefore, got)
 			}
 		}
 	}
 	if !found {
 		t.Fatalf("added VM %s not found after rebuild", name)
+	}
+}
+
+// Old snapshot MoRefs stay stable across any number of restarts with Activity
+// adding and removing VMs in between, and are never reused by another VM.
+func TestOldSnapshotMoRefsStableAcrossActivityAndRestarts(t *testing.T) {
+	dir := t.TempDir()
+	regPath := filepath.Join(dir, "registry.json")
+
+	added := map[string][]int{}
+	removed := map[string][]int{}
+	makeSc := func() *scenario.Scenario {
+		sc := lifeScenario(t)
+		sc.Defaults.Hosts = 3
+		sc.Defaults.VMs.PerHost = scenario.IntPtr(3)
+		sc.Defaults.VMs.Rightsizing = &scenario.Rightsizing{OldSnapshots: 40}
+		for _, key := range []string{"dc-01/cluster-01", "dc-01/cluster-02"} {
+			if len(added[key]) > 0 || len(removed[key]) > 0 {
+				sc.Clusters = append(sc.Clusters, scenario.ClusterOverride{
+					Key:        key,
+					AddedVMs:   append([]int(nil), added[key]...),
+					RemovedVMs: append([]int(nil), removed[key]...),
+				})
+			}
+		}
+		if err := sc.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		return sc
+	}
+
+	snapRefs := func(s *Simulator) map[string]types.ManagedObjectReference {
+		ctx := s.model.Service.Context
+		out := map[string]types.ManagedObjectReference{}
+		for _, cl := range s.Clusters {
+			for _, vm := range cl.Cluster.LiveVMs() {
+				if vm.Role != scenario.RoleOldSnapshot {
+					continue
+				}
+				lv := s.Life().vms[cl.Cluster.Key][vm.Name]
+				obj := ctx.Map.Get(lv.ref).(*simulator.VirtualMachine)
+				if obj.Snapshot == nil || len(obj.Snapshot.RootSnapshotList) != 1 {
+					t.Fatalf("%s missing old snapshot", vm.Key)
+				}
+				out[vm.Key] = obj.Snapshot.RootSnapshotList[0].Snapshot
+			}
+		}
+		return out
+	}
+
+	ownerOf := map[types.ManagedObjectReference]string{}
+	recordAndCheckUnique := func(stage string, snaps map[string]types.ManagedObjectReference) {
+		t.Helper()
+		for vmKey, ref := range snaps {
+			if prev, ok := ownerOf[ref]; ok && prev != vmKey {
+				t.Fatalf("%s: snapshot MoRef %v moved from %s to %s", stage, ref, prev, vmKey)
+			}
+			ownerOf[ref] = vmKey
+		}
+	}
+
+	openSim := func() (*Simulator, *registry.Registry) {
+		sc := makeSc()
+		reg, err := registry.Open(regPath, sc.Seed, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := New(Options{Topology: topology.Generate(sc, reg), Registry: reg, Now: func() time.Time { return time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Close)
+		l := s.Life()
+		l.VMAdded = func(cl string, n int) { added[cl] = append(added[cl], n) }
+		l.VMRemoved = func(cl string, n int) { removed[cl] = append(removed[cl], n) }
+		return s, reg
+	}
+
+	// Start, add 8 VMs and remove 2 VMs with Activity, then restart.
+	s1, reg1 := openSim()
+	initial := snapRefs(s1)
+	if len(initial) == 0 {
+		t.Fatal("no initial old snapshots")
+	}
+	recordAndCheckUnique("initial", initial)
+	keys := []string{"dc-01/cluster-01", "dc-01/cluster-02"}
+	for i := 0; i < 8; i++ {
+		if _, _, err := s1.Life().AddVM(keys[i%2], uint64(i+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := s1.Life().RemoveVM(keys[i%2], uint64(i+1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beforeRestart1 := snapRefs(s1)
+	if len(beforeRestart1) <= len(initial) {
+		t.Fatalf("expected Activity to add at least one oldSnapshot VM (had %d, now %d)", len(initial), len(beforeRestart1))
+	}
+	recordAndCheckUnique("before restart 1", beforeRestart1)
+	if err := reg1.Save(); err != nil {
+		t.Fatal(err)
+	}
+	s1.Close()
+
+	// Restart 1: every old snapshot MoRef must match beforeRestart1.
+	s2, reg2 := openSim()
+	afterRestart1 := snapRefs(s2)
+	recordAndCheckUnique("after restart 1", afterRestart1)
+	if !reflect.DeepEqual(beforeRestart1, afterRestart1) {
+		t.Fatalf("snapshot MoRefs changed on restart 1:\nbefore: %v\nafter:  %v", beforeRestart1, afterRestart1)
+	}
+
+	// More Activity adds and removes, then Restart 2.
+	for i := 0; i < 4; i++ {
+		if _, _, err := s2.Life().AddVM(keys[i%2], uint64(i+10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s2.Life().RemoveVM(keys[0], 99); err != nil {
+		t.Fatal(err)
+	}
+	beforeRestart2 := snapRefs(s2)
+	recordAndCheckUnique("before restart 2", beforeRestart2)
+	if err := reg2.Save(); err != nil {
+		t.Fatal(err)
+	}
+	s2.Close()
+
+	// Restart 2: every old snapshot MoRef must still match beforeRestart2.
+	s3, _ := openSim()
+	defer s3.Close()
+	afterRestart2 := snapRefs(s3)
+	recordAndCheckUnique("after restart 2", afterRestart2)
+	if !reflect.DeepEqual(beforeRestart2, afterRestart2) {
+		t.Fatalf("snapshot MoRefs changed on restart 2:\nbefore: %v\nafter:  %v", beforeRestart2, afterRestart2)
 	}
 }
