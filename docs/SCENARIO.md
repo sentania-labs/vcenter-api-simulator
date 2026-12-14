@@ -134,7 +134,7 @@ defaults:                   # per-cluster defaults (built-in values shown)
     localDevices: 1         # NVMe devices with a local VMFS datastore
   vms:
     perHost: 2
-    disksPerVM: 1           # virtual-disk and vscsi entities per VM
+    disksPerVM: 1           # virtual-disk and vscsi entities per VM (1 to 29)
     rightsizing:            # optional; % of VMs given a lasting role, see "Rightsizing and reclamation"
       idle: 10              #   well under 100 MHz, almost no I/O
       poweredOff: 5         #   built powered off and left off
