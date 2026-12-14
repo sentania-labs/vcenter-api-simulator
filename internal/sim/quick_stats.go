@@ -17,6 +17,8 @@ func quickStatsProperty(prop types.DynamicProperty, n *workloadNode, w workload,
 		q.OverallCpuDemand = int32(w.demand)
 		q.GuestMemoryUsage = int32(w.activeMemory)
 		q.HostMemoryUsage = int32(w.memory)
+		q.BalloonedMemory = int32(w.balloon)
+		q.SwappedMemory = int32(w.swapped)
 		q.UptimeSeconds = uptime
 		return q
 	}
@@ -70,6 +72,10 @@ func quickStatsProperty(prop types.DynamicProperty, n *workloadNode, w workload,
 				prop.Val = int32(w.activeMemory)
 			case "hostMemoryUsage", "overallMemoryUsage":
 				prop.Val = int32(w.memory)
+			case "balloonedMemory":
+				prop.Val = int32(w.balloon)
+			case "swappedMemory":
+				prop.Val = int32(w.swapped)
 			case "uptime", "uptimeSeconds":
 				prop.Val = uptime
 			}
