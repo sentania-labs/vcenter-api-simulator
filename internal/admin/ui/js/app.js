@@ -7,7 +7,6 @@
 // One request, /api/home, tells the shell everything it shows on every
 // screen, so the header, the tabs and Home can never disagree.
 import { api, polling, html, raw, join, esc, badge, btn, lbtn, rich, plain, plural, timeText, newPassword, unknownToolAddress } from './lib.js';
-import { runScheduledNow } from './task.js';
 import home from './home.js';
 import clusters from './clusters.js';
 import storage from './storage.js';
@@ -136,8 +135,8 @@ function bars() {
   if (!h.running) out.push(html`<div class="m-topbar warn" role="status"><span><b>The simulator is paused.</b> It refuses every connection until you resume. Nothing has been lost.</span><span class="acts">${btn('Resume', 'resume', 'lat-btn--primary')}</span></div>`);
   if (h.failure) out.push(html`<div class="m-topbar bad" role="alert"><span><b>${h.failure.what}</b> ${h.failure.why} ${h.failure.fix}</span><span class="acts">${btn('Try again', 'retry', 'lat-btn--primary')}${btn('Hide this', 'dismissFailure')}</span></div>`);
   const s = h.scheduled;
-  if (s.length === 1 && !onHome) out.push(html`<div class="m-topbar info" role="status"><span>${s[0].needsConfirm ? html`<b>Needs your approval again:</b> ${s[0].text}. It was due at ${timeText(s[0].at)}, but what the simulator contains changed after you approved it, so nothing was done.` : html`<b>Scheduled for ${timeText(s[0].at)}:</b> ${s[0].text}. Nothing has changed yet.`}</span><span class="acts">${btn('Do it now', 'schedNow', '', { id: s[0].id })}${btn('Cancel it', 'schedCancel', '', { id: s[0].id })}</span></div>`);
-  else if (s.length > 1 && !onHome) out.push(html`<div class="m-topbar info" role="status"><span><b>${s.length} changes are scheduled${s.some((x) => x.needsConfirm) ? ', and some need your approval again' : ''}.</b> The next is at ${timeText(s[0].at)}: ${s[0].text.charAt(0).toLowerCase() + s[0].text.slice(1)}. Nothing has changed yet.</span><span class="acts">${lbtn('See them all on Home', '/home')}</span></div>`);
+  if (s.length === 1 && !onHome) out.push(html`<div class="m-topbar info" role="status"><span><b>Scheduled for ${timeText(s[0].at)}:</b> ${s[0].text}. Nothing has changed yet.</span><span class="acts">${btn('Do it now', 'schedNow', '', { id: s[0].id })}${btn('Cancel it', 'schedCancel', '', { id: s[0].id })}</span></div>`);
+  else if (s.length > 1 && !onHome) out.push(html`<div class="m-topbar info" role="status"><span><b>${s.length} changes are scheduled.</b> The next is at ${timeText(s[0].at)}: ${s[0].text.charAt(0).toLowerCase() + s[0].text.slice(1)}. Nothing has changed yet.</span><span class="acts">${lbtn('See them all on Home', '/home')}</span></div>`);
   return join(out);
 }
 
@@ -259,8 +258,7 @@ const common = {
   },
   async schedNow(c, el) {
     await ctx.act(async () => {
-      const r = await runScheduledNow(el.dataset.id, confirm);
-      if (!r) return null;
+      const r = await api(`/scheduled/${el.dataset.id}/now`, { method: 'POST' });
       if (r.failed) return { done: '' };
       ctx.marks = r.outcome.marks || [];
       return { done: `**${r.outcome.lead || 'Done.'}** ${r.outcome.done}`, tone: r.outcome.tone };

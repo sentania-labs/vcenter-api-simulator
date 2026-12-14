@@ -417,7 +417,6 @@ func planReplace(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 	p.Sum = append(p.Sum,
 		note("Users, the certificate, recorded requests and any other slowness or faults are kept."),
 		note("One full collection by a tool will be about %s requests (%s). Now it is about %s requests (%s).", num(after.All.Calls), megabytes(after.All.Bytes), num(before.All.Calls), megabytes(before.All.Bytes)))
-	p.scope = scopeOf(c)
 	p.Confirm = &Confirm{Title: "Replace the whole environment?", OK: "Yes, replace everything", Body: []string{
 		fmt.Sprintf("Everything there is now will be removed: %s. %s will be built in their place.", gone, upper1(plural(after.Clusters, "new cluster"))),
 		"This cannot be undone. Your tool will see everything it knew as deleted."}}

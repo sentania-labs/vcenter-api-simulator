@@ -125,11 +125,7 @@ func do(t *testing.T, c *Controller, kind string, q map[string]string, set map[s
 	for k, v := range set {
 		form.Values[k] = v
 	}
-	who := Caller{Host: "console.test:9090"}
-	r, err := c.TaskRun(kind, params(t, form.Values), nil, "", who)
-	if err == nil && r.Confirm != nil {
-		r, err = c.TaskRun(kind, params(t, form.Values), nil, r.Confirm.Approval, who)
-	}
+	r, err := c.TaskRun(kind, params(t, form.Values), nil, true, Caller{Host: "console.test:9090"})
 	if err != nil {
 		t.Fatalf("%s: %v", kind, err)
 	}
@@ -374,7 +370,7 @@ func TestReplaceEverythingAsksFirstThenBuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	form.Values["start"], form.Values["key"] = "tiny", "lab-b"
-	r, err := c.TaskRun("replace-everything", params(t, form.Values), nil, "", Caller{})
+	r, err := c.TaskRun("replace-everything", params(t, form.Values), nil, false, Caller{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1245,7 +1241,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 	must(t, c, "add-cluster", nil, map[string]any{"hosts": 3, "vms": 1})
 	at := ck.now().Add(4 * time.Minute)
 	form, _ := c.TaskForm("add-hosts", map[string]string{"cluster": "dc-01/cluster-02"}, Caller{})
-	r, err := c.TaskRun("add-hosts", params(t, form.Values), &at, "", Caller{})
+	r, err := c.TaskRun("add-hosts", params(t, form.Values), &at, false, Caller{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1265,7 +1261,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 
 	// a second one, then cancel it
 	later := ck.now().Add(9 * time.Minute)
-	r, err = c.TaskRun("idle", params(t, map[string]any{"idle": "1 hour"}), &later, "", Caller{})
+	r, err = c.TaskRun("idle", params(t, map[string]any{"idle": "1 hour"}), &later, false, Caller{})
 	if err != nil || r.Scheduled == nil {
 		t.Fatalf("second schedule: %+v %v", r, err)
 	}
@@ -1280,7 +1276,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 
 	// "Do it now" makes the first one
 	id := c.Home().Scheduled[0].ID
-	now, err := c.ScheduledNow(id, "", Caller{})
+	now, err := c.ScheduledNow(id)
 	if err != nil || now.Outcome == nil {
 		t.Fatalf("do it now: %+v %v", now, err)
 	}
@@ -1293,14 +1289,14 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 
 	// a change scheduled for a cluster that is then removed fails cleanly,
 	// with its own values kept for "Try again"
-	r, err = c.TaskRun("add-hosts", params(t, form.Values), &at, "", Caller{})
+	r, err = c.TaskRun("add-hosts", params(t, form.Values), &at, false, Caller{})
 	if err != nil || r.Scheduled == nil {
 		t.Fatal("schedule again")
 	}
 	if _, err := c.RemoveCluster("dc-01/cluster-02"); err != nil {
 		t.Fatal(err)
 	}
-	res, err := c.ScheduledNow(r.Scheduled.ID, "", Caller{})
+	res, err := c.ScheduledNow(r.Scheduled.ID)
 	if err != nil || !res.Failed {
 		t.Fatalf("a change to a removed cluster: %+v %v", res, err)
 	}
@@ -1316,7 +1312,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 
 	// a time that has passed is refused
 	past := ck.now().Add(-time.Minute)
-	r, _ = c.TaskRun("idle", params(t, map[string]any{"idle": "1 hour"}), &past, "", Caller{})
+	r, _ = c.TaskRun("idle", params(t, map[string]any{"idle": "1 hour"}), &past, false, Caller{})
 	if r.Errors["at"] == "" {
 		t.Error("a time in the past was accepted")
 	}
@@ -1325,7 +1321,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 func TestScheduledChangeFiresOnItsOwn(t *testing.T) {
 	c := newCtl(t, small(t), "", "t")
 	at := time.Now().Add(300 * time.Millisecond)
-	r, err := c.TaskRun("idle", params(t, map[string]any{"idle": "8 hours"}), &at, "", Caller{})
+	r, err := c.TaskRun("idle", params(t, map[string]any{"idle": "8 hours"}), &at, false, Caller{})
 	if err != nil || r.Scheduled == nil {
 		t.Fatalf("%+v %v", r, err)
 	}
@@ -1387,7 +1383,7 @@ func TestStateSurvivesRestart(t *testing.T) {
 	must(t, c, "add-nfs", nil, nil)
 	must(t, c, "fault", map[string]string{"preset": "slow"}, nil)
 	at := time.Now().Add(time.Hour)
-	if r, err := c.TaskRun("idle", params(t, map[string]any{"idle": "1 day"}), &at, "", Caller{}); err != nil || r.Scheduled == nil {
+	if r, err := c.TaskRun("idle", params(t, map[string]any{"idle": "1 day"}), &at, false, Caller{}); err != nil || r.Scheduled == nil {
 		t.Fatal("schedule")
 	}
 	before := identities(c)
@@ -1743,7 +1739,7 @@ func TestScheduledReplaceEverythingNeedsConfirmation(t *testing.T) {
 	before := identities(c)
 	at := ck.now().Add(10 * time.Minute)
 
-	r, err := c.TaskRun("replace-everything", raw, &at, "", Caller{})
+	r, err := c.TaskRun("replace-everything", raw, &at, false, Caller{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1752,21 +1748,52 @@ func TestScheduledReplaceEverythingNeedsConfirmation(t *testing.T) {
 	}
 	wantContains(t, strings.Join(r.Confirm.Body, "\n"), timeToken(at))
 
-	r, err = c.TaskRun("replace-everything", raw, &at, r.Confirm.Approval, Caller{})
+	r, err = c.TaskRun("replace-everything", raw, &at, true, Caller{})
 	if err != nil || r.Scheduled == nil {
 		t.Fatalf("confirmed schedule: %+v %v", r, err)
 	}
 	id := r.Scheduled.ID
 
-	r, err = c.ScheduledNow(id, "", Caller{})
-	if err != nil || r.Confirm == nil || r.Outcome != nil {
-		t.Fatalf("run early without a yes: %+v %v", r, err)
+	// it was confirmed when it was scheduled: "Do it now" does not ask again
+	r, err = c.ScheduledNow(id)
+	if err != nil || r.Confirm != nil || r.Outcome == nil {
+		t.Fatalf("run early: %+v %v", r, err)
 	}
-	if len(c.Home().Scheduled) != 1 || fmt.Sprint(identities(c)) != fmt.Sprint(before) {
-		t.Fatal("asking changed something")
+	if len(c.Home().Scheduled) != 0 || fmt.Sprint(identities(c)) == fmt.Sprint(before) {
+		t.Fatal("not replaced")
 	}
-	r, err = c.ScheduledNow(id, r.Confirm.Approval, Caller{})
-	if err != nil || r.Outcome == nil {
-		t.Fatalf("confirmed run early: %+v %v", r, err)
+
+	// nor does the timer: it runs against whatever exists then
+	raw = replaceRaw(t, c, "lab-c")
+	r, _ = c.TaskRun("replace-everything", raw, &at, true, Caller{})
+	if r.Scheduled == nil {
+		t.Fatalf("confirmed schedule: %+v", r)
 	}
+	must(t, c, "add-cluster", nil, map[string]any{"hosts": 3, "vms": 1})
+	before = identities(c)
+	c.fire(r.Scheduled.ID)
+	if len(c.Home().Scheduled) != 0 || fmt.Sprint(identities(c)) == fmt.Sprint(before) {
+		t.Fatal("the timer did not replace it")
+	}
+}
+
+func replaceRaw(t *testing.T, c *Controller, key string) []byte {
+	t.Helper()
+	form, err := c.TaskForm("replace-everything", nil, Caller{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	form.Values["start"], form.Values["key"] = "tiny", key
+	return params(t, form.Values)
+}
+
+// The box says everything that goes, including shared datastores.
+func TestReplaceBoxNamesTheDatastores(t *testing.T) {
+	c := newCtl(t, small(t), "", "t")
+	must(t, c, "add-nfs", nil, map[string]any{"name": "nfs-a", "server": "10.0.0.5", "path": "/exports/a", "cluster": "all"})
+	r, err := c.TaskRun("replace-everything", replaceRaw(t, c, "lab-b"), nil, false, Caller{})
+	if err != nil || r.Confirm == nil {
+		t.Fatalf("%+v %v", r, err)
+	}
+	wantContains(t, strings.Join(r.Confirm.Body, "\n"), "shared datastore")
 }

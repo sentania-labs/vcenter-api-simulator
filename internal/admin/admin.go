@@ -100,24 +100,18 @@ func Handler(c *control.Controller, allowedHosts []string) http.Handler {
 	})
 	send("POST", "/api/task/{kind}", func(r *http.Request) (any, error) {
 		var req struct {
-			Params   json.RawMessage `json:"params"`
-			At       *time.Time      `json:"at"`
-			Approval string          `json:"approval"`
+			Params    json.RawMessage `json:"params"`
+			At        *time.Time      `json:"at"`
+			Confirmed bool            `json:"confirmed"`
 		}
 		if err := decode(r, &req); err != nil {
 			return nil, err
 		}
-		return c.TaskRun(r.PathValue("kind"), req.Params, req.At, req.Approval, caller(r))
+		return c.TaskRun(r.PathValue("kind"), req.Params, req.At, req.Confirmed, caller(r))
 	})
 	send("POST", "/api/scheduled/{id}/now", func(r *http.Request) (any, error) {
 		id, _ := strconv.Atoi(r.PathValue("id"))
-		var req struct {
-			Approval string `json:"approval"`
-		}
-		if err := decode(r, &req); err != nil {
-			return nil, err
-		}
-		return c.ScheduledNow(id, req.Approval, caller(r))
+		return c.ScheduledNow(id)
 	})
 	send("DELETE", "/api/scheduled/{id}", func(r *http.Request) (any, error) {
 		id, _ := strconv.Atoi(r.PathValue("id"))

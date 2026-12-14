@@ -273,8 +273,8 @@ export function taskScreen(kind, query, tab, title) {
   }
 
   // run sends the form. After a box has been answered yes it sends the very
-  // request the box was about (sent), with the approval that came with it, not
-  // a new one built from the form, which may have moved on (the next free time).
+  // request the box was about (sent), confirmed, not a new one built from the
+  // form, which may have moved on (the next free time).
   async function run(ctx, sent) {
     const F = ctx.F, form = ctx.data.form;
     let body = sent;
@@ -300,7 +300,7 @@ export function taskScreen(kind, query, tab, title) {
     if (r.confirm) {
       ctx.rerender();
       const yes = await ctx.confirm({ title: r.confirm.title, ok: r.confirm.ok, danger: true, body: html`${r.confirm.body.map((p) => html`<p>${rich(p)}</p>`)}` });
-      if (yes) await run(ctx, { ...body, approval: r.confirm.approval });
+      if (yes) await run(ctx, { ...body, confirmed: true });
       return;
     }
     const dest = r.dest || form.crumbs[form.crumbs.length - 1][1];
@@ -312,15 +312,4 @@ export function taskScreen(kind, query, tab, title) {
     ctx.go(dest);
   }
   return screen;
-}
-
-// runScheduledNow makes a scheduled change at once. The simulator says what
-// it would remove now; the answer is asked for before it goes ahead. Returns
-// the result, or null when the answer was no.
-export async function runScheduledNow(id, confirm) {
-  const url = `/scheduled/${id}/now`;
-  const r = await api(url, { method: 'POST', body: {} });
-  if (!r.confirm) return r;
-  const yes = await confirm({ title: r.confirm.title, ok: r.confirm.ok, danger: true, body: html`${r.confirm.body.map((p) => html`<p>${rich(p)}</p>`)}` });
-  return yes ? api(url, { method: 'POST', body: { approval: r.confirm.approval } }) : null;
 }

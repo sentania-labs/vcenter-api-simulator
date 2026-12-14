@@ -119,7 +119,7 @@ func TestAnImmediateTaskCannotBeScheduled(t *testing.T) {
 	c := newCtl(t, small(t), "", "t")
 	c.ConsolePassword = func(string, string, string) error { return nil }
 	at := time.Now().Add(time.Hour)
-	r, err := c.TaskRun("console-password", params(t, map[string]any{"cur": "old-password", "pw": "new-password", "pw2": "new-password"}), &at, "", Caller{})
+	r, err := c.TaskRun("console-password", params(t, map[string]any{"cur": "old-password", "pw": "new-password", "pw2": "new-password"}), &at, false, Caller{})
 	if err != nil {
 		t.Fatal(err)
 	}

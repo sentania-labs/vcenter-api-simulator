@@ -54,9 +54,6 @@ type Confirm struct {
 	Title string   `json:"title"`
 	Body  []string `json:"body"`
 	OK    string   `json:"ok"`
-	// Approval is the token that comes back with the yes. It is good once,
-	// for exactly the change the box describes.
-	Approval string `json:"approval,omitempty"`
 }
 
 // Plan is what a task would do with the values given.
@@ -72,7 +69,6 @@ type Plan struct {
 	Extra   map[string]any `json:"extra,omitempty"`
 	Confirm *Confirm       `json:"confirm,omitempty"`
 
-	scope string // what a change that needs a yes would remove, for the approval
 	text  string // the change in a few words, for the scheduled bar and the history
 	dest  string // the screen to land on
 	apply func() (*Outcome, error)
@@ -209,7 +205,7 @@ type RunResult struct {
 }
 
 // TaskRun makes a change now, or schedules it for at.
-func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, approved string, who Caller) (*RunResult, error) {
+func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, confirmed bool, who Caller) (*RunResult, error) {
 	t, ok := tasks[kind]
 	if !ok {
 		return nil, invalid("There is no such task.")
@@ -236,13 +232,14 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, ap
 			return &RunResult{Errors: map[string]string{"at": "That time has passed. Pick a later time, or choose Right away."}}, nil
 		}
 		// A change that needs a yes needs it before it is saved for later
-		// too. The yes covers these values, this time and what exists now.
-		if p.Confirm != nil && !c.redeem(approved, approval{session: who.Session, kind: kind, params: paramsKey(raw), at: atKey(at), scope: p.scope}) {
-			return &RunResult{Confirm: c.ask(p.Confirm, approval{session: who.Session, kind: kind, params: paramsKey(raw), at: atKey(at), scope: p.scope},
-				fmt.Sprintf("It will happen at %s, not now.", timeToken(at.UTC())))}, nil
+		// too, and the box says when it will happen.
+		if p.Confirm != nil && !confirmed {
+			cf := *p.Confirm
+			cf.Body = append(append([]string(nil), cf.Body...), fmt.Sprintf("It will happen at %s, not now.", timeToken(at.UTC())))
+			return &RunResult{Confirm: &cf}, nil
 		}
 		c.seq++
-		s := &Scheduled{ID: c.seq, At: at.UTC(), Text: p.text, kind: kind, params: raw, who: who, scope: p.scope}
+		s := &Scheduled{ID: c.seq, At: at.UTC(), Text: p.text, kind: kind, params: raw, who: who}
 		s.timer = time.AfterFunc(at.Sub(now), func() { c.fire(s.ID) })
 		c.sched = append(c.sched, s)
 		sort.SliceStable(c.sched, func(i, j int) bool { return c.sched[i].At.Before(c.sched[j].At) })
@@ -251,8 +248,8 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, ap
 		v := s.view()
 		return &RunResult{Scheduled: &v, Dest: p.dest}, nil
 	}
-	if p.Confirm != nil && !c.redeem(approved, approval{session: who.Session, kind: kind, params: paramsKey(raw), scope: p.scope}) {
-		return &RunResult{Confirm: c.ask(p.Confirm, approval{session: who.Session, kind: kind, params: paramsKey(raw), scope: p.scope}, "")}, nil
+	if p.Confirm != nil && !confirmed {
+		return &RunResult{Confirm: p.Confirm}, nil
 	}
 	out, err := c.carryOut(kind, raw, p)
 	var wrong *fieldError
@@ -360,11 +357,6 @@ type Scheduled struct {
 	params json.RawMessage
 	who    Caller
 	timer  *time.Timer
-	// scope is what the operator approved this change against. A change
-	// that removes things only runs by itself while the inventory is still
-	// that one; otherwise it waits (stale) for a new yes.
-	scope string
-	stale bool
 }
 
 // ScheduledView is a scheduled change as the console shows it.
@@ -372,14 +364,9 @@ type ScheduledView struct {
 	ID   int       `json:"id"`
 	At   time.Time `json:"at"`
 	Text string    `json:"text"`
-	// NeedsConfirm: the time came but the inventory is no longer the one
-	// that was approved, so nothing was done and it waits for a new yes.
-	NeedsConfirm bool `json:"needsConfirm,omitempty"`
 }
 
-func (s *Scheduled) view() ScheduledView {
-	return ScheduledView{ID: s.ID, At: s.At, Text: s.Text, NeedsConfirm: s.stale}
-}
+func (s *Scheduled) view() ScheduledView { return ScheduledView{ID: s.ID, At: s.At, Text: s.Text} }
 
 // take removes a scheduled change from the list. c.mu is held.
 func (c *Controller) take(id int) *Scheduled {
@@ -399,19 +386,14 @@ func (c *Controller) take(id int) *Scheduled {
 func (c *Controller) fire(id int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, s := range c.sched {
-		if s.ID == id {
-			c.runScheduled(s, true)
-		}
+	if s := c.take(id); s != nil {
+		_, _ = c.runScheduled(s)
 	}
 }
 
 // runScheduled plans a scheduled change against what is true now and makes
-// it. c.mu is held. byTimer: nobody is there, so a change that needs a yes
-// runs only if what it would remove is exactly what was approved; otherwise
-// it stays listed as needing a new yes and nothing is changed. The entry is
-// taken off the list when it has run or failed.
-func (c *Controller) runScheduled(s *Scheduled, byTimer bool) (*Outcome, error) {
+// it. c.mu is held.
+func (c *Controller) runScheduled(s *Scheduled) (*Outcome, error) {
 	c.sweep()
 	p, err := tasks[s.kind].plan(c, s.params, s.who)
 	if err == nil && len(p.Errors) > 0 {
@@ -426,14 +408,6 @@ func (c *Controller) runScheduled(s *Scheduled, byTimer bool) (*Outcome, error) 
 	if err == nil && p.apply == nil {
 		err = invalid("By the time it was due there was nothing left to change")
 	}
-	if err == nil && byTimer && p.Confirm != nil && p.scope != s.scope {
-		s.stale = true
-		s.timer = nil
-		c.addHistory(fmt.Sprintf("Not done: the change scheduled for %s (%s) was not made because the simulator's contents changed after you approved it. It is still listed; approve it again to run it.", timeToken(s.At), lower1(s.Text)))
-		c.save()
-		return nil, invalid("The contents changed after you approved this. It needs your approval again.")
-	}
-	c.take(s.ID)
 	if err != nil {
 		c.fail(s.Text, err, s.kind, s.params, taskRoute(s.kind, s.params))
 		return nil, err
@@ -442,29 +416,16 @@ func (c *Controller) runScheduled(s *Scheduled, byTimer bool) (*Outcome, error) 
 	return c.carryOut(s.kind, s.params, p)
 }
 
-// ScheduledNow makes a scheduled change at once. One that needs a yes asks
-// again, about what exists now and as happening immediately; the approval
-// covers that entry and that inventory.
-func (c *Controller) ScheduledNow(id int, approved string, who Caller) (*RunResult, error) {
+// ScheduledNow makes a scheduled change at once. One that needed a yes got
+// it when it was scheduled, so it is not asked for again.
+func (c *Controller) ScheduledNow(id int) (*RunResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var s *Scheduled
-	for _, q := range c.sched {
-		if q.ID == id {
-			s = q
-		}
-	}
+	s := c.take(id)
 	if s == nil {
 		return nil, invalid("That change is no longer scheduled. It may have happened already.")
 	}
-	c.sweep()
-	if p, err := tasks[s.kind].plan(c, s.params, s.who); err == nil && len(p.Errors) == 0 && p.Confirm != nil {
-		a := approval{session: who.Session, kind: s.kind, params: paramsKey(s.params), sched: id, scope: p.scope}
-		if !c.redeem(approved, a) {
-			return &RunResult{Confirm: c.ask(p.Confirm, a, "It will happen right now, instead of "+timeToken(s.At)+".")}, nil
-		}
-	}
-	out, err := c.runScheduled(s, false)
+	out, err := c.runScheduled(s)
 	if err != nil {
 		return &RunResult{Failed: true}, nil
 	}
