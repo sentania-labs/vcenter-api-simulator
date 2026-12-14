@@ -7,6 +7,7 @@
 // One request, /api/home, tells the shell everything it shows on every
 // screen, so the header, the tabs and Home can never disagree.
 import { api, polling, html, raw, join, esc, badge, btn, lbtn, rich, plain, plural, timeText, newPassword, unknownToolAddress } from './lib.js';
+import { runScheduledNow } from './task.js';
 import home from './home.js';
 import clusters from './clusters.js';
 import storage from './storage.js';
@@ -256,7 +257,8 @@ const common = {
   },
   async schedNow(c, el) {
     await ctx.act(async () => {
-      const r = await api(`/scheduled/${el.dataset.id}/now`, { method: 'POST' });
+      const r = await runScheduledNow(el.dataset.id, confirm);
+      if (!r) return null;
       if (r.failed) return { done: '' };
       ctx.marks = r.outcome.marks || [];
       return { done: `**${r.outcome.lead || 'Done.'}** ${r.outcome.done}`, tone: r.outcome.tone };

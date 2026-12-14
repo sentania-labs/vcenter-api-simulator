@@ -231,6 +231,13 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, co
 		if !at.After(now) || at.Sub(now) > 24*time.Hour {
 			return &RunResult{Errors: map[string]string{"at": "That time has passed. Pick a later time, or choose Right away."}}, nil
 		}
+		// A change that needs a yes needs it before it is saved for later
+		// too, and the box says when it will happen.
+		if p.Confirm != nil && !confirmed {
+			cf := *p.Confirm
+			cf.Body = append(append([]string(nil), cf.Body...), fmt.Sprintf("It will happen at %s, not now.", timeToken(at.UTC())))
+			return &RunResult{Confirm: &cf}, nil
+		}
 		c.seq++
 		s := &Scheduled{ID: c.seq, At: at.UTC(), Text: p.text, kind: kind, params: raw, who: who}
 		s.timer = time.AfterFunc(at.Sub(now), func() { c.fire(s.ID) })
@@ -410,9 +417,22 @@ func (c *Controller) runScheduled(s *Scheduled) (*Outcome, error) {
 }
 
 // ScheduledNow makes a scheduled change at once.
-func (c *Controller) ScheduledNow(id int) (*RunResult, error) {
+func (c *Controller) ScheduledNow(id int, confirmed bool) (*RunResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !confirmed {
+		// Ask again, about what is true now, before anything is taken off
+		// the list.
+		for _, q := range c.sched {
+			if q.ID != id {
+				continue
+			}
+			c.sweep()
+			if p, err := tasks[q.kind].plan(c, q.params, q.who); err == nil && len(p.Errors) == 0 && p.Confirm != nil {
+				return &RunResult{Confirm: p.Confirm}, nil
+			}
+		}
+	}
 	s := c.take(id)
 	if s == nil {
 		return nil, invalid("That change is no longer scheduled. It may have happened already.")

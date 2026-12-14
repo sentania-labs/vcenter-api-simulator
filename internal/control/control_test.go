@@ -1276,7 +1276,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 
 	// "Do it now" makes the first one
 	id := c.Home().Scheduled[0].ID
-	now, err := c.ScheduledNow(id)
+	now, err := c.ScheduledNow(id, false)
 	if err != nil || now.Outcome == nil {
 		t.Fatalf("do it now: %+v %v", now, err)
 	}
@@ -1296,7 +1296,7 @@ func TestSchedulingWithoutTheLock(t *testing.T) {
 	if _, err := c.RemoveCluster("dc-01/cluster-02"); err != nil {
 		t.Fatal(err)
 	}
-	res, err := c.ScheduledNow(r.Scheduled.ID)
+	res, err := c.ScheduledNow(r.Scheduled.ID, false)
 	if err != nil || !res.Failed {
 		t.Fatalf("a change to a removed cluster: %+v %v", res, err)
 	}
@@ -1722,5 +1722,47 @@ func TestSupportClaimsForAnsweredServices(t *testing.T) {
 		if status != 200 && !(check.path == "/wcp" && status == http.StatusMethodNotAllowed) {
 			t.Errorf("%s: %d", check.path, status)
 		}
+	}
+}
+
+// Replacing everything needs the same yes whether it happens now, is saved
+// for later, or is run early from the scheduled list.
+func TestScheduledReplaceEverythingNeedsConfirmation(t *testing.T) {
+	ck := &clock{t: time.Date(2026, 11, 12, 14, 31, 0, 0, time.UTC)}
+	c := newCtlAt(t, small(t), "", "t", ck.now)
+	form, err := c.TaskForm("replace-everything", nil, Caller{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	form.Values["start"], form.Values["key"] = "tiny", "lab-b"
+	raw := params(t, form.Values)
+	before := identities(c)
+	at := ck.now().Add(10 * time.Minute)
+
+	r, err := c.TaskRun("replace-everything", raw, &at, false, Caller{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Confirm == nil || r.Scheduled != nil || len(c.Home().Scheduled) != 0 {
+		t.Fatalf("scheduled without a yes: %+v", r)
+	}
+	wantContains(t, strings.Join(r.Confirm.Body, "\n"), timeToken(at))
+
+	r, err = c.TaskRun("replace-everything", raw, &at, true, Caller{})
+	if err != nil || r.Scheduled == nil {
+		t.Fatalf("confirmed schedule: %+v %v", r, err)
+	}
+	id := r.Scheduled.ID
+
+	r, err = c.ScheduledNow(id, false)
+	if err != nil || r.Confirm == nil || r.Outcome != nil {
+		t.Fatalf("run early without a yes: %+v %v", r, err)
+	}
+	if len(c.Home().Scheduled) != 1 || fmt.Sprint(identities(c)) != fmt.Sprint(before) {
+		t.Fatal("asking changed something")
+	}
+	r, err = c.ScheduledNow(id, true)
+	if err != nil || r.Outcome == nil {
+		t.Fatalf("confirmed run early: %+v %v", r, err)
 	}
 }

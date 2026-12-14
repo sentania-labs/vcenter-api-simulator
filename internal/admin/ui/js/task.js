@@ -307,3 +307,14 @@ export function taskScreen(kind, query, tab, title) {
   }
   return screen;
 }
+
+// runScheduledNow makes a scheduled change at once. The simulator says what
+// it would remove now; the answer is asked for before it goes ahead. Returns
+// the result, or null when the answer was no.
+export async function runScheduledNow(id, confirm) {
+  const url = `/scheduled/${id}/now`;
+  const r = await api(url, { method: 'POST', body: {} });
+  if (!r.confirm) return r;
+  const yes = await confirm({ title: r.confirm.title, ok: r.confirm.ok, danger: true, body: html`${r.confirm.body.map((p) => html`<p>${rich(p)}</p>`)}` });
+  return yes ? api(url, { method: 'POST', body: { confirmed: true } }) : null;
+}

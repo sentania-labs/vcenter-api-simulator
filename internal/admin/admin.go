@@ -111,7 +111,13 @@ func Handler(c *control.Controller, allowedHosts []string) http.Handler {
 	})
 	send("POST", "/api/scheduled/{id}/now", func(r *http.Request) (any, error) {
 		id, _ := strconv.Atoi(r.PathValue("id"))
-		return c.ScheduledNow(id)
+		var req struct {
+			Confirmed bool `json:"confirmed"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		return c.ScheduledNow(id, req.Confirmed)
 	})
 	send("DELETE", "/api/scheduled/{id}", func(r *http.Request) (any, error) {
 		id, _ := strconv.Atoi(r.PathValue("id"))

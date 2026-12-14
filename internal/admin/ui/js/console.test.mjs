@@ -8,7 +8,7 @@ globalThis.window = { innerWidth: 1440, innerHeight: 900 };
 globalThis.document = { title: '' };
 
 const { html, rich, plain, laterMarks, ago, timeText, newPassword, pager, pageOf } = await import('./lib.js');
-const { taskScreen } = await import('./task.js');
+const { taskScreen, runScheduledNow } = await import('./task.js');
 const homeMod = await import('./home.js');
 const home = homeMod.default;
 const { uptimeText } = homeMod;
@@ -402,4 +402,28 @@ test('an unknown tool address is not replaced with the console address', () => {
   const req = text(requests.screen(['requests'], {}).render(ctxOf(unknown), d));
   assert.match(req, /cannot tell which address your tool should use/);
   assert.doesNotMatch(req, /Point a tool at/);
+});
+
+test('"Do it now" on a scheduled change asks again, and sends nothing more when the answer is no', async () => {
+  const realFetch = globalThis.fetch, sent = [];
+  const box = { title: 'Replace the whole environment?', ok: 'Yes, replace everything', body: ['2 clusters and everything in them will be removed.'] };
+  globalThis.fetch = async (url, o = {}) => {
+    const body = JSON.parse(o.body || '{}');
+    sent.push([url, body.confirmed === true]);
+    const data = body.confirmed ? { outcome: { done: 'Built.' } } : { confirm: box };
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) };
+  };
+  try {
+    const asked = [];
+    assert.equal(await runScheduledNow(3, async (o) => { asked.push(o); return false; }), null);
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0].danger, true);
+    assert.equal(asked[0].ok, 'Yes, replace everything');
+    assert.match(text(asked[0].body), /2 clusters and everything in them will be removed/);
+    assert.deepEqual(sent, [['/api/scheduled/3/now', false]], 'declining makes no second request');
+    sent.length = 0;
+    const r = await runScheduledNow(3, async () => true);
+    assert.equal(r.outcome.done, 'Built.');
+    assert.deepEqual(sent, [['/api/scheduled/3/now', false], ['/api/scheduled/3/now', true]]);
+  } finally { globalThis.fetch = realFetch; }
 });
