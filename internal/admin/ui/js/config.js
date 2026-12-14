@@ -98,7 +98,10 @@ async function check(ctx) {
 }
 
 const screen = {
-  title: 'Configuration as YAML', tab: 'home',
+  // poll: the shell reloads the screen every few seconds unless someone is
+  // typing or a box is open, so a clean editor follows a change made by a
+  // timer or another screen (see load), and Download gives what is served
+  title: 'Configuration as YAML', tab: 'home', poll: true,
   async load(ctx) {
     const form = await api('/task/config');
     const F = ctx.F;

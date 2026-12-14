@@ -727,7 +727,7 @@ test('a file just over the limit is not said to be the size of the limit', () =>
   assert.match(t, /big\.yaml is 1,048,577 bytes, 1 byte more than this page takes \(1 MiB, 1,048,576 bytes\)/);
 });
 
-test('an unedited editor follows the configuration when it changed meanwhile; an edited one is kept', async () => {
+test('the page polls, and an unedited editor follows the configuration when it changed meanwhile; an edited one is kept', async () => {
   const realFetch = globalThis.fetch;
   const screen = config.screen(['config'], {});
   let doc = 'seed: lab\nx: 1\n', print = 'p1';
@@ -736,6 +736,7 @@ test('an unedited editor follows the configuration when it changed meanwhile; an
     return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) };
   };
   try {
+    assert.equal(screen.poll, true, 'the page is not reloaded while it is open');
     const ctx = { F: {} };
     await screen.load(ctx);
     assert.equal(ctx.F.text, 'seed: lab\nx: 1\n');
