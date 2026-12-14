@@ -230,9 +230,44 @@ func TestRightsizingLoadsOverADay(t *testing.T) {
 		c := caps[name]
 		avg, peak := sp[0].sum*100/sp[0].n/c[0], sp[0].hi*100/c[0]
 		mem := sp[1].hi * 100 / c[1]
-		// a host overcommitted on vCPUs scales every VM down, so allow less
-		if avg < 25 || avg > 65 || peak < 50 || peak > 85 || mem < 55 || mem > 90 {
+		if avg < 45 || avg > 65 || peak < 70 || peak > 85 || mem < 85 || mem > 90 {
 			t.Errorf("%s right-sized: CPU average %d%%, peak %d%%, memory up to %d%%", name, avg, peak, mem)
+		}
+	}
+}
+
+// Several undersized VMs on a small host never sum above the host's memory
+// at any hour of a day.
+func TestUndersizedVMsFitHostMemoryBudget(t *testing.T) {
+	s := workloadFixture()
+	h := s.hosts[0]
+	for _, n := range s.nodes {
+		if n.ref.Type == "VirtualMachine" {
+			n.role = scenario.RoleUndersized
+		}
+	}
+	start := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
+	for hour := 0; hour < 24; hour++ {
+		at := start.Add(time.Duration(hour) * time.Hour)
+		frame := s.sample("test", at)
+		var sum int64
+		for ref, w := range frame {
+			if ref.Type != "VirtualMachine" {
+				continue
+			}
+			sum += w.memory
+			if w.activeMemory != w.memory*93/100 {
+				t.Fatalf("%s at %s: active memory %d, want 93%% of %d", ref.Value, at.Format("15:04"), w.activeMemory, w.memory)
+			}
+		}
+		if sum > frame[h].memCap || frame[h].memory > frame[h].memCap {
+			t.Fatalf("at %s: undersized VMs sum to %d MB (host %d MB) on a %d MB host", at.Format("15:04"), sum, frame[h].memory, frame[h].memCap)
+		}
+		if sum != frame[h].memory {
+			t.Fatalf("at %s: host memory %d MB does not match VM sum %d MB", at.Format("15:04"), frame[h].memory, sum)
+		}
+		if sum == 0 {
+			t.Fatalf("at %s: undersized VMs used no memory", at.Format("15:04"))
 		}
 	}
 }

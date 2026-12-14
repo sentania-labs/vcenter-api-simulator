@@ -161,7 +161,7 @@ func roleWorkload(role string, n *workloadNode, w *workload, day, drift, cpuScal
 		readyPct := .08 + .07*day
 		w.cpu = int64(float64(n.cpu) * usage)
 		w.demand = int64(float64(n.cpu) * want)
-		w.memory = int64(float64(n.memory) * min(1, .96+.05*dayN)) // the guest's own need: not scaled for the host
+		w.memory = int64(float64(n.memory) * min(1, .96+.05*dayN) * memScale) // fills the VM while the host has room; host contention scales it when short
 		w.activeMemory = w.memory * 93 / 100
 		w.balloon = n.memory * 4 / 100
 		w.swapped = n.memory * 2 / 100
