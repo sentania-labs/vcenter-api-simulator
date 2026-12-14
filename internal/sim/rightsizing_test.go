@@ -1,6 +1,8 @@
 package sim
 
 import (
+	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -330,5 +332,159 @@ func TestClusterSummaryDemandFollowsConfiguredSizesAndPower(t *testing.T) {
 	if after.CpuDemandMhz != before.CpuDemandMhz-int32(vm.CPUs)*450 || after.MemDemandMB != before.MemDemandMB-int32(vm.MemoryMB) {
 		t.Errorf("after powering off %s (%d vCPU, %d MB): demand %d MHz / %d MB, was %d MHz / %d MB",
 			name, vm.CPUs, vm.MemoryMB, after.CpuDemandMhz, after.MemDemandMB, before.CpuDemandMhz, before.MemDemandMB)
+	}
+}
+
+// Turning oldSnapshots on for an existing data directory keeps every
+// existing identity unchanged and never overflows a VM's reserved range.
+func TestOldSnapshotsPreserveExistingIdentities(t *testing.T) {
+	dir := t.TempDir()
+	regPath := filepath.Join(dir, "registry.json")
+
+	sc := lifeScenario(t)
+	sc.Datacenters[0].Clusters = 1
+	sc.Defaults.VMs.PerHost = scenario.IntPtr(2)
+
+	reg1, err := registry.Open(regPath, sc.Seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := lifeSim(t, sc, reg1)
+	type vmID struct {
+		ref          types.ManagedObjectReference
+		uuid         string
+		instanceUUID string
+	}
+	snapshotIDs := func(s *Simulator) (map[string]types.ManagedObjectReference, map[string]vmID) {
+		objs := map[string]types.ManagedObjectReference{}
+		vms := map[string]vmID{}
+		for _, cl := range s.Clusters {
+			objs["cl:"+cl.Cluster.Key] = cl.Ref
+			objs["ds:"+cl.Cluster.Key] = cl.Datastore
+			for i, h := range cl.Cluster.Hosts {
+				objs["host:"+h.Key] = cl.Hosts[i]
+			}
+			for i, vm := range cl.Cluster.VMs {
+				vms[vm.Key] = vmID{ref: cl.VMs[i], uuid: vm.UUID, instanceUUID: vm.InstanceUUID}
+			}
+		}
+		return objs, vms
+	}
+	objsBefore, vmsBefore := snapshotIDs(s1)
+	if err := reg1.Save(); err != nil {
+		t.Fatal(err)
+	}
+	s1.Close()
+
+	// Restart on the same data directory with oldSnapshots enabled.
+	sc2 := lifeScenario(t)
+	sc2.Datacenters[0].Clusters = 1
+	sc2.Defaults.VMs.PerHost = scenario.IntPtr(2)
+	sc2.Defaults.VMs.Rightsizing = &scenario.Rightsizing{OldSnapshots: 100}
+	if err := sc2.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	reg2, err := registry.Open(regPath, sc2.Seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := New(Options{Topology: topology.Generate(sc2, reg2), Registry: reg2, Now: func() time.Time { return time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC) }})
+	if err != nil {
+		t.Fatalf("restart with oldSnapshots failed: %v", err)
+	}
+	defer s2.Close()
+
+	objsAfter, vmsAfter := snapshotIDs(s2)
+	if !reflect.DeepEqual(objsBefore, objsAfter) {
+		t.Errorf("cluster/host/datastore refs changed: before %v, after %v", objsBefore, objsAfter)
+	}
+	if !reflect.DeepEqual(vmsBefore, vmsAfter) {
+		t.Errorf("VM identities changed: before %v, after %v", vmsBefore, vmsAfter)
+	}
+	ctx := s2.model.Service.Context
+	for _, cl := range s2.Clusters {
+		for i, vm := range cl.Cluster.VMs {
+			obj := ctx.Map.Get(cl.VMs[i]).(*simulator.VirtualMachine)
+			if obj.Snapshot == nil || len(obj.Snapshot.RootSnapshotList) != 1 {
+				t.Errorf("%s has no old snapshot after restart", vm.Name)
+			}
+		}
+	}
+}
+
+// Activity adding a VM with the oldSnapshot role rebuilds cleanly even when
+// the cluster's first VM has no snapshot (and so sets vmRefSpan without one).
+func TestActivityAddOldSnapshotVMRebuilds(t *testing.T) {
+	dir := t.TempDir()
+	regPath := filepath.Join(dir, "registry.json")
+
+	makeSc := func(added []int) *scenario.Scenario {
+		sc := lifeScenario(t)
+		sc.Datacenters[0].Clusters = 1
+		sc.Defaults.VMs.PerHost = scenario.IntPtr(2)
+		sc.Defaults.VMs.Rightsizing = &scenario.Rightsizing{OldSnapshots: 100}
+		sc.Clusters = []scenario.ClusterOverride{{
+			Key:      "dc-01/cluster-01",
+			VMRoles:  map[int]string{1: scenario.RoleNormal},
+			AddedVMs: added,
+		}}
+		if err := sc.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		return sc
+	}
+
+	sc1 := makeSc(nil)
+	reg1, err := registry.Open(regPath, sc1.Seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := lifeSim(t, sc1, reg1)
+	l := s1.Life()
+	var addedNum int
+	l.VMAdded = func(_ string, n int) { addedNum = n }
+	key := s1.Clusters[0].Cluster.Key
+	name, _, err := l.AddVM(key, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addedBefore := l.vms[key][name]
+	if addedBefore == nil || addedBefore.vm.Role != scenario.RoleOldSnapshot {
+		t.Fatalf("added VM %s: got %+v, want oldSnapshot role", name, addedBefore)
+	}
+	if err := reg1.Save(); err != nil {
+		t.Fatal(err)
+	}
+	s1.Close()
+
+	// Rebuild on the same registry with the added VM recorded.
+	sc2 := makeSc([]int{addedNum})
+	reg2, err := registry.Open(regPath, sc2.Seed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := New(Options{Topology: topology.Generate(sc2, reg2), Registry: reg2, Now: func() time.Time { return time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC) }})
+	if err != nil {
+		t.Fatalf("rebuild after adding oldSnapshot VM failed: %v", err)
+	}
+	defer s2.Close()
+
+	ctx := s2.model.Service.Context
+	var found bool
+	for i, vm := range s2.Clusters[0].Cluster.VMs {
+		if vm.Name == name {
+			found = true
+			if s2.Clusters[0].VMs[i] != addedBefore.ref || vm.UUID != addedBefore.vm.UUID {
+				t.Errorf("added VM identity changed on rebuild: ref %v/%v uuid %s/%s",
+					addedBefore.ref, s2.Clusters[0].VMs[i], addedBefore.vm.UUID, vm.UUID)
+			}
+			obj := ctx.Map.Get(s2.Clusters[0].VMs[i]).(*simulator.VirtualMachine)
+			if obj.Snapshot == nil || len(obj.Snapshot.RootSnapshotList) != 1 {
+				t.Errorf("rebuilt added VM %s missing old snapshot", vm.Name)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("added VM %s not found after rebuild", name)
 	}
 }

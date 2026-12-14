@@ -390,6 +390,20 @@ func (s *Simulator) build() error {
 			s.registry.SetMorefRange(st.serial, registry.MorefRange{Start: target, End: end})
 		}
 	}
+	// Old snapshots are taken after every reserved inventory step, in fresh
+	// counter space past MorefHigh, so giving an existing VM the oldSnapshot
+	// role never overflows its saved MoRef range or shifts another identity.
+	if s.registry != nil {
+		cur, err := counter(ctx)
+		if err != nil {
+			return err
+		}
+		if high := s.registry.MorefHigh(); high > cur {
+			if err := setCounter(ctx, high); err != nil {
+				return err
+			}
+		}
+	}
 	for _, refs := range s.Clusters {
 		// Creation follows serial order; a re-added object can have a later
 		// serial than objects that follow it in topology order.
@@ -406,6 +420,12 @@ func (s *Simulator) build() error {
 		}
 		for i, vm := range refs.Cluster.VMs {
 			refs.VMs[i] = vms[vm.Name]
+			if vm.Role == scenario.RoleOldSnapshot {
+				obj := ctx.Map.Get(refs.VMs[i]).(*simulator.VirtualMachine)
+				if err := s.takeOldSnapshot(ctx, obj, vm); err != nil {
+					return err
+				}
+			}
 		}
 		s.finishCluster(ctx, refs)
 	}
@@ -843,9 +863,6 @@ func (s *Simulator) createVM(ctx *simulator.Context, refs *ClusterRefs, vm *topo
 		role = roleRightSized
 	}
 	setRole(ctx, ref, role)
-	if err := s.takeOldSnapshot(ctx, obj, vm); err != nil {
-		return err
-	}
 	refs.VMs = append(refs.VMs, ref)
 	return nil
 }
