@@ -125,6 +125,9 @@ func (e *Engine) startJob(t int64, world World, c Cluster, b string) bool {
 			return false
 		}
 		names := backupVMNames(w, c.Key)
+		if len(names) == 0 {
+			return false
+		}
 		j.Backup = &BackupJob{Cluster: c.Key, Pending: names, Batch: max(1, (len(names)+29)/30), Manual: e.you}
 		e.add(t, Entry{Kind: "backup", Cluster: c.Key, Why: b, Text: "Started backups in " + c.Name + ". Each snapshot stays for ten minutes."})
 	case Crash:

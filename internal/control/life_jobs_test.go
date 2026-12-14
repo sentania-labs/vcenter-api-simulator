@@ -3,10 +3,12 @@ package control
 import (
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/sentania/vcenter-api-simulator/internal/life"
+	"github.com/sentania/vcenter-api-simulator/internal/scenario"
 )
 
 func TestActivityCalendarMonth(t *testing.T) {
@@ -120,4 +122,86 @@ func TestActivityJobsLarge(t *testing.T) {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	t.Logf("215 hosts, 5009 VMs: elapsed %s, heap in use %d MiB, system %d MiB; %d snapshots taken and removed, %d hosts patched, HA restarts %d", time.Since(began), m.HeapInuse>>20, m.Sys>>20, posted["task VirtualMachine.createSnapshot"], posted["task HostPatchManager.installV2"], posted["VmRestartedByHAEvent"])
+}
+
+// When every VM in a cluster has a rightsizing role, backups do not start a
+// job and both backups and power explain why nothing can be done. Power also
+// explains the one-in-ten limit and when every eligible VM is already off.
+func TestActivityDoNowExplainsIneligibleBackupsAndPower(t *testing.T) {
+	t.Run("all VMs have a role", func(t *testing.T) {
+		clk := &clock{t: monday9}
+		sc := lively(t)
+		sc.Defaults.VMs.Rightsizing = &scenario.Rightsizing{OldSnapshots: 100}
+		if err := sc.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		c := newCtlAt(t, sc, "", "donow-roles", clk.now)
+		startActivity(t, c)
+		quiet(t, c)
+		cluster := "dc-01/cluster-01"
+
+		done, err := c.ActivityDoNow(cluster, life.Backups, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.life.State.Jobs.Backup != nil {
+			t.Fatalf("backup job started with no eligible VMs: %+v", c.life.State.Jobs.Backup)
+		}
+		if done.Tone != "warn" || !strings.Contains(done.Done, "No VM in cluster-01 can be backed up: all 40 have a role that excludes them.") {
+			t.Errorf("backups DoNow: %+v", done)
+		}
+
+		done, err = c.ActivityDoNow(cluster, life.Power, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done.Tone != "warn" || !strings.Contains(done.Done, "No VM in cluster-01 can be powered off: all 40 have a role that excludes them.") {
+			t.Errorf("power DoNow: %+v", done)
+		}
+	})
+
+	t.Run("one in ten limit", func(t *testing.T) {
+		clk := &clock{t: monday9}
+		sc := lively(t)
+		sc.Defaults.VMs.Rightsizing = &scenario.Rightsizing{PoweredOff: 20}
+		if err := sc.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		c := newCtlAt(t, sc, "", "donow-power-cap", clk.now)
+		startActivity(t, c)
+		quiet(t, c)
+		done, err := c.ActivityDoNow("dc-01/cluster-01", life.Power, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done.Tone != "warn" || !strings.Contains(done.Done, "No VM in cluster-01 can be powered off:") || !strings.Contains(done.Done, "one in ten") {
+			t.Errorf("power DoNow at cap: %+v", done)
+		}
+	})
+
+	t.Run("every eligible VM already off", func(t *testing.T) {
+		clk := &clock{t: monday9}
+		sc := lively(t)
+		// cluster-01 has 1 eligible VM (VM 1 pinned normal); the rest have oldSnapshot.
+		// cluster-02 has 40 normal VMs, so 1 of 80 off is well below the 1-in-10 cap.
+		sc.Clusters = []scenario.ClusterOverride{{
+			Key:         "dc-01/cluster-01",
+			ClusterSpec: scenario.ClusterSpec{VMs: scenario.VMSpec{Rightsizing: &scenario.Rightsizing{OldSnapshots: 100}}},
+			VMRoles:     map[int]string{1: scenario.RoleNormal},
+		}}
+		if err := sc.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		c := newCtlAt(t, sc, "", "donow-power-alloff", clk.now)
+		startActivity(t, c)
+		quiet(t, c)
+		doNow(t, c, "dc-01/cluster-01", life.Power)
+		done, err := c.ActivityDoNow("dc-01/cluster-01", life.Power, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done.Tone != "warn" || !strings.Contains(done.Done, "No VM in cluster-01 can be powered off: every eligible VM is already off.") {
+			t.Errorf("power DoNow when all eligible off: %+v", done)
+		}
+	})
 }

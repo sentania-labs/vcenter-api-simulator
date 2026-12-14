@@ -677,6 +677,12 @@ func (l *Life) power(cluster, name string, on bool) bool {
 	return true
 }
 
+// PowerableVMCount is how many running VMs in cluster Activity may power off.
+func (l *Life) PowerableVMCount(cluster string) int {
+	off := l.off[cluster]
+	return len(l.names(cluster, func(vm *lifeVM) bool { return !off[vm.vm.Name] && vm.vm.Role == "" }))
+}
+
 // PowerOff implements life.World.
 func (l *Life) PowerOff(cluster string, pick uint64) string {
 	off := l.off[cluster]

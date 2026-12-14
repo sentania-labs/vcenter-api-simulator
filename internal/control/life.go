@@ -1162,10 +1162,7 @@ func (c *Controller) ActivityDoNow(cluster, b string, confirmed bool) (*ActDone,
 	c.lifeDirty = true
 	c.saveLife(true)
 	if !did || c.life.State.Seq == before {
-		why := "There is nothing it can be done to at the moment."
-		if cs := r.sim.Life().Clusters(); c.life.AtLimit(cs, b) {
-			why = "The environment is at its limit on the number of VMs. Change the limits first."
-		}
+		why := c.doNowReason(r.sim.Life(), cluster, label, b, before)
 		return &ActDone{Done: "**Not done.** " + why, Tone: "warn"}, nil
 	}
 	last := c.life.Log[len(c.life.Log)-1]
@@ -1174,6 +1171,56 @@ func (c *Controller) ActivityDoNow(cluster, b string, confirmed bool) (*ActDone,
 		tone = "warn"
 	}
 	return &ActDone{Done: "**Done, once, just now.** " + last.Text, Tone: tone}, nil
+}
+
+func (c *Controller) doNowReason(w *sim.Life, cluster, label, b string, before int64) string {
+	cs := w.Clusters()
+	if c.life.AtLimit(cs, b) {
+		return "The environment is at its limit on the number of VMs. Change the limits first."
+	}
+	total := len(w.VMNames(cluster))
+	eligible := len(w.BackupVMNames(cluster))
+	allExcluded := func(verb string) string {
+		if total == 0 {
+			return fmt.Sprintf("No VM in %s can be %s: the cluster has no VMs.", label, verb)
+		}
+		if total == 1 {
+			return fmt.Sprintf("No VM in %s can be %s: its VM has a role that excludes it.", label, verb)
+		}
+		return fmt.Sprintf("No VM in %s can be %s: all %s have a role that excludes them.", label, verb, num(total))
+	}
+	switch b {
+	case life.Backups:
+		if total == 0 || eligible == 0 {
+			return allExcluded("backed up")
+		}
+	case life.Power:
+		if total == 0 || eligible == 0 {
+			return allExcluded("powered off")
+		}
+		vms, off := 0, 0
+		for _, cl := range cs {
+			vms += cl.VMs
+			off += cl.Off
+		}
+		if (off+1)*10 > vms {
+			if off == 0 {
+				return fmt.Sprintf("No VM in %s can be powered off: Activity leaves at most one in ten off at once, and the environment has %s.", label, num(vms))
+			}
+			return fmt.Sprintf("No VM in %s can be powered off: %s of %s VMs are already off, and Activity leaves at most one in ten off at once.", label, num(off), num(vms))
+		}
+		if w.PowerableVMCount(cluster) == 0 {
+			return fmt.Sprintf("No VM in %s can be powered off: every eligible VM is already off.", label)
+		}
+	case life.Removes:
+		if total == 0 || eligible == 0 {
+			return allExcluded("removed")
+		}
+	}
+	if c.life.State.Seq > before && len(c.life.Log) > 0 {
+		return c.life.Log[len(c.life.Log)-1].Text
+	}
+	return "There is nothing it can be done to at the moment."
 }
 
 // ActivityResume lets a behaviour that stopped itself happen again.
