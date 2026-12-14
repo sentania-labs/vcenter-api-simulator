@@ -282,6 +282,47 @@ type step struct {
 	serial int
 	order  int
 	run    func() error
+	// host and vm mark the steps that create one, with their cluster
+	host, vm string
+}
+
+// hostsFirst moves host steps of a cluster ahead of its first VM step
+// until enough hosts exist for vSAN to place a VM (three, or every host
+// the cluster has when it has fewer). A cluster whose hosts were replaced
+// keeps its VMs, and their serials are older than every new host's, so in
+// plain serial order a VM would come before the hosts it needs. Each step
+// still runs inside its own reserved range (or, new, above every reserved
+// one), so the order changes no identity; a build that already had the
+// hosts first is unchanged.
+func hostsFirst(steps []step) []step {
+	total, have := map[string]int{}, map[string]int{}
+	for _, st := range steps {
+		if st.host != "" {
+			total[st.host]++
+		}
+	}
+	for i := 0; i < len(steps); i++ {
+		st := steps[i]
+		if st.host != "" {
+			have[st.host]++
+			continue
+		}
+		cl := st.vm
+		if cl == "" {
+			continue
+		}
+		for j := i + 1; j < len(steps) && have[cl] < min(3, total[cl]); j++ {
+			if steps[j].host != cl {
+				continue
+			}
+			h := steps[j]
+			copy(steps[i+1:j+1], steps[i:j])
+			steps[i] = h
+			have[cl]++
+			i++
+		}
+	}
+	return steps
 }
 
 // runReserved runs fn inside the vcsim counter interval reserved for serial,
@@ -351,10 +392,10 @@ func (s *Simulator) build() error {
 	iscsiRefs := map[string]*simulator.Datastore{}
 	for _, dc := range s.Topology.Datacenters {
 		dc := dc
-		steps = append(steps, step{dc.Serial, dc.Serial, func() error { return s.createDatacenter(ctx, dc) }})
+		steps = append(steps, step{serial: dc.Serial, order: dc.Serial, run: func() error { return s.createDatacenter(ctx, dc) }})
 		for _, n := range dc.NFS {
 			n := n
-			steps = append(steps, step{n.Serial, n.Serial, func() error {
+			steps = append(steps, step{serial: n.Serial, order: n.Serial, run: func() error {
 				ds, err := s.createNFS(ctx, dc, n)
 				if err == nil {
 					nfsRefs[n.UUID] = ds
@@ -365,7 +406,7 @@ func (s *Simulator) build() error {
 		for _, st := range dc.ISCSI {
 			for _, lun := range st.LUNs {
 				lun := lun
-				steps = append(steps, step{lun.Serial, lun.Serial, func() error {
+				steps = append(steps, step{serial: lun.Serial, order: lun.Serial, run: func() error {
 					ds, err := s.createISCSIDatastore(ctx, dc, lun)
 					if err == nil {
 						iscsiRefs[lun.UUID] = ds
@@ -378,10 +419,10 @@ func (s *Simulator) build() error {
 			cl := cl
 			refs := &ClusterRefs{Cluster: cl}
 			s.Clusters = append(s.Clusters, refs)
-			steps = append(steps, step{cl.Serial, cl.Serial, func() error { return s.createCluster(ctx, refs) }})
+			steps = append(steps, step{serial: cl.Serial, order: cl.Serial, run: func() error { return s.createCluster(ctx, refs) }})
 			for _, h := range cl.Hosts {
 				h := h
-				steps = append(steps, step{h.Serial, h.Serial, func() error { return s.createHost(ctx, refs, h) }})
+				steps = append(steps, step{serial: h.Serial, order: h.Serial, run: func() error { return s.createHost(ctx, refs, h) }, host: cl.Key})
 				for _, d := range h.Devices {
 					d := d
 					if d.Claimed {
@@ -391,7 +432,7 @@ func (s *Simulator) build() error {
 					if legacyOrder {
 						order = h.Serial
 					}
-					steps = append(steps, step{d.Serial, order, func() error { return s.createLocalDatastore(ctx, refs, h, d) }})
+					steps = append(steps, step{serial: d.Serial, order: order, run: func() error { return s.createLocalDatastore(ctx, refs, h, d) }})
 				}
 			}
 			for _, vm := range cl.VMs {
@@ -401,12 +442,12 @@ func (s *Simulator) build() error {
 				// never reorders VM creation (and so never changes a VM's
 				// MoRef); finishCluster then moves each VM to the host the
 				// topology places it on
-				steps = append(steps, step{vm.Serial, vm.Serial, func() error { return s.createVM(ctx, refs, vm) }})
+				steps = append(steps, step{serial: vm.Serial, order: vm.Serial, run: func() error { return s.createVM(ctx, refs, vm) }, vm: cl.Key})
 			}
 		}
 	}
 	sort.SliceStable(steps, func(i, j int) bool { return steps[i].order < steps[j].order })
-	for _, st := range steps {
+	for _, st := range hostsFirst(steps) {
 		if err := s.runReserved(ctx, st.serial, st.run); err != nil {
 			return err
 		}
