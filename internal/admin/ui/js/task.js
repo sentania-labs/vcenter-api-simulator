@@ -284,7 +284,7 @@ export function taskScreen(kind, query, tab, title) {
       genPw(ctx) { ctx.F.pw = newPassword(); ctx.F.show = true; ctx.F.copied = false; if (ctx.F._err) delete ctx.F._err.pw; ctx.rerender(); preview(ctx); },
       async copyPw(ctx) { try { await navigator.clipboard.writeText(ctx.F.pw); ctx.F.copied = true; } catch (e) { ctx.F.show = true; } ctx.rerender(); },
       pickFile(ctx, el) { const input = document.getElementById('file-' + el.dataset.k); if (input) input.click(); },
-      async taskGo(ctx) { await run(ctx, false); },
+      async taskGo(ctx) { await run(ctx, null); },
     },
   };
 
@@ -313,7 +313,10 @@ export function taskScreen(kind, query, tab, title) {
     }, 160);
   }
 
-  async function run(ctx, confirmed) {
+  // run sends the form. After a box has been answered yes it sends the very
+  // request the box was about (sent), confirmed, not a new one built from the
+  // form, which may have moved on (the next free time).
+  async function run(ctx, sent) {
     const F = ctx.F, form = ctx.data.form;
     if (invalidRightsizing(F, form.options)) {
       F._tried = true;
@@ -326,11 +329,14 @@ export function taskScreen(kind, query, tab, title) {
       await ctx.dialog({ title: 'Nothing to save', body: html`<p>Nothing on this screen has changed, so saving would do nothing.</p>` });
       return;
     }
-    const body = { params: taskParams(F), confirmed };
-    if (kind === 'fault') body.params.dayEnd = endOfToday().toISOString();
-    if (!form.noWhen && F.when === 'later') {
-      if (!F.at) { F._err = { at: 'There is no time left today to pick. Choose Right away.' }; ctx.rerender(); return; }
-      body.at = F.at;
+    let body = sent;
+    if (!body) {
+      body = { params: taskParams(F) };
+      if (kind === 'fault') body.params.dayEnd = endOfToday().toISOString();
+      if (!form.noWhen && F.when === 'later') {
+        if (!F.at) { F._err = { at: 'There is no time left today to pick. Choose Right away.' }; ctx.rerender(); return; }
+        body.at = F.at;
+      }
     }
     F._busy = true; ctx.rerender();
     let r;
@@ -350,7 +356,7 @@ export function taskScreen(kind, query, tab, title) {
     if (r.confirm) {
       ctx.rerender();
       const yes = await ctx.confirm({ title: r.confirm.title, ok: r.confirm.ok, danger: true, body: html`${r.confirm.body.map((p) => html`<p>${rich(p)}</p>`)}` });
-      if (yes) await run(ctx, true);
+      if (yes) await run(ctx, { ...body, confirmed: true });
       return;
     }
     const dest = r.dest || form.crumbs[form.crumbs.length - 1][1];

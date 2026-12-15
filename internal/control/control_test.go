@@ -1724,3 +1724,76 @@ func TestSupportClaimsForAnsweredServices(t *testing.T) {
 		}
 	}
 }
+
+// Replacing everything needs the same yes whether it happens now, is saved
+// for later, or is run early from the scheduled list.
+func TestScheduledReplaceEverythingNeedsConfirmation(t *testing.T) {
+	ck := &clock{t: time.Date(2026, 11, 12, 14, 31, 0, 0, time.UTC)}
+	c := newCtlAt(t, small(t), "", "t", ck.now)
+	form, err := c.TaskForm("replace-everything", nil, Caller{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	form.Values["start"], form.Values["key"] = "tiny", "lab-b"
+	raw := params(t, form.Values)
+	before := identities(c)
+	at := ck.now().Add(10 * time.Minute)
+
+	r, err := c.TaskRun("replace-everything", raw, &at, false, Caller{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Confirm == nil || r.Scheduled != nil || len(c.Home().Scheduled) != 0 {
+		t.Fatalf("scheduled without a yes: %+v", r)
+	}
+	wantContains(t, strings.Join(r.Confirm.Body, "\n"), timeToken(at))
+
+	r, err = c.TaskRun("replace-everything", raw, &at, true, Caller{})
+	if err != nil || r.Scheduled == nil {
+		t.Fatalf("confirmed schedule: %+v %v", r, err)
+	}
+	id := r.Scheduled.ID
+
+	// it was confirmed when it was scheduled: "Do it now" does not ask again
+	r, err = c.ScheduledNow(id)
+	if err != nil || r.Confirm != nil || r.Outcome == nil {
+		t.Fatalf("run early: %+v %v", r, err)
+	}
+	if len(c.Home().Scheduled) != 0 || fmt.Sprint(identities(c)) == fmt.Sprint(before) {
+		t.Fatal("not replaced")
+	}
+
+	// nor does the timer: it runs against whatever exists then
+	raw = replaceRaw(t, c, "lab-c")
+	r, _ = c.TaskRun("replace-everything", raw, &at, true, Caller{})
+	if r.Scheduled == nil {
+		t.Fatalf("confirmed schedule: %+v", r)
+	}
+	must(t, c, "add-cluster", nil, map[string]any{"hosts": 3, "vms": 1})
+	before = identities(c)
+	c.fire(r.Scheduled.ID)
+	if len(c.Home().Scheduled) != 0 || fmt.Sprint(identities(c)) == fmt.Sprint(before) {
+		t.Fatal("the timer did not replace it")
+	}
+}
+
+func replaceRaw(t *testing.T, c *Controller, key string) []byte {
+	t.Helper()
+	form, err := c.TaskForm("replace-everything", nil, Caller{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	form.Values["start"], form.Values["key"] = "tiny", key
+	return params(t, form.Values)
+}
+
+// The box says everything that goes, including shared datastores.
+func TestReplaceBoxNamesTheDatastores(t *testing.T) {
+	c := newCtl(t, small(t), "", "t")
+	must(t, c, "add-nfs", nil, map[string]any{"name": "nfs-a", "server": "10.0.0.5", "path": "/exports/a", "cluster": "all"})
+	r, err := c.TaskRun("replace-everything", replaceRaw(t, c, "lab-b"), nil, false, Caller{})
+	if err != nil || r.Confirm == nil {
+		t.Fatalf("%+v %v", r, err)
+	}
+	wantContains(t, strings.Join(r.Confirm.Body, "\n"), "shared datastore")
+}
