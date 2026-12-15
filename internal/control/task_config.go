@@ -181,6 +181,10 @@ func planConfig(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 	if !removedToo {
 		if err := clone(next).Validate(); err != nil {
 			probs = append(probs, doc.Locate(err))
+		} else if err := next.CheckServedArchitecture(); err != nil {
+			problem := doc.Locate(err)
+			problem.Msg = scenario.ErrNoVSANSupport.Error()
+			probs = append(probs, problem)
 		}
 	}
 	if len(probs) > 0 {

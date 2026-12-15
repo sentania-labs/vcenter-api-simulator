@@ -83,7 +83,7 @@ type ISCSILUN struct {
 // vmkernel NICs attach to the first three; VMs to the last.
 var Portgroups = []string{"pg-mgmt", "pg-vmotion", "pg-vsan", "pg-vm"}
 
-// Cluster is a vSAN ESA or OSA cluster.
+// Cluster is a group of hosts and their VMs.
 type Cluster struct {
 	Name       string
 	Key        string // "<datacenter>/<cluster>", the scenario's override and fault selector
@@ -97,8 +97,9 @@ type Cluster struct {
 	TelemetrySeed string
 	Dedup         bool // ESA dedup/compression: switches the *-esa-dedup-* families on
 	Compression   bool
-	Datastore     string // the cluster's vSAN datastore name
-	StoreName     string // the cluster's name as datastore names carry it: unique across datacenters
+	Datastore     string   // the cluster's vSAN datastore name
+	VMDatastores  []string `json:",omitempty"` // NFS or iSCSI for clusters without vSAN
+	StoreName     string   // the cluster's name as datastore names carry it: unique across datacenters
 	// Short is the cluster's name within its datacenter (cluster-01). Its key,
 	// its hosts' names and its VMs' keys and disk files use it, so they stay
 	// the same whatever the cluster is called in vCenter; Name is the
@@ -132,11 +133,14 @@ type Cluster struct {
 	perfOff *atomic.Bool
 }
 
+// VSAN reports whether the cluster uses vSAN storage.
+func (c *Cluster) VSAN() bool { return c.Spec.Architecture != scenario.ArchitectureNone }
+
 // PrimaryOnline reports whether the cluster's vSAN performance service
 // answers: the scenario's statsPrimary, unless the console switched the
 // service off.
 func (c *Cluster) PrimaryOnline() bool {
-	if c.perfOff != nil && c.perfOff.Load() {
+	if !c.VSAN() || (c.perfOff != nil && c.perfOff.Load()) {
 		return false
 	}
 	return c.Spec.StatsPrimary == nil || *c.Spec.StatsPrimary
@@ -255,11 +259,17 @@ func DatastoreUsage(capacity, baseline int64, vms []*VM) (used, uncommitted int6
 // filled, never more than the cluster's capacity. VsanUncommitted is the space
 // those VMs may still grow into.
 func VsanUsed(cl *Cluster) int64 {
+	if !cl.VSAN() {
+		return 0
+	}
 	used, _ := DatastoreUsage(VsanCapacity(cl), cl.UsedDelta(), cl.LiveVMs())
 	return used
 }
 
 func VsanUncommitted(cl *Cluster) int64 {
+	if !cl.VSAN() {
+		return 0
+	}
 	_, uncommitted := DatastoreUsage(VsanCapacity(cl), cl.UsedDelta(), cl.LiveVMs())
 	return uncommitted
 }
@@ -320,7 +330,7 @@ type Device struct {
 	VMFSUUID      string // the local VMFS volume uuid when not Claimed
 }
 
-// VM is a virtual machine on the cluster's vSAN datastore.
+// VM is a virtual machine on one of its cluster's datastores.
 type VM struct {
 	Index int
 	Name  string
@@ -331,9 +341,10 @@ type VM struct {
 	Key           string
 	Serial        int
 	Cluster       *Cluster
+	Datastore     string `json:",omitempty"` // empty for the cluster's vSAN datastore
 	UUID          string // config.uuid (SMBIOS)
 	InstanceUUID  string // config.instanceUuid, the virtual-machine / vscsi identity
-	NamespaceUUID string // the VM home namespace directory on the vSAN datastore
+	NamespaceUUID string // the VM home namespace directory
 	Host          int    // index into Cluster.Hosts
 	Disks         []*VDisk
 	snapshot      *atomic.Int64
@@ -532,7 +543,7 @@ func Generate(s *scenario.Scenario, r *registry.Registry) *Topology {
 			if s.IsRemoved(scenario.ClusterKey(d.Name, n)) {
 				continue
 			}
-			dc.Clusters = append(dc.Clusters, generateCluster(s, r, dc, t.TelemetrySeed, n))
+			dc.Clusters = append(dc.Clusters, generateCluster(s, r, dc, d, t.TelemetrySeed, n))
 		}
 		t.Datacenters = append(t.Datacenters, dc)
 	}
@@ -563,7 +574,7 @@ func vdsUUID(h string) string {
 	return strings.Join(parts[:8], " ") + "-" + strings.Join(parts[8:], " ")
 }
 
-func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter, telemetrySeed string, n int) *Cluster {
+func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter, dcSpec scenario.Datacenter, telemetrySeed string, n int) *Cluster {
 	name := fmt.Sprintf("cluster-%02d", n)
 	key := dc.Name + "/" + name
 	spec := s.Resolve(key, draw(s.Vary, r.Sub(key)))
@@ -571,8 +582,6 @@ func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter,
 		Name: name, Short: name, Key: key, Datacenter: dc,
 		Serial:        r.Serial("cluster/" + key),
 		TelemetrySeed: telemetrySeed,
-		Dedup:         *spec.Dedup && spec.Architecture != "osa",
-		Compression:   *spec.Compression && spec.Architecture != "osa",
 		Spec:          spec,
 		perfOff:       new(atomic.Bool),
 		live:          new(atomic.Pointer[[]*VM]),
@@ -581,18 +590,21 @@ func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter,
 	if e := s.SeedEpoch(key); e > 0 {
 		cl.TelemetrySeed = fmt.Sprintf("%s/%s#%d", telemetrySeed, key, e)
 	}
-	cl.VsanUUID = r.UUID("vsan-cluster", cl.Serial)
-	cl.StatsUUID = r.UUID("vsan-stats-object", cl.Serial)
-	cl.PolicyUUID = r.UUID("vsan-default-policy", cl.Serial)
-	cl.ContainerID = r.Hex("vsan-container", cl.Serial, 16) + "-" + r.Hex("vsan-container-tail", cl.Serial, 16)
-	// Name each cluster's vSAN datastore for its cluster. The old
-	// "vsanDatastore (n)" scheme made Operations show indistinguishable
-	// datastores. The name is derived, so it never minted a new identity.
 	cl.StoreName = name
 	if len(s.Datacenters) > 1 {
 		cl.StoreName = dc.Name + "-" + name
 	}
-	cl.Datastore = cl.StoreName + "-vsanDatastore"
+	if cl.VSAN() {
+		cl.VsanUUID = r.UUID("vsan-cluster", cl.Serial)
+		cl.StatsUUID = r.UUID("vsan-stats-object", cl.Serial)
+		cl.PolicyUUID = r.UUID("vsan-default-policy", cl.Serial)
+		cl.ContainerID = r.Hex("vsan-container", cl.Serial, 16) + "-" + r.Hex("vsan-container-tail", cl.Serial, 16)
+		cl.Datastore = cl.StoreName + "-vsanDatastore"
+		cl.Dedup = *spec.Dedup && spec.Architecture != "osa"
+		cl.Compression = *spec.Compression && spec.Architecture != "osa"
+	} else {
+		cl.VMDatastores = spec.VMDatastores
+	}
 	// Name the cluster, and so its VMs, the same way: two datacenters'
 	// "cluster-01" and their "cluster-01-vm-001" are indistinguishable in a
 	// tool that lists clusters or VMs from several datacenters. Only the
@@ -620,7 +632,13 @@ func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter,
 	// Size disks from the scenario's own population, not the current one, so
 	// VMs Activity or the console added or removed never resize the survivors
 	// when the inventory is rebuilt.
-	cl.DiskKB = diskKB(VsanCapacity(cl), spec.Hosts*scenario.Int(spec.VMs.PerHost)*spec.VMs.DisksPerVM)
+	var capacity int64
+	if cl.VSAN() {
+		capacity = VsanCapacity(cl)
+	} else {
+		capacity, _ = dcSpec.VMDatastoreFreeSpace(key, cl.VMDatastores[0])
+	}
+	cl.DiskKB = diskKB(capacity, spec.Hosts*scenario.Int(spec.VMs.PerHost)*spec.VMs.DisksPerVM)
 	for _, vi := range numbers {
 		cl.VMs = append(cl.VMs, generateVM(r, cl, vi))
 	}
@@ -629,8 +647,8 @@ func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter,
 }
 
 // diskKB sizes the virtual disks of a cluster's VMs so that its VMs provision
-// four fifths of the vSAN capacity and, as disks are thin, commit two fifths of
-// it: an environment that looks used whatever its size. A vmdk is at least
+// four fifths of the available space and, as disks are thin, commit two fifths
+// of it: an environment that looks used whatever its size. A vmdk is at least
 // 40 GiB and at most 62 TiB.
 func diskKB(capacity int64, disks int) int64 {
 	gib := int64(40)
@@ -680,22 +698,19 @@ func generateHost(r *registry.Registry, cl *Cluster, n int) *Host {
 	short := fmt.Sprintf("esx%02d", n)
 	key := cl.Key + "/" + short
 	h := &Host{
-		Index:      n - 1,
-		Name:       fmt.Sprintf("%s.%s.%s.%s", short, cl.Short, cl.Datacenter.Name, cl.Datacenter.Domain),
-		Key:        key,
-		Serial:     r.Serial("host/" + key),
-		Cluster:    cl,
-		VsanVmknic: "vmk2",
-		Stack:      "defaultTcpipStack",
-		Threads:    cl.Spec.Host.Threads,
+		Index:   n - 1,
+		Name:    fmt.Sprintf("%s.%s.%s.%s", short, cl.Short, cl.Datacenter.Name, cl.Datacenter.Domain),
+		Key:     key,
+		Serial:  r.Serial("host/" + key),
+		Cluster: cl,
+		Stack:   "defaultTcpipStack",
+		Threads: cl.Spec.Host.Threads,
 	}
 	h.HardwareUUID = r.UUID("host-hardware", h.Serial)
-	h.NodeUUID = r.UUID("vsan-node", h.Serial)
-	h.DiskGroupUUID = r.UUID("vsan-disk-group", h.Serial)
 	for i := 0; i < cl.Spec.Host.VsanPnics; i++ {
 		h.Pnics = append(h.Pnics, fmt.Sprintf("vmnic%d", i+1))
 	}
-	h.MgmtIP, h.VmotionIP, h.VsanIP = address(10, h.Serial), address(11, h.Serial), address(12, h.Serial)
+	h.MgmtIP, h.VmotionIP = address(10, h.Serial), address(11, h.Serial)
 	// Devices: the local boot/VMFS devices first (vmhba0...), then the ESA
 	// storage pool members, each behind its own PCIe HBA.
 	di := 0
@@ -736,6 +751,12 @@ func generateHost(r *registry.Registry, cl *Cluster, n int) *Host {
 	for i := 0; i < scenario.Int(cl.Spec.Host.LocalDevices); i++ {
 		add(false, i, localModels[i%len(localModels)])
 	}
+	if !cl.VSAN() {
+		return h
+	}
+	h.NodeUUID = r.UUID("vsan-node", h.Serial)
+	h.DiskGroupUUID = r.UUID("vsan-disk-group", h.Serial)
+	h.VsanVmknic, h.VsanIP = "vmk2", address(12, h.Serial)
 	for i := 0; i < cl.Spec.Host.ClaimedDevices; i++ {
 		add(true, i, claimedModels[i%len(claimedModels)])
 	}
@@ -778,6 +799,7 @@ func generateVM(r *registry.Registry, cl *Cluster, n int) *VM {
 	vm.UUID = r.UUID("vm-smbios", vm.Serial)
 	vm.InstanceUUID = r.UUID("vm-instance", vm.Serial)
 	vm.NamespaceUUID = r.UUID("vm-namespace", vm.Serial)
+	vm.Datastore = vmDatastore(key, cl.VMDatastores)
 	assignRole(cl, vm)
 	// A VMDK path carries the VM name on a real vCenter too
 	// ("[ds] <namespace>/<vm>.vmdk"); the pack joins it to the VM through
@@ -795,6 +817,20 @@ func generateVM(r *registry.Registry, cl *Cluster, n int) *VM {
 		})
 	}
 	return vm
+}
+
+// vmDatastore uses rendezvous hashing. A name breaks a hash tie so the
+// winner never depends on the order of the list.
+func vmDatastore(vmKey string, datastores []string) string {
+	var winner string
+	var best uint64
+	for _, name := range datastores {
+		score := hashNumber(vmKey, name)
+		if winner == "" || score > best || (score == best && name < winner) {
+			winner, best = name, score
+		}
+	}
+	return winner
 }
 
 func hashHex(parent, kind string, i, n int) string {

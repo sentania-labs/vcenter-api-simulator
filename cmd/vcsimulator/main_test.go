@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"net"
 	"os"
 	"os/exec"
@@ -13,6 +14,20 @@ import (
 
 	"github.com/sentania/vcenter-api-simulator/internal/leaktest"
 )
+
+func TestStartupRefusesNoVSANScenario(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	data := t.TempDir()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-scenario", "../../examples/scenarios/nfs-only.yaml",
+		"-data", data, "-listen", "127.0.0.1:0", "-admin", "127.0.0.1:0")
+	cmd.Env = append(os.Environ(), runMainEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "clusters without vSAN are not supported yet") {
+		t.Fatalf("startup: %v\n%s", err, out)
+	}
+	empty(t, data, "startup refused the scenario")
+}
 
 // runMainEnv makes the test binary be the simulator: the tests below start
 // it as a child process to see what a real run leaves behind.

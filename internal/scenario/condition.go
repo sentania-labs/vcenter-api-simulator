@@ -153,7 +153,7 @@ func (c Condition) FaultKind() string {
 	return ""
 }
 
-func (s *Scenario) validateConditions(cat *catalog.Catalog, generated map[string]bool) error {
+func (s *Scenario) validateConditions(cat *catalog.Catalog, generated map[string]bool, noVSAN []string) error {
 	ids := map[int]bool{}
 	for i, c := range s.Conditions {
 		where := fmt.Sprintf("scenario: conditions[%d]", i)
@@ -210,6 +210,11 @@ func (s *Scenario) validateConditions(cat *catalog.Catalog, generated map[string
 		for _, k := range c.Clusters {
 			if !generated[k] {
 				return fmt.Errorf("%s: %q is not a cluster the datacenters generate", where, k)
+			}
+		}
+		if c.Which != WhichInv {
+			if err := checkVSANTargets(where, c.Clusters, noVSAN); err != nil {
+				return err
 			}
 		}
 		if c.From != nil && c.To != nil && c.To.Before(*c.From) {

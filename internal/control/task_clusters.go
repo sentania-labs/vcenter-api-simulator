@@ -124,7 +124,7 @@ func formAddCluster(c *Controller, q map[string]string, _ Caller) (*Form, error)
 	f := &Form{Title: "Add a cluster", Crumbs: [][2]string{{"Clusters", "/clusters"}}, Mix: true,
 		Intro:   "Every box already holds a sensible value. Change what you want, then press Add cluster.",
 		Values:  map[string]any{"dc": dcs[0], "hosts": 4, "vms": 8, "vsan": "ESA", "count": 1},
-		Options: map[string]any{"dcs": dcs, "newDc": nextDatacenter(sc), "minHosts": scenario.MinHosts, "maxHosts": maxHosts}}
+		Options: map[string]any{"dcs": dcs, "newDc": nextDatacenter(sc), "minHosts": scenario.MinHostsFor("esa"), "maxHosts": maxHosts}}
 	return f, nil
 }
 
@@ -153,8 +153,8 @@ func planAddCluster(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error)
 	if !isNew && dcIndex < 0 {
 		p.bad("dc", "Choose a datacenter from the list.")
 	}
-	if !in.Hosts.in(scenario.MinHosts, maxHosts) {
-		p.bad("hosts", "Enter a number of hosts from %d to %d.", scenario.MinHosts, maxHosts)
+	if minimum := scenario.MinHostsFor("esa"); !in.Hosts.in(minimum, maxHosts) {
+		p.bad("hosts", "Enter a number of hosts from %d to %d.", minimum, maxHosts)
 	}
 	if !in.VMs.in(0, maxVMs) {
 		p.bad("vms", "Enter a number of VMs from 0 to %d.", maxVMs)
@@ -292,7 +292,7 @@ func formReplace(c *Controller, _ map[string]string, _ Caller) (*Form, error) {
 	return &Form{Title: "Replace everything with a new environment", Crumbs: [][2]string{{"Clusters", "/clusters"}}, Danger: true, Mix: true,
 		Intro:   `Builds a whole simulated vCenter in one go. Use it to start a test at a particular size. To grow what you have instead, go back and use "Add a cluster".`,
 		Values:  map[string]any{"start": "ten", "dcs": 1, "per": 10, "hmin": 4, "hmax": 16, "vmin": 2, "vmax": 8, "mix": "ESA", "key": name},
-		Options: map[string]any{"minHosts": scenario.MinHosts, "maxHosts": maxHosts}}, nil
+		Options: map[string]any{"minHosts": scenario.MinHostsFor("esa"), "maxHosts": maxHosts}}, nil
 }
 
 func planReplace(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
@@ -309,8 +309,8 @@ func planReplace(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 		if !in.DCs.in(1, 8) || !in.Per.in(1, 100) {
 			p.bad("dcs", "Use 1 to 8 datacenters and 1 to 100 clusters in each.")
 		}
-		if !in.HMin.in(scenario.MinHosts, maxHosts) || !in.HMax.in(scenario.MinHosts, maxHosts) || in.HMin.V > in.HMax.V {
-			p.bad("hmin", "Use %d to %d hosts, with the first number no bigger than the second.", scenario.MinHosts, maxHosts)
+		if minimum := scenario.MinHostsFor("esa"); !in.HMin.in(minimum, maxHosts) || !in.HMax.in(minimum, maxHosts) || in.HMin.V > in.HMax.V {
+			p.bad("hmin", "Use %d to %d hosts, with the first number no bigger than the second.", minimum, maxHosts)
 		}
 		if !in.VMin.in(0, maxVMs) || !in.VMax.in(0, maxVMs) || in.VMin.V > in.VMax.V {
 			p.bad("vmin", "Use 0 to %d VMs, with the first number no bigger than the second.", maxVMs)
@@ -543,7 +543,7 @@ func formRemoveHosts(c *Controller, q map[string]string, _ Caller) (*Form, error
 	return &Form{Title: "Remove hosts from " + cl.Name, Crumbs: clusterCrumbs(cl.Key), Mix: true, Danger: true,
 		Intro:   fmt.Sprintf("%s has %s now.", cl.Name, plural(len(cl.Hosts), "host")),
 		Values:  map[string]any{"cluster": cl.Key, "pick": []string{}},
-		Options: map[string]any{"hosts": hostNames(cl), "minHosts": scenario.MinHosts}}, nil
+		Options: map[string]any{"hosts": hostNames(cl), "minHosts": scenario.MinHostsFor(cl.Spec.Architecture)}}, nil
 }
 
 // dropGoneVMRoles removes vmRoles pins whose VM numbers are no longer in the
@@ -620,8 +620,8 @@ func planRemoveHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error
 		return p, nil
 	}
 	left := len(cl.Hosts) - len(pick)
-	if left < scenario.MinHosts {
-		p.bad("pick", "At least %d hosts have to stay, because vSAN needs three. To remove them all, remove the cluster instead.", scenario.MinHosts)
+	if minimum := scenario.MinHostsFor(cl.Spec.Architecture); left < minimum {
+		p.bad("pick", "At least %d hosts have to stay, because vSAN needs three. To remove them all, remove the cluster instead.", minimum)
 	}
 	perHost := scenario.Int(cl.Spec.VMs.PerHost)
 	them := "those hosts"
