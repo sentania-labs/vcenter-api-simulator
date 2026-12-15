@@ -212,6 +212,9 @@ func New(opts Options) (*Controller, error) {
 		c.seq = st.Seq
 		if st.Source == opts.SourceHash && st.Scenario != nil {
 			restored, err := decodeScenarioJSON(st.Scenario, opts.Scenario)
+			if err == nil {
+				err = restored.CheckServedArchitecture()
+			}
 			var removed int
 			if err == nil {
 				removed, err = reconcileStorage(restored, nil)
@@ -236,6 +239,9 @@ func New(opts Options) (*Controller, error) {
 				}
 			}
 		}
+	}
+	if err := sc.CheckServedArchitecture(); err != nil {
+		return nil, err
 	}
 	c.lift(sc)
 	if err := sc.Validate(); err != nil {

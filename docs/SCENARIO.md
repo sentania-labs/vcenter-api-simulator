@@ -121,8 +121,9 @@ datacenters:                # each gets one vDS (vds-01) with four portgroups
         freeSpace: 800000000000
 
 defaults:                   # per-cluster defaults (built-in values shown)
-  hosts: 4                  # at least 3: vSAN needs three hosts
-  architecture: esa         # esa (default) or osa; OSA disables dedup and compression
+  hosts: 4                  # at least 3 with vSAN, or 2 without vSAN
+  architecture: esa         # esa (default), osa, or none (not served yet)
+                            # OSA disables dedup and compression
   statsPrimary: true        # false simulates an unavailable vSAN stats primary
   dedup: true               # ESA dedup: the *-esa-dedup-* families carry data
   compression: true
@@ -195,6 +196,82 @@ latency:                    # fixed delay plus uniform jitter, milliseconds
   families:
     host-domowner: {fixedMs: 300, jitterMs: 100}  # overrides perfQuery
   sdk: {fixedMs: 5, jitterMs: 5}                 # every /sdk call
+```
+
+### Clusters without vSAN (not served yet)
+
+The scenario format accepts `architecture: none` for new clusters that store
+their VMs on NFS or iSCSI. These clusters need at least two hosts. ESA and OSA
+clusters need at least three. Simulator startup and the console's YAML Validate
+action currently refuse scenarios that set `architecture: none`.
+
+`vmDatastores` is a nonempty list of datastore names required for
+`architecture: none`. Each name must refer to an NFS datastore in the same
+datacenter that is unscoped or includes the cluster, or to an iSCSI LUN owned by
+the cluster. If a datastore is removed from the scenario, update every cluster
+list that names it. ESA and OSA clusters cannot set `vmDatastores`.
+
+With `defaults.architecture: none`, each cluster that inherits it needs its own
+`vmDatastores` list or one from `defaults.vmDatastores`. Names in a default list
+resolve in each cluster's own datacenter. A cluster that overrides its
+architecture to ESA or OSA does not inherit the list. `vary.hosts` allows two
+only when `defaults.architecture` is `none`, and every cluster must still meet
+its own minimum after host removal.
+
+Each VM uses one datastore for all its files. Placement hashes each VM key
+with each datastore name. Adding a datastore moves only the VMs that pick
+it, and removing one moves only its VMs. The first datastore's configured
+`freeSpace` is split equally among the clusters without vSAN in the datacenter
+that list it first. Each cluster's thin disks provision about 80% of its
+share and initially commit about half of what they provision, subject to the
+existing disk size limits. Adding another cluster that lists the shared
+datastore first resizes the other clusters' disks when the topology is built
+again.
+
+A cluster without vSAN ignores `host.claimedDevices`, `host.domWorlds`,
+`dedup` and `compression`. Its switch uplinks and local devices remain.
+`vary.claimedDevices`, `vary.domWorlds` and the global vSAN latency settings
+cannot be used in a scenario with these clusters. vSAN faults and conditions
+must target vSAN clusters explicitly when both kinds exist. `statsPrimary: false`
+requires vSAN. Inventory slowness and datastore mount faults also apply to
+clusters without vSAN.
+
+This example leaves cluster 01 on ESA and puts the VMs of clusters 02 and
+03 on iSCSI and NFS, respectively. See also
+[nfs-only.yaml](../examples/scenarios/nfs-only.yaml).
+
+```yaml
+seed: lab-a
+datacenters:
+  - name: dc-01
+    clusters: 3
+    nfs:
+      - name: nfs-gold
+        remoteHost: nfs.sim.invalid
+        remotePath: /export/gold
+        capacity: 8796093022208
+        freeSpace: 4398046511104
+        clusters: [dc-01/cluster-03]
+    iscsi:
+      - cluster: dc-01/cluster-02
+        adapters: [{name: adapter-1, kind: software}]
+        targets: [{name: target-1, address: iscsi.sim.invalid, iqn: iqn.2026-12.invalid.sim:target-1}]
+        luns:
+          - name: lun-01
+            target: target-1
+            capacity: 2199023255552
+            freeSpace: 1099511627776
+            paths: [{adapter: adapter-1, state: active}]
+defaults:
+  hosts: 4
+clusters:
+  - key: dc-01/cluster-02
+    architecture: none
+    vmDatastores: [lun-01]
+  - key: dc-01/cluster-03
+    architecture: none
+    hosts: 2
+    vmDatastores: [nfs-gold]
 ```
 
 ### Fault kinds and what the pack does with them

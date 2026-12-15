@@ -1,0 +1,15 @@
+# Valid scenario format. Clusters without vSAN are not served yet.
+seed: nfs-only
+datacenters:
+  - name: dc-01
+    clusters: 1
+    nfs:
+      - name: nfs-gold
+        remoteHost: nfs.sim.invalid
+        remotePath: /export/gold
+        capacity: 2199023255552
+        freeSpace: 1099511627776
+defaults:
+  hosts: 2
+  architecture: none
+  vmDatastores: [nfs-gold]

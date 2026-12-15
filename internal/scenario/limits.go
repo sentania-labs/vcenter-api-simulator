@@ -63,16 +63,20 @@ func (s *Scenario) CheckSize() error {
 		hosts := nonneg(maxOf(spec.Hosts, v.Hosts...))
 		perHost := nonneg(Int(spec.VMs.PerHost))
 		domWorlds := nonneg(Int(spec.Host.DomWorlds))
+		claimedDevices := nonneg(maxOf(spec.Host.ClaimedDevices, v.ClaimedDevices...))
 		if v.VMsPerHost != nil {
 			perHost = max(perHost, nonneg(v.VMsPerHost.Max))
 		}
 		if v.DomWorlds != nil {
 			domWorlds = max(domWorlds, nonneg(v.DomWorlds.Max))
 		}
+		if spec.Architecture == ArchitectureNone {
+			domWorlds, claimedDevices = 0, 0
+		}
 		parts := bounded(1).
 			plus(nonneg(maxOf(spec.Host.Threads, v.Threads...))).
 			plus(domWorlds).
-			plus(nonneg(maxOf(spec.Host.ClaimedDevices, v.ClaimedDevices...))).
+			plus(claimedDevices).
 			plus(nonneg(Int(spec.Host.LocalDevices))).
 			plus(nonneg(spec.Host.VsanPnics))
 		hosts = hosts.plus(nonneg(removedHosts))

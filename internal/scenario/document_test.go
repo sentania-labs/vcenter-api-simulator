@@ -28,7 +28,11 @@ func TestDocumentRoundTrip(t *testing.T) {
 		}
 		s.Auth, s.TLS = Auth{}, TLS{}
 		from := time.Date(2026, 12, 14, 15, 5, 0, 0, time.UTC)
-		s.Conditions = append(s.Conditions, Condition{ID: 9, Kind: CondPerfDown, From: &from})
+		cond := Condition{ID: 9, Kind: CondPerfDown, From: &from}
+		if s.noVSANArchitectureSetting() != "" {
+			cond.Kind, cond.Which, cond.FixedMs = CondSlow, WhichInv, 10
+		}
+		s.Conditions = append(s.Conditions, cond)
 		s.Clusters = append(s.Clusters, ClusterOverride{Key: s.ClusterKeys()[0], VMRoles: map[int]string{1: RoleIdle, 2: RoleNormal}})
 		if err := s.Validate(); err != nil {
 			// two overrides of one cluster in the examples that have one

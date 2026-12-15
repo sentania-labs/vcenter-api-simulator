@@ -1,0 +1,47 @@
+seed: legacy-rich
+telemetrySeed: legacy-rich-metrics
+datacenters:
+  - name: east
+    clusters: 3
+    nfs:
+      - name: east-nfs
+        remoteHost: nfs.sim.invalid
+        remotePath: /east
+        capacity: 8796093022208
+        freeSpace: 4398046511104
+        clusters: [east/cluster-01, east/cluster-03]
+        inaccessibleHosts: [east/cluster-01/esx01]
+  - name: west
+    clusters: 2
+    iscsi:
+      - cluster: west/cluster-01
+        adapters: [{name: adapter, kind: software}]
+        targets: [{name: target, address: iscsi.sim.invalid, iqn: iqn.2026-12.invalid.sim:legacy}]
+        luns:
+          - name: west-lun
+            target: target
+            capacity: 2199023255552
+            freeSpace: 1099511627776
+            paths: [{adapter: adapter, state: active}]
+defaults:
+  hosts: 4
+  architecture: esa
+  vms: {perHost: 2, disksPerVM: 2}
+vary:
+  hosts: [4, 5]
+  vmsPerHost: {min: 2, max: 4}
+  claimedDevices: [1, 2]
+  domWorlds: {min: 8, max: 12}
+  threads: [16, 32]
+removed: [east/cluster-02]
+clusters:
+  - key: east/cluster-01
+    removedHosts: [2]
+    addedVMs: [31, 34]
+    removedVMs: [2, 31]
+    vmHigh: 42
+    vmRoles: {1: oldSnapshot, 3: normal, 34: oversized}
+    seedEpoch: 2
+    statsPrimary: false
+  - key: west/cluster-01
+    architecture: osa

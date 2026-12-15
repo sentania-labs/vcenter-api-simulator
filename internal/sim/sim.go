@@ -147,6 +147,11 @@ func New(opts Options) (*Simulator, error) {
 	if opts.Topology == nil {
 		return nil, fmt.Errorf("sim: topology required")
 	}
+	for _, cl := range opts.Topology.Clusters() {
+		if !cl.VSAN() {
+			return nil, scenario.ErrNoVSANSupport
+		}
+	}
 	network, err := opts.ApplianceNetwork.resolve()
 	if err != nil {
 		return nil, err
