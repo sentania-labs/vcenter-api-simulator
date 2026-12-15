@@ -134,7 +134,7 @@ defaults:                   # per-cluster defaults (built-in values shown)
     localDevices: 1         # NVMe devices with a local VMFS datastore
   vms:
     perHost: 2
-    disksPerVM: 1           # virtual-disk and vscsi entities per VM
+    disksPerVM: 1           # virtual-disk and vscsi entities per VM (1 to 29)
     rightsizing:            # optional; % of VMs given a lasting role, see "Rightsizing and reclamation"
       idle: 10              #   well under 100 MHz, almost no I/O
       poweredOff: 5         #   built powered off and left off
@@ -401,6 +401,63 @@ is on. A scenario file may also write `conditions:` directly.
 
 `seedEpoch` on a cluster and `-regenerate` are available only in a scenario file
 and at start.
+
+### The configuration as one document
+
+The console's **Configuration as YAML** page (Home, or **Edit as YAML** on
+the rightsizing cards; `#/config`) shows the saved scenario as one document
+in this file format. It is the same configuration the forms change, so it is
+always current. The page can download it, take an uploaded file or edits in
+place, check it, say what applying it would do, and apply it right away or
+later the same day, like any other console change. Its control API is
+`GET /api/task/config` and `POST /api/task/config[/preview]` with
+`params: {yaml, base}`, behind the console sign-in like every task.
+
+- **It is a scenario file.** The downloaded document passed to `-scenario`
+  builds the same environment: the same objects and names. Ids come from the
+  identity registry, so to keep every id, start with this simulator's
+  `registry.json` beside it. On an empty data directory an object that was
+  never removed, replaced or added back gets the same ids; others may not.
+- **Applying it unchanged does nothing**: no rebuild, no history entry.
+- **Checking.** The scenario's own rules apply, and a setting the format does
+  not have is an error, not ignored. Each problem is given with its line and
+  the setting's path, for example `Line 58, defaults.host.speed`.
+- **Not in it: `auth:` and `tls:`.** Sign-in accounts and the certificate come
+  from the deployment (`-username`/`-password`, `-any-login`,
+  `-tls-cert`/`-tls-key`, `-tls-dir`) and are changed on the Users and
+  Security screens. A document that has either section, written out or
+  brought in by a merge key (`<<:`), is refused before any of its values is
+  read, and the problem says where they are set without repeating them.
+- **The seed cannot change here.** A new seed gives every object a new id;
+  use Replace everything on the Clusters screen.
+- **Bookkeeping stays in the document**: `removed`, `removedHosts`,
+  `addedVMs`, `removedVMs`, `vmHigh` and the `id` of each condition. They keep
+  a number or id from being used twice, and without them the document would
+  not build the same environment. Leave them as they are. To remove a
+  cluster, list its key under `removed:` and delete its entry under
+  `clusters:`, if it has one.
+- **Identities.** Clusters, hosts, VMs and datastores that stay keep their
+  ids, also after a restart; new ones get ids that were never used.
+- **Removing inventory asks first.** What a document removes is worked out
+  by comparing the inventory the current and the new configuration build:
+  datacenters, their distributed switch and port groups, clusters, hosts,
+  VMs and datastores (vSAN, NFS, iSCSI and local VMFS). Anything that would
+  go is listed, and the document is applied only after **Remove and apply**
+  is confirmed, or scheduled only after the same box is confirmed. Objects
+  are compared by the identity the registry gives them, not by name: an
+  iSCSI LUN belongs to its cluster, so a LUN of the same name moved to
+  another cluster is one datastore removed and one added. A scheduled
+  document is confirmed once, when it is scheduled; it runs at its time as
+  written, and **Do it now** does not ask again.
+- **Limits.** The YAML is at most 1 MiB (1,048,576 bytes; one over it is
+  told by how many bytes), and no screen can save a
+  configuration that would be larger written out. A document may ask for at
+  most 1,000,000 objects (clusters, hosts, VMs and the threads, DOM worlds,
+  devices and disks of each; any scenario file is held to this). The first
+  50 problems are listed and the rest counted.
+- A licensing manager that is new or changed is checked as the Licensing
+  screen checks it: an id, and an `https://` address without a user name or
+  password.
 
 ## Licensing
 

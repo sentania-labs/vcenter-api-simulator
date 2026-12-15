@@ -1215,7 +1215,12 @@ func (l *Life) publishLoad(ctx *simulator.Context, refs *ClusterRefs) {
 type Live struct {
 	Down     map[string]bool            `json:"down,omitempty"`
 	Products map[string]types.AboutInfo `json:"products,omitempty"`
-	Backups  map[string]time.Time       `json:"backups,omitempty"`
+	// Built is the version and build each host was configured with when
+	// its product was read, by host key. A product is put back only on a
+	// host still configured the same: a host given another build keeps the
+	// new one, even within the same release.
+	Built   map[string]string    `json:"built,omitempty"`
+	Backups map[string]time.Time `json:"backups,omitempty"`
 	// Hosts is the host of each VM that is not on the one the inventory
 	// builder puts it on, by VM key.
 	Hosts map[string]string `json:"hosts,omitempty"`
@@ -1231,7 +1236,7 @@ type Live struct {
 // Snapshot reads what activity has changed.
 func (l *Life) Snapshot() Live {
 	ctx := l.as("")
-	out := Live{Hosts: map[string]string{}, Filled: map[string]int64{}, Down: map[string]bool{}, Products: map[string]types.AboutInfo{}, Backups: map[string]time.Time{}}
+	out := Live{Hosts: map[string]string{}, Filled: map[string]int64{}, Down: map[string]bool{}, Products: map[string]types.AboutInfo{}, Built: map[string]string{}, Backups: map[string]time.Time{}}
 	for _, refs := range l.s.Clusters {
 		cl := refs.Cluster
 		name := map[types.ManagedObjectReference]string{}
@@ -1242,6 +1247,7 @@ func (l *Life) Snapshot() Live {
 				out.Down[cl.Hosts[i].Key] = hs.Runtime.ConnectionState != types.HostSystemConnectionStateConnected
 				if hs.Config != nil {
 					out.Products[cl.Hosts[i].Key] = hs.Config.Product
+					out.Built[cl.Hosts[i].Key] = builtAs(cl.Hosts[i])
 				}
 			})
 			if _, maint, _ := l.hostState(ctx, ref); maint {
@@ -1279,6 +1285,9 @@ func (l *Life) Snapshot() Live {
 	return out
 }
 
+// builtAs is the version and build a host is configured with.
+func builtAs(h *topology.Host) string { return h.Version.Version + " " + h.Version.Build }
+
 // Restore puts back what a Snapshot read, on an inventory that has just
 // been built and that no tool is connected to yet. Nothing is recorded: no
 // event, no task. What no longer fits (a VM or host that is gone) is left
@@ -1299,7 +1308,8 @@ func (l *Life) Restore(live Live) {
 		for i, h := range cl.Hosts {
 			byName[shortName(h.Name)] = refs.Hosts[i]
 			hs := l.host(refs.Hosts[i])
-			if p, ok := live.Products[h.Key]; ok && hs.Config != nil && p.Version == hs.Config.Product.Version {
+			built, known := live.Built[h.Key]
+			if p, ok := live.Products[h.Key]; ok && hs.Config != nil && p.Version == hs.Config.Product.Version && (!known || built == builtAs(h)) {
 				ctx.WithLock(hs, func() {
 					hs.Config.Product = p
 					hs.Summary.Config.Product = &hs.Config.Product

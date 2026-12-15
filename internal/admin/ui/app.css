@@ -311,3 +311,24 @@ tr.rs-sum td { border-bottom: 0; color: var(--ink); font-weight: 650; }
   .rs-clusters .lat-table th, .rs-clusters .lat-table td { padding-inline: 5px; }
   .rs-grid { grid-template-columns: minmax(0, 1fr) minmax(82px, 20%) minmax(74px, 21%); }
 }
+
+/* Configuration as YAML: the whole configuration in one editor */
+.y-ed { display: grid; grid-template-columns: auto minmax(0, 1fr); border: 1px solid var(--ink-subtle); border-radius: var(--radius-lg); background: var(--surface); overflow: hidden; height: 540px; }
+.y-ed:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; }
+.y-gut { font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; padding: 8px 8px 8px 12px; text-align: right; color: var(--ink-subtle); background: var(--surface-sunken); user-select: none; overflow: hidden; white-space: pre; border-right: 1px solid var(--line); }
+.y-gut b { color: var(--bad-ink); background: var(--bad-soft); display: inline-block; padding: 0 3px; border-radius: 2px; }
+.y-ta { font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; padding: 8px 12px; border: 0; margin: 0; resize: none; background: transparent; color: var(--ink); white-space: pre; overflow: auto; width: 100%; height: 100%; tab-size: 2; }
+.y-ta:focus-visible { outline: 0; }
+.y-tools { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.y-tools .st { font-size: 13px; color: var(--ink-muted); }
+.y-tools .st.ok { color: var(--ok-ink); }
+.y-tools .st.bad { color: var(--bad-ink); }
+.y-errs { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; }
+.y-errs li { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; font-size: 13.5px; color: var(--ink); border-left: 3px solid var(--bad); background: var(--bad-soft); padding: 6px 10px; border-radius: var(--radius-lg); }
+.y-errs .where { font-family: var(--font-mono); font-size: 12.5px; color: var(--bad-ink); font-weight: 650; }
+.y-errs .lat-btn { margin-left: auto; }
+/* a long key or path wraps inside the card instead of widening the page */
+.y-errs li { min-width: 0; }
+.y-errs li > span { min-width: 0; overflow-wrap: anywhere; }
+.m-sum .lat-banner { margin-bottom: 10px; }
+@media (max-width: 720px) { .y-ed { height: 420px; } }

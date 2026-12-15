@@ -562,6 +562,11 @@ func planAddNFS(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 		}
 		if !strings.HasPrefix(in.Folder, "/") {
 			p.bad("folder", "A shared folder starts with a slash, for example /exports/nfs-ds-2.")
+		} else if len(in.Folder) > maxNFSPath {
+			p.bad("folder", "Keep the shared folder to %d characters or fewer.", maxNFSPath)
+		}
+		if len(in.Server) > 253 {
+			p.bad("server", "Keep the address to 253 characters or fewer.")
 		}
 	} else {
 		n := 1
@@ -843,3 +848,7 @@ func (c *Controller) RemoveStorage(id string) (string, error) {
 	}, func(s store) string { return fmt.Sprintf("%s was removed.", s.Name) },
 		func(s store) string { return fmt.Sprintf("Storage %s removed.", s.Name) })
 }
+
+// maxNFSPath is the longest shared folder an NFS datastore may have, as on
+// Linux (PATH_MAX).
+const maxNFSPath = 4096

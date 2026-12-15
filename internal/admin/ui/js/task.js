@@ -170,7 +170,7 @@ function follow(F, k, form) {
 }
 
 // ---- the screen --------------------------------------------------------------------
-function whenBox(ctx, F, form) {
+export function whenBox(ctx, F, form) {
   const marks = laterMarks();
   if (!F.when) F.when = 'now';
   if (!F.at || !marks.some((m) => m.toISOString() === F.at)) F.at = marks.length ? marks[0].toISOString() : '';

@@ -533,6 +533,10 @@ func StorageNumber(name string) uint32 {
 
 // Validate checks the file and fills Defaults from the built-in defaults.
 func (s *Scenario) Validate() error {
+	// before anything is made in proportion to what the scenario asks for
+	if err := s.CheckSize(); err != nil {
+		return err
+	}
 	if err := s.validateVersions(); err != nil {
 		return err
 	}
@@ -897,9 +901,15 @@ func (c ClusterSpec) check(where string) error {
 		return fmt.Errorf("scenario: %s: vms.perHost must not be negative", where)
 	case c.VMs.DisksPerVM < 1:
 		return fmt.Errorf("scenario: %s: vms.disksPerVM must be at least 1", where)
+	case c.VMs.DisksPerVM > MaxDisksPerVM:
+		return fmt.Errorf("scenario: %s: a VM has one SCSI controller, which takes %d disks, so vms.disksPerVM can be at most %d", where, MaxDisksPerVM, MaxDisksPerVM)
 	}
 	return c.VMs.Rightsizing.Validate(where)
 }
+
+// MaxDisksPerVM is the most disks a VM can have: the simulator gives each
+// VM one SCSI controller, which has 30 units, one of them its own.
+const MaxDisksPerVM = 29
 
 // merge overlays the non-zero fields of over onto base.
 func merge(base, over ClusterSpec) ClusterSpec {

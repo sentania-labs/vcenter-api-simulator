@@ -32,12 +32,12 @@ export function defaultsCard(ctx, d) {
     ${sharesTable(d.rightsizingDefaults || {})}
     <dl class="m-kv rs-kv"><dt>Old snapshots</dt><dd>dated ${range(d.rightsizingAge)} back</dd>
       <dt>Followed by</dt><dd>${following.length ? `${plural(following.length, 'cluster')} (${plural(vms, 'VM')}): ${list(following.map((c) => `${c.name} in ${c.dc}`))}` : 'No cluster. Every cluster has its own shares.'}</dd></dl>
-    <div class="m-row" style="margin-top:10px">${lbtn('Change the defaults', '/clusters/rightsizing')}</div>`, ctx.mark('rightsizing', 'defaults') ? badge('ok', 'Just changed') : '');
+    <div class="m-row" style="margin-top:10px">${lbtn('Change the defaults', '/clusters/rightsizing')} ${link('Edit as YAML', '/config')}</div>`, ctx.mark('rightsizing', 'defaults') ? badge('ok', 'Just changed') : '');
 }
 
 export function rightsizingCard(ctx, c) {
   const r = c.rightsizing, shares = r.shares || {}, normal = r.counts.normal || 0;
-  const go = lbtn('Change rightsizing', `/cluster/${c.key}/rightsizing`);
+  const go = html`${lbtn('Change rightsizing', `/cluster/${c.key}/rightsizing`)} ${link('Edit as YAML', '/config')}`;
   const aside = html`${ctx.mark('rightsizing', c.key) ? html`${badge('ok', 'Just changed')} ` : ''}${r.follow ? badge('', 'Follows the defaults') : badge('accent', 'Its own shares')}`;
   if (!total(shares) && !r.pins.length) {
     return card('Rightsizing', html`<div class="m-empty"><h3>No VM here has a rightsizing role</h3><p>${r.follow ? 'The defaults give every role 0%' : 'This cluster has its own shares, all 0%'}, and no VM is pinned, so all ${plural(c.vms, 'VM')} carry the usual load. Give a role a share to have VMs a capacity tool flags as idle, oversized and so on.</p>${go}</div>`, aside);

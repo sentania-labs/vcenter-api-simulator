@@ -336,10 +336,18 @@ func ProtectedHandler(c *control.Controller, hosts []string, dir, seed string, s
 
 type api struct{ c *control.Controller }
 
+// maxBody is the most a request to the console may carry. The largest is a
+// whole configuration as YAML, which the page itself limits to a quarter of
+// this.
+const maxBody = 4 << 20
+
 func decode(r *http.Request, v any) error {
-	b, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	b, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil {
 		return err
+	}
+	if len(b) > maxBody {
+		return &control.Invalid{Msg: "That is more than the simulator takes in one request (4 MB). Nothing was changed."}
 	}
 	if len(strings.TrimSpace(string(b))) == 0 {
 		return nil
