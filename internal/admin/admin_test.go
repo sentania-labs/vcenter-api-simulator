@@ -526,3 +526,56 @@ func TestConsoleClaimRoutesAndRestart(t *testing.T) {
 		t.Fatalf("claimed redirect: %d", res.StatusCode)
 	}
 }
+
+// Configuration as YAML goes through the console's sign-in and checks like
+// every other change, and a request too large to take is refused in words.
+func TestConfigurationAsYAMLOverHTTP(t *testing.T) {
+	password := testPassword()
+	cl, _, _ := protectedConsole(t, withUser(t), password)
+	if code, _ := cl.call("GET", "/api/task/config", ""); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated read: %d", code)
+	}
+	if code, _ := cl.call("POST", "/api/task/config", `{"params":{"yaml":"seed: x"}}`); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated apply: %d", code)
+	}
+	body, _ := json.Marshal(map[string]string{"password": password})
+	if code, _ := cl.call("POST", "/api/auth/login", string(body)); code != http.StatusNoContent {
+		t.Fatalf("login: %d", code)
+	}
+	code, out := cl.call("GET", "/api/task/config", "")
+	if code != http.StatusOK || !strings.Contains(out, `seed: console`) || strings.Contains(out, "first-password") {
+		t.Fatalf("form: %d %s", code, out)
+	}
+	var form struct {
+		Values struct{ YAML, Base string } `json:"values"`
+	}
+	if err := json.Unmarshal([]byte(out), &form); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := json.Marshal(map[string]any{"params": map[string]string{"yaml": form.Values.YAML + "auth:\n  anyLogin: true\n"}})
+	code, out = cl.call("POST", "/api/task/config/preview", string(req))
+	if code != http.StatusOK || !strings.Contains(out, `"problems":[{"line":`) || !strings.Contains(out, "Users screen") {
+		t.Fatalf("preview with auth: %d %s", code, out)
+	}
+	code, out = cl.call("POST", "/api/task/config", string(req))
+	if code != http.StatusOK || !strings.Contains(out, `"errors":{"yaml"`) {
+		t.Fatalf("apply with auth: %d %s", code, out)
+	}
+	huge, _ := json.Marshal(map[string]any{"params": map[string]string{"yaml": strings.Repeat("x", maxBody)}})
+	code, out = cl.call("POST", "/api/task/config/preview", string(huge))
+	if code != http.StatusUnprocessableEntity || !strings.Contains(out, "more than the simulator takes") {
+		t.Fatalf("too large: %d %s", code, out)
+	}
+	// the cross-site guard applies here as everywhere
+	r, _ := http.NewRequest("POST", cl.srv.URL+"/api/task/config", strings.NewReader("yaml=1"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.AddCookie(cl.cookie)
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("form post: %d", res.StatusCode)
+	}
+}

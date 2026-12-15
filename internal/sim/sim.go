@@ -282,6 +282,98 @@ type step struct {
 	serial int
 	order  int
 	run    func() error
+	// host and vm mark the steps that create one, with their cluster
+	host, vm string
+}
+
+// hostsFirst moves host steps of a cluster ahead of its first VM step
+// until enough hosts exist for vSAN to place a VM (three, or every host
+// the cluster has when it has fewer). A cluster whose hosts were replaced
+// keeps its VMs, and their serials are older than every new host's, so in
+// plain serial order a VM would come before the hosts it needs. Each step
+// still runs inside its own reserved range (or, new, above every reserved
+// one), so the order changes no identity; a build that already had the
+// hosts first is unchanged.
+func hostsFirst(steps []step) []step {
+	total, have := map[string]int{}, map[string]int{}
+	for _, st := range steps {
+		if st.host != "" {
+			total[st.host]++
+		}
+	}
+	for i := 0; i < len(steps); i++ {
+		st := steps[i]
+		if st.host != "" {
+			have[st.host]++
+			continue
+		}
+		cl := st.vm
+		if cl == "" {
+			continue
+		}
+		for j := i + 1; j < len(steps) && have[cl] < min(3, total[cl]); j++ {
+			if steps[j].host != cl {
+				continue
+			}
+			h := steps[j]
+			copy(steps[i+1:j+1], steps[i:j])
+			steps[i] = h
+			have[cl]++
+			i++
+		}
+	}
+	return steps
+}
+
+// runReserved runs fn inside the vcsim counter interval reserved for serial,
+// or past MorefHigh if serial has no reservation yet (recording it).
+func (s *Simulator) runReserved(ctx *simulator.Context, serial int, fn func() error) error {
+	if s.registry == nil {
+		return fn()
+	}
+	reserved, known := s.registry.MorefRange(serial)
+	start, err := counter(ctx)
+	if err != nil {
+		return err
+	}
+	target := start
+	if known {
+		target = reserved.Start
+	} else if high := s.registry.MorefHigh(); high > target {
+		target = high
+	}
+	if err := setCounter(ctx, target); err != nil {
+		return err
+	}
+	if err := fn(); err != nil {
+		return err
+	}
+	end, err := counter(ctx)
+	if err != nil {
+		return err
+	}
+	if known && end > reserved.End {
+		return fmt.Errorf("sim: inventory step %d exceeds its reserved identity range", serial)
+	}
+	if !known {
+		s.registry.SetMorefRange(serial, registry.MorefRange{Start: target, End: end})
+	}
+	return nil
+}
+
+// takeReservedOldSnapshot creates a VM's old snapshot inside its own
+// reserved registry range so its MoRef stays stable across restarts.
+func (s *Simulator) takeReservedOldSnapshot(ctx *simulator.Context, obj *simulator.VirtualMachine, vm *topology.VM) error {
+	if vm.Role != scenario.RoleOldSnapshot {
+		return nil
+	}
+	if s.registry == nil {
+		return s.takeOldSnapshot(ctx, obj, vm)
+	}
+	serial := s.registry.Serial("snapshot/" + vm.Key)
+	return s.runReserved(ctx, serial, func() error {
+		return s.takeOldSnapshot(ctx, obj, vm)
+	})
 }
 
 // build creates the inventory in serial order.
@@ -300,10 +392,10 @@ func (s *Simulator) build() error {
 	iscsiRefs := map[string]*simulator.Datastore{}
 	for _, dc := range s.Topology.Datacenters {
 		dc := dc
-		steps = append(steps, step{dc.Serial, dc.Serial, func() error { return s.createDatacenter(ctx, dc) }})
+		steps = append(steps, step{serial: dc.Serial, order: dc.Serial, run: func() error { return s.createDatacenter(ctx, dc) }})
 		for _, n := range dc.NFS {
 			n := n
-			steps = append(steps, step{n.Serial, n.Serial, func() error {
+			steps = append(steps, step{serial: n.Serial, order: n.Serial, run: func() error {
 				ds, err := s.createNFS(ctx, dc, n)
 				if err == nil {
 					nfsRefs[n.UUID] = ds
@@ -314,7 +406,7 @@ func (s *Simulator) build() error {
 		for _, st := range dc.ISCSI {
 			for _, lun := range st.LUNs {
 				lun := lun
-				steps = append(steps, step{lun.Serial, lun.Serial, func() error {
+				steps = append(steps, step{serial: lun.Serial, order: lun.Serial, run: func() error {
 					ds, err := s.createISCSIDatastore(ctx, dc, lun)
 					if err == nil {
 						iscsiRefs[lun.UUID] = ds
@@ -327,10 +419,10 @@ func (s *Simulator) build() error {
 			cl := cl
 			refs := &ClusterRefs{Cluster: cl}
 			s.Clusters = append(s.Clusters, refs)
-			steps = append(steps, step{cl.Serial, cl.Serial, func() error { return s.createCluster(ctx, refs) }})
+			steps = append(steps, step{serial: cl.Serial, order: cl.Serial, run: func() error { return s.createCluster(ctx, refs) }})
 			for _, h := range cl.Hosts {
 				h := h
-				steps = append(steps, step{h.Serial, h.Serial, func() error { return s.createHost(ctx, refs, h) }})
+				steps = append(steps, step{serial: h.Serial, order: h.Serial, run: func() error { return s.createHost(ctx, refs, h) }, host: cl.Key})
 				for _, d := range h.Devices {
 					d := d
 					if d.Claimed {
@@ -340,7 +432,7 @@ func (s *Simulator) build() error {
 					if legacyOrder {
 						order = h.Serial
 					}
-					steps = append(steps, step{d.Serial, order, func() error { return s.createLocalDatastore(ctx, refs, h, d) }})
+					steps = append(steps, step{serial: d.Serial, order: order, run: func() error { return s.createLocalDatastore(ctx, refs, h, d) }})
 				}
 			}
 			for _, vm := range cl.VMs {
@@ -350,46 +442,20 @@ func (s *Simulator) build() error {
 				// never reorders VM creation (and so never changes a VM's
 				// MoRef); finishCluster then moves each VM to the host the
 				// topology places it on
-				steps = append(steps, step{vm.Serial, vm.Serial, func() error { return s.createVM(ctx, refs, vm) }})
+				steps = append(steps, step{serial: vm.Serial, order: vm.Serial, run: func() error { return s.createVM(ctx, refs, vm) }, vm: cl.Key})
 			}
 		}
 	}
 	sort.SliceStable(steps, func(i, j int) bool { return steps[i].order < steps[j].order })
-	for _, st := range steps {
-		if s.registry == nil {
-			if err := st.run(); err != nil {
-				return err
-			}
-			continue
-		}
-		reserved, known := s.registry.MorefRange(st.serial)
-		start, err := counter(ctx)
-		if err != nil {
+	for _, st := range hostsFirst(steps) {
+		if err := s.runReserved(ctx, st.serial, st.run); err != nil {
 			return err
-		}
-		target := start
-		if known {
-			target = reserved.Start
-		} else if high := s.registry.MorefHigh(); high > target {
-			target = high
-		}
-		if err := setCounter(ctx, target); err != nil {
-			return err
-		}
-		if err := st.run(); err != nil {
-			return err
-		}
-		end, err := counter(ctx)
-		if err != nil {
-			return err
-		}
-		if known && end > reserved.End {
-			return fmt.Errorf("sim: inventory step %d exceeds its reserved identity range", st.serial)
-		}
-		if !known {
-			s.registry.SetMorefRange(st.serial, registry.MorefRange{Start: target, End: end})
 		}
 	}
+	// Old snapshots get their own reserved identity ranges outside each VM's
+	// range, so enabling oldSnapshots never overflows an existing VM's range
+	// and snapshot MoRefs stay stable across restarts even after Activity
+	// adds or removes VMs.
 	for _, refs := range s.Clusters {
 		// Creation follows serial order; a re-added object can have a later
 		// serial than objects that follow it in topology order.
@@ -406,8 +472,27 @@ func (s *Simulator) build() error {
 		}
 		for i, vm := range refs.Cluster.VMs {
 			refs.VMs[i] = vms[vm.Name]
+			if vm.Role == scenario.RoleOldSnapshot {
+				obj := ctx.Map.Get(refs.VMs[i]).(*simulator.VirtualMachine)
+				if err := s.takeReservedOldSnapshot(ctx, obj, vm); err != nil {
+					return err
+				}
+			}
 		}
 		s.finishCluster(ctx, refs)
+	}
+	// Leave the vcsim counter past every reserved range so runtime creations
+	// (such as Activity adding VMs) never land inside an earlier reservation.
+	if s.registry != nil {
+		cur, err := counter(ctx)
+		if err != nil {
+			return err
+		}
+		if high := s.registry.MorefHigh(); high > cur {
+			if err := setCounter(ctx, high); err != nil {
+				return err
+			}
+		}
 	}
 	for _, dc := range s.Topology.Datacenters {
 		for _, nfs := range dc.NFS {
@@ -788,8 +873,8 @@ func (s *Simulator) createVM(ctx *simulator.Context, refs *ClusterRefs, vm *topo
 		Files: &types.VirtualMachineFileInfo{
 			VmPathName: fmt.Sprintf("[%s] %s/%s.vmx", cl.Datastore, vm.NamespaceUUID, vm.Short),
 		},
-		NumCPUs:  2,
-		MemoryMB: 4096,
+		NumCPUs:  int32(vm.CPUs),
+		MemoryMB: int64(vm.MemoryMB),
 		Version:  "vmx-21",
 	}
 	var devices object.VirtualDeviceList
@@ -798,10 +883,8 @@ func (s *Simulator) createVM(ctx *simulator.Context, refs *ClusterRefs, vm *topo
 		return err
 	}
 	devices = append(devices, scsi)
-	for _, d := range vm.Disks {
-		disk := devices.CreateDisk(scsi.(types.BaseVirtualController), refs.Datastore, fmt.Sprintf("[%s] %s", cl.Datastore, d.Path))
-		disk.CapacityInKB = d.CapacityKB
-		devices = append(devices, disk)
+	if devices, err = attachDisks(devices, scsi.(types.BaseVirtualController), refs.Datastore, cl.Datastore, vm.Disks); err != nil {
+		return fmt.Errorf("sim: create %s: %w", vm.Name, err)
 	}
 	pg := dc.pgs["pg-vm"]
 	backing := &types.VirtualEthernetCardDistributedVirtualPortBackingInfo{
@@ -830,7 +913,19 @@ func (s *Simulator) createVM(ctx *simulator.Context, refs *ClusterRefs, vm *topo
 		obj.Summary.Config.Uuid = vm.UUID
 		obj.Summary.Config.InstanceUuid = vm.InstanceUUID
 		shapeVM(obj, cl, vm, s.Env.Now)
+		if vm.Role == scenario.RolePoweredOff {
+			shapeOff(obj)
+		}
+		// vcsim stamps a VM with the moment it made it, which made every VM
+		// look newly provisioned after each start; capacity tools skip new
+		// VMs when they look for idle ones
+		obj.Config.CreateDate = types.NewTime(vm.Created)
 	})
+	role := vm.Role
+	if role == "" && vm.RightSized {
+		role = roleRightSized
+	}
+	setRole(ctx, ref, role)
 	refs.VMs = append(refs.VMs, ref)
 	return nil
 }
@@ -1216,4 +1311,20 @@ func invalidLogin(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 	w.WriteHeader(http.StatusInternalServerError)
 	fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><soapenv:Fault><faultcode>ServerFaultCode</faultcode><faultstring>Login failure</faultstring><detail><InvalidLoginFault xmlns="urn:vim25" xsi:type="InvalidLogin"></InvalidLoginFault></detail></soapenv:Fault></soapenv:Body></soapenv:Envelope>`)
+}
+
+// attachDisks adds a VM's disks to its SCSI controller. A controller has
+// scenario.MaxDisksPerVM free units; past that the device list has none
+// left (unit -1), and the next disk would index outside it, so that is an
+// error, not a panic.
+func attachDisks(devices object.VirtualDeviceList, scsi types.BaseVirtualController, ds types.ManagedObjectReference, store string, disks []*topology.VDisk) (object.VirtualDeviceList, error) {
+	for _, d := range disks {
+		disk := devices.CreateDisk(scsi, ds, fmt.Sprintf("[%s] %s", store, d.Path))
+		if disk.UnitNumber == nil || *disk.UnitNumber < 0 {
+			return devices, fmt.Errorf("a VM's SCSI controller takes at most %d disks, and this VM has %d", scenario.MaxDisksPerVM, len(disks))
+		}
+		disk.CapacityInKB = d.CapacityKB
+		devices = append(devices, disk)
+	}
+	return devices, nil
 }

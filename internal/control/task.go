@@ -231,12 +231,11 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, co
 		if !at.After(now) || at.Sub(now) > 24*time.Hour {
 			return &RunResult{Errors: map[string]string{"at": "That time has passed. Pick a later time, or choose Right away."}}, nil
 		}
-		// A change that needs a yes needs it before it is saved for later
-		// too, and the box says when it will happen.
+		// a change that removes things asks first whenever it is to happen
 		if p.Confirm != nil && !confirmed {
-			cf := *p.Confirm
-			cf.Body = append(append([]string(nil), cf.Body...), fmt.Sprintf("It will happen at %s, not now.", timeToken(at.UTC())))
-			return &RunResult{Confirm: &cf}, nil
+			box := *p.Confirm
+			box.Body = append(append([]string(nil), box.Body...), fmt.Sprintf("It will happen at %s, not now. You can cancel it before then.", timeToken(*at)))
+			return &RunResult{Confirm: &box}, nil
 		}
 		c.seq++
 		s := &Scheduled{ID: c.seq, At: at.UTC(), Text: p.text, kind: kind, params: raw, who: who}
@@ -311,12 +310,19 @@ func taskRoute(kind string, raw json.RawMessage) string {
 		return "/clusters/build"
 	case "add-hosts", "remove-hosts", "hardware":
 		return "/cluster/" + p.Cluster + "/" + kind
+	case "rightsizing":
+		if p.Cluster != "" {
+			return "/cluster/" + p.Cluster + "/rightsizing"
+		}
+		return "/clusters/rightsizing"
 	case "cluster-versions":
 		return "/versions/cluster/" + p.Cluster
 	case "vcenter-version":
 		return "/versions/vcenter"
 	case "domain":
 		return "/clusters/domain"
+	case "config":
+		return "/config"
 	case "add-iscsi", "add-nfs":
 		return "/storage/" + kind
 	case "storage-size":

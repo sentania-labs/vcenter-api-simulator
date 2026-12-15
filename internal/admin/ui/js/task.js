@@ -7,6 +7,7 @@
 // cannot promise one thing while the button does another. This file only
 // draws the questions.
 import { api, html, raw, join, esc, btn, link, lbtn, rich, plural, timeText, ago, laterMarks, endOfToday, newPassword } from './lib.js';
+import { changeRightsizing, readRightsizing, rightsizingFields } from './rightsizing.js';
 
 const LOCAL = new Set(['when', 'at', 'show', 'copied']);
 const params = (F) => Object.fromEntries(Object.entries(F).filter(([k]) => !k.startsWith('_') && !LOCAL.has(k) && !k.endsWith('_find')));
@@ -53,6 +54,7 @@ const filePick = (F, k, label, hint) => html`<div class="m-field ${F._err && F._
 
 // ---- the questions of each task --------------------------------------------------
 const FIELDS = {
+  rightsizing: rightsizingFields,
   'add-cluster': (F, O) => html`${field(F, 'Which datacenter?', sel(F, 'dc', [...O.dcs, ['new', 'A new datacenter']]), F.dc === 'new' ? `It will be called ${O.newDc}.` : '', 'dc')}
     ${field(F, 'How many hosts in the cluster?', numb(F, 'hosts', O.minHosts, O.maxHosts), `From ${O.minHosts} to ${O.maxHosts}. vSAN needs at least ${O.minHosts}.`, 'hosts')}
     ${field(F, 'How many VMs on each host?', numb(F, 'vms', 0, 200), 'From 0 to 200.', 'vms')}
@@ -168,7 +170,7 @@ function follow(F, k, form) {
 }
 
 // ---- the screen --------------------------------------------------------------------
-function whenBox(ctx, F, form) {
+export function whenBox(ctx, F, form) {
   const marks = laterMarks();
   if (!F.when) F.when = 'now';
   if (!F.at || !marks.some((m) => m.toISOString() === F.at)) F.at = marks.length ? marks[0].toISOString() : '';
@@ -188,10 +190,27 @@ function sumBox(plan) {
 
 export function taskScreen(kind, query, tab, title) {
   let seq = 0, timer = null;
+  const rightsizing = kind === 'rightsizing';
+  const taskParams = (F) => {
+    const values = params(F);
+    if (rightsizing) for (const key of Object.keys(values)) {
+      if (typeof values[key] === 'string') values[key] = values[key].trim();
+    }
+    return values;
+  };
+  const invalidRightsizing = (F, O) => rightsizing && Object.keys(readRightsizing(F, O).errors).length;
+  const fixPlan = { idle: 'Fix what is marked in red and this box will say what happens.', go: query.cluster ? 'Save rightsizing' : 'Save the defaults' };
+  const pinChange = (ctx, action, number) => {
+    changeRightsizing(ctx.F, ctx.data.form.options, action, number);
+    delete ctx.F._err;
+    preview(ctx);
+    if (action !== 'rsFollow') (document.getElementById('f-pinVM') || document.getElementById('sw-follow'))?.focus();
+  };
   const screen = {
     title: title || 'Change', tab, task: kind,
     async load(ctx) {
       const form = await api(`/task/${kind}?${new URLSearchParams(query)}`);
+      if (ctx.screen && ctx.screen !== screen) return;
       const F = ctx.F;
       for (const [k, v] of Object.entries(form.values)) if (!(k in F)) F[k] = Array.isArray(v) ? [...v] : v;
       if (query.retry && ctx.retry && ctx.retry.kind === kind) {
@@ -205,20 +224,21 @@ export function taskScreen(kind, query, tab, title) {
       }
       screen.title = form.title;
       document.title = `${form.title} · vCenter Simulator`;
-      const plan = await api(`/task/${kind}/preview`, { body: { params: params(F) } });
+      const plan = await api(`/task/${kind}/preview`, { body: { params: taskParams(F) } });
       if (plan.extra && plan.extra.hosts) F.hosts = plan.extra.hosts;
       return { form, plan };
     },
     render(ctx, d) {
       const F = ctx.F, form = d.form, plan = d.plan, O = form.options || {};
-      const errs = F._err || {}, nerr = Object.keys(errs).length;
+      const local = rightsizing && F._tried ? readRightsizing(F, O).errors : {};
+      const errs = { ...local, ...F._err }, nerr = Object.keys(errs).length;
       const loose = ['_'].map((k) => errs[k]).filter(Boolean).join(' ');
       const crumbs = form.crumbs, back = crumbs[crumbs.length - 1];
       const later = !form.noWhen && F.when === 'later' && F.at;
       const label = (plan && plan.go) || 'Go';
-      return html`<div class="m-page"><div class="m-crumb">${join(crumbs.map((c) => link(c[0], c[1])), raw(' &rsaquo; '))} &rsaquo; ${form.title}</div>
+      return html`<div class="m-page"><div class="m-crumb">${join(crumbs.map((c) => link(c[0], c[1])), raw(' &rsaquo; '))} &rsaquo; ${rightsizing && query.cluster ? 'Rightsizing' : form.title}</div>
         <div class="m-head"><div><h1>${form.title}</h1>${form.intro ? html`<p class="sub">${form.intro}</p>` : ''}</div></div>
-        ${nerr ? html`<div class="lat-banner lat-banner--bad" role="alert"><b>${nerr === 1 ? 'One thing needs fixing' : nerr + ' things need fixing'} before this can go ahead.</b> ${loose || (nerr === 1 ? 'It is marked in red below.' : 'They are marked in red below.')}</div>` : ''}
+        ${nerr ? html`<div class="lat-banner lat-banner--bad" role="alert"><b>${nerr === 1 ? 'One thing needs fixing' : nerr + ' things need fixing'} before this can ${rightsizing ? 'be saved' : 'go ahead'}.</b> ${loose || (nerr === 1 ? 'It is marked in red below.' : 'They are marked in red below.')}</div>` : ''}
         <form class="m-task" novalidate><section class="lat-card m-form">${FIELDS[kind](F, O, plan, ctx)}</section>
         <section class="lat-card m-sum"><h2>What will happen</h2><div id="sum">${sumBox(plan)}</div>${form.noWhen ? '' : whenBox(ctx, F, form)}
           <div class="m-go"><button type="button" class="lat-btn ${form.danger ? 'lat-btn--danger' : 'lat-btn--primary'}" data-act="taskGo" ${F._busy ? raw('disabled') : ''}>${F._busy ? 'Working…' : label + (later ? ` at ${timeText(F.at)}` : '')}</button>${lbtn('Cancel', back[1])}</div></section></form></div>`;
@@ -236,10 +256,17 @@ export function taskScreen(kind, query, tab, title) {
       if (!k) return;
       F[k] = el.type === 'checkbox' ? el.checked : el.value;
       if (k === 'pw') F.copied = false;
-      if (F._err) { delete F._err[k]; delete F._err._; }
+      if (F._err) {
+        delete F._err[k];
+        delete F._err._;
+        if (rightsizing && !LOCAL.has(k) && !k.startsWith('_')) {
+          delete F._err.total;
+          if (k === 'max') delete F._err.min;
+        }
+      }
       if (ctx.data) follow(F, k, ctx.data.form);
       if (el.type === 'radio' || el.type === 'checkbox' || el.tagName === 'SELECT' || el.dataset.rr !== undefined) ctx.rerender();
-      if (!LOCAL.has(k) && !k.endsWith('_find')) preview(ctx);
+      if (!LOCAL.has(k) && !k.startsWith('_') && !k.endsWith('_find')) preview(ctx);
     },
     change(ctx, el) {
       const k = el.dataset.file;
@@ -251,6 +278,9 @@ export function taskScreen(kind, query, tab, title) {
       reader.readAsText(file);
     },
     actions: {
+      rsFollow(ctx) { pinChange(ctx, 'rsFollow'); },
+      rsPin(ctx) { pinChange(ctx, 'rsPin', ctx.F._pinVM); },
+      rsUnpin(ctx, el) { pinChange(ctx, 'rsUnpin', el.dataset.n); },
       genPw(ctx) { ctx.F.pw = newPassword(); ctx.F.show = true; ctx.F.copied = false; if (ctx.F._err) delete ctx.F._err.pw; ctx.rerender(); preview(ctx); },
       async copyPw(ctx) { try { await navigator.clipboard.writeText(ctx.F.pw); ctx.F.copied = true; } catch (e) { ctx.F.show = true; } ctx.rerender(); },
       pickFile(ctx, el) { const input = document.getElementById('file-' + el.dataset.k); if (input) input.click(); },
@@ -261,14 +291,25 @@ export function taskScreen(kind, query, tab, title) {
   function preview(ctx) {
     clearTimeout(timer);
     const mine = ++seq;
+    const invalid = rightsizing && invalidRightsizing(ctx.F, ctx.data.form.options);
+    if (rightsizing) {
+      ctx.data.plan = invalid ? fixPlan : { go: fixPlan.go };
+      ctx.rerender();
+    }
     timer = setTimeout(async () => {
+      if (ctx.screen !== screen) return;
       try {
-        const plan = await api(`/task/${kind}/preview`, { body: { params: params(ctx.F) } });
+        const plan = await api(`/task/${kind}/preview`, { body: { params: taskParams(ctx.F) } });
         if (mine !== seq || ctx.screen !== screen || !ctx.data) return;
-        ctx.data.plan = plan;
+        ctx.data.plan = invalid ? { ...fixPlan, extra: plan.extra } : plan;
         if (plan.extra && plan.extra.hosts && plan.extra.hosts !== ctx.F.hosts) ctx.F.hosts = plan.extra.hosts;
         ctx.rerender();
-      } catch (e) { /* the button will say what is wrong */ }
+      } catch (e) {
+        if (rightsizing && mine === seq && ctx.screen === screen) {
+          ctx.data.plan = invalid ? fixPlan : { go: fixPlan.go, idle: 'The preview could not be loaded.' };
+          ctx.rerender();
+        }
+      }
     }, 160);
   }
 
@@ -277,9 +318,20 @@ export function taskScreen(kind, query, tab, title) {
   // form, which may have moved on (the next free time).
   async function run(ctx, sent) {
     const F = ctx.F, form = ctx.data.form;
+    if (invalidRightsizing(F, form.options)) {
+      F._tried = true;
+      ctx.rerender();
+      const first = document.querySelector('[aria-invalid="true"]');
+      if (first) first.focus(); else document.querySelector('.m-page .lat-banner--bad')?.scrollIntoView();
+      return;
+    }
+    if (rightsizing && ctx.data.plan?.extra?.unchanged) {
+      await ctx.dialog({ title: 'Nothing to save', body: html`<p>Nothing on this screen has changed, so saving would do nothing.</p>` });
+      return;
+    }
     let body = sent;
     if (!body) {
-      body = { params: params(F) };
+      body = { params: taskParams(F) };
       if (kind === 'fault') body.params.dayEnd = endOfToday().toISOString();
       if (!form.noWhen && F.when === 'later') {
         if (!F.at) { F._err = { at: 'There is no time left today to pick. Choose Right away.' }; ctx.rerender(); return; }
@@ -292,7 +344,11 @@ export function taskScreen(kind, query, tab, title) {
     catch (e) { F._busy = false; F._err = { _: e.message }; ctx.rerender(); window.scrollTo(0, 0); return; }
     F._busy = false;
     if (r.errors) {
-      F._err = r.errors; ctx.rerender();
+      F._err = r.errors;
+      if (rightsizing && Object.keys(r.errors).some((k) => k !== 'at' && k !== '_')) {
+        ctx.data.plan = { ...fixPlan, extra: ctx.data.plan?.extra };
+      }
+      ctx.rerender();
       const first = document.querySelector('.lat-hint--bad');
       if (first) first.scrollIntoView({ block: 'center' }); else window.scrollTo(0, 0);
       return;

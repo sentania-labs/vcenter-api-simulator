@@ -185,6 +185,119 @@ type HostSpec struct {
 type VMSpec struct {
 	PerHost    *int `yaml:"perHost" json:"perHost,omitempty"`
 	DisksPerVM int  `yaml:"disksPerVM" json:"disksPerVM,omitempty"`
+	// Rightsizing gives a share of the VMs a lasting role for capacity
+	// tools to find: idle, powered off, oversized, undersized or carrying an
+	// old snapshot. Nil leaves every VM as built.
+	Rightsizing *Rightsizing `yaml:"rightsizing,omitempty" json:"rightsizing,omitempty"`
+}
+
+// VM roles. A VM has at most one; the empty role is a VM as built.
+const (
+	RoleNormal      = "normal"
+	RoleIdle        = "idle"
+	RolePoweredOff  = "poweredOff"
+	RoleOversized   = "oversized"
+	RoleUndersized  = "undersized"
+	RoleOldSnapshot = "oldSnapshot"
+)
+
+// Roles lists the roles a VM can be given, in the order shares are dealt.
+var Roles = []string{RoleIdle, RolePoweredOff, RoleOversized, RoleUndersized, RoleOldSnapshot}
+
+// Rightsizing is the percentage of a cluster's VMs given each role. The
+// roles are exclusive and add up to at most 100. Which VMs get a role is
+// decided by a hash of each VM's identity, never by the other VMs, so a VM
+// keeps its role across restarts and when VMs come and go; with few VMs the
+// counts are near the shares rather than exact (vmRoles pins exact VMs).
+// The roles take consecutive slices of the hash in the order of Roles, so
+// changing one share can move VMs between that role and the ones after it.
+type Rightsizing struct {
+	Idle         int `yaml:"idle,omitempty" json:"idle,omitempty"`
+	PoweredOff   int `yaml:"poweredOff,omitempty" json:"poweredOff,omitempty"`
+	Oversized    int `yaml:"oversized,omitempty" json:"oversized,omitempty"`
+	Undersized   int `yaml:"undersized,omitempty" json:"undersized,omitempty"`
+	OldSnapshots int `yaml:"oldSnapshots,omitempty" json:"oldSnapshots,omitempty"`
+	// SnapshotAgeDays is how old an old snapshot is when the simulator
+	// starts; each VM gets a fixed age in the range. Default 20 to 120.
+	SnapshotAgeDays *Range `yaml:"snapshotAgeDays,omitempty" json:"snapshotAgeDays,omitempty"`
+}
+
+// Share is the percentage of VMs given a role.
+func (r *Rightsizing) Share(role string) int {
+	if r == nil {
+		return 0
+	}
+	switch role {
+	case RoleIdle:
+		return r.Idle
+	case RolePoweredOff:
+		return r.PoweredOff
+	case RoleOversized:
+		return r.Oversized
+	case RoleUndersized:
+		return r.Undersized
+	case RoleOldSnapshot:
+		return r.OldSnapshots
+	}
+	return 0
+}
+
+// HasShares reports whether the shares assign any roles. An empty group can
+// override nonzero defaults or set an age for pinned snapshots.
+func (r *Rightsizing) HasShares() bool {
+	return r != nil && (r.Idle > 0 || r.PoweredOff > 0 || r.Oversized > 0 || r.Undersized > 0 || r.OldSnapshots > 0)
+}
+
+// SnapshotAge is the range of old-snapshot ages in days, with its default.
+func (r *Rightsizing) SnapshotAge() Range {
+	if r == nil || r.SnapshotAgeDays == nil {
+		return Range{Min: 20, Max: 120}
+	}
+	return *r.SnapshotAgeDays
+}
+
+// Validate checks the shares and age range for a scenario location.
+func (r *Rightsizing) Validate(where string) error {
+	if r == nil {
+		return nil
+	}
+	shares := []struct {
+		key string
+		v   int
+	}{
+		{"idle", r.Idle},
+		{"poweredOff", r.PoweredOff},
+		{"oversized", r.Oversized},
+		{"undersized", r.Undersized},
+		{"oldSnapshots", r.OldSnapshots},
+	}
+	total := 0
+	for _, s := range shares {
+		if s.v < 0 || s.v > 100 {
+			return fmt.Errorf("scenario: %s: vms.rightsizing.%s must be a percentage from 0 to 100", where, s.key)
+		}
+		total += s.v
+	}
+	if total > 100 {
+		return fmt.Errorf("scenario: %s: vms.rightsizing shares add up to %d%%; a VM has one role, so they must add up to at most 100", where, total)
+	}
+	if a := r.SnapshotAgeDays; a != nil && (a.Min < 1 || a.Max < a.Min || a.Max > 3650) {
+		return fmt.Errorf("scenario: %s: vms.rightsizing.snapshotAgeDays must be from 1 to 3650 days, min no more than max", where)
+	}
+	return nil
+}
+
+// ValidRole reports whether a per-VM role is one the simulator knows.
+func ValidRole(role string) bool {
+	if role == RoleNormal {
+		return true
+	}
+	for _, r := range Roles {
+		if r == role {
+			return true
+		}
+	}
+	return false
 }
 
 // Int dereferences an optional count; nil is 0.
@@ -256,7 +369,10 @@ type ClusterOverride struct {
 	// VMHigh is the highest VM number the cluster has ever used, kept when
 	// the lists and the hosts no longer say so (hosts were removed), so
 	// that the next VM Activity adds never takes a number used before.
-	VMHigh      int `yaml:"vmHigh,omitempty" json:"vmHigh,omitempty"`
+	VMHigh int `yaml:"vmHigh,omitempty" json:"vmHigh,omitempty"`
+	// VMRoles pins the role of single VMs by number (1 is <cluster>-vm-001),
+	// over what vms.rightsizing deals them; "normal" pins a VM to no role.
+	VMRoles     map[int]string `yaml:"vmRoles,omitempty" json:"vmRoles,omitempty"`
 	ClusterSpec `yaml:",inline" json:",omitempty"`
 }
 
@@ -417,6 +533,10 @@ func StorageNumber(name string) uint32 {
 
 // Validate checks the file and fills Defaults from the built-in defaults.
 func (s *Scenario) Validate() error {
+	// before anything is made in proportion to what the scenario asks for
+	if err := s.CheckSize(); err != nil {
+		return err
+	}
 	if err := s.validateVersions(); err != nil {
 		return err
 	}
@@ -586,6 +706,11 @@ func (s *Scenario) Validate() error {
 		if c.VMHigh < 0 {
 			return fmt.Errorf("scenario: clusters[%s]: vmHigh must not be negative", c.Key)
 		}
+		for n, role := range c.VMRoles {
+			if !ValidRole(role) {
+				return fmt.Errorf("scenario: clusters[%s]: vmRoles: %d: %q is not a valid role (roles: normal, idle, poweredOff, oversized, undersized, oldSnapshot)", c.Key, n, role)
+			}
+		}
 		for name, list := range map[string][]int{"removedVMs": c.RemovedVMs, "addedVMs": c.AddedVMs} {
 			seen := map[int]bool{}
 			for _, n := range list {
@@ -614,6 +739,25 @@ func (s *Scenario) Validate() error {
 	for name, r := range map[string]*Range{"vmsPerHost": s.Vary.VMsPerHost, "domWorlds": s.Vary.DomWorlds} {
 		if r != nil && (r.Min < 0 || r.Max < r.Min) {
 			return fmt.Errorf("scenario: vary.%s: need 0 <= min <= max", name)
+		}
+	}
+	for _, c := range s.Clusters {
+		if len(c.VMRoles) == 0 {
+			continue
+		}
+		_, high := s.clusterVMNumbers(c.Key)
+		nums := make([]int, 0, len(c.VMRoles))
+		for n := range c.VMRoles {
+			nums = append(nums, n)
+		}
+		sort.Ints(nums)
+		for _, n := range nums {
+			if high == 0 {
+				return fmt.Errorf("scenario: clusters[%s]: vmRoles: VM %d does not exist (cluster has no VMs)", c.Key, n)
+			}
+			if n < 1 || n > high {
+				return fmt.Errorf("scenario: clusters[%s]: vmRoles: VM %d is outside the cluster's VM range 1..%d", c.Key, n, high)
+			}
 		}
 	}
 	// Host faults must refer to a host the resolved topology will actually
@@ -757,9 +901,15 @@ func (c ClusterSpec) check(where string) error {
 		return fmt.Errorf("scenario: %s: vms.perHost must not be negative", where)
 	case c.VMs.DisksPerVM < 1:
 		return fmt.Errorf("scenario: %s: vms.disksPerVM must be at least 1", where)
+	case c.VMs.DisksPerVM > MaxDisksPerVM:
+		return fmt.Errorf("scenario: %s: a VM has one SCSI controller, which takes %d disks, so vms.disksPerVM can be at most %d", where, MaxDisksPerVM, MaxDisksPerVM)
 	}
-	return nil
+	return c.VMs.Rightsizing.Validate(where)
 }
+
+// MaxDisksPerVM is the most disks a VM can have: the simulator gives each
+// VM one SCSI controller, which has 30 units, one of them its own.
+const MaxDisksPerVM = 29
 
 // merge overlays the non-zero fields of over onto base.
 func merge(base, over ClusterSpec) ClusterSpec {
@@ -800,7 +950,20 @@ func merge(base, over ClusterSpec) ClusterSpec {
 	if over.VMs.DisksPerVM != 0 {
 		out.VMs.DisksPerVM = over.VMs.DisksPerVM
 	}
+	if over.VMs.Rightsizing != nil {
+		out.VMs.Rightsizing = over.VMs.Rightsizing
+	}
 	return out
+}
+
+// VMRoles is the per-VM roles a cluster pins, by VM number.
+func (s *Scenario) VMRoles(key string) map[int]string {
+	for _, c := range s.Clusters {
+		if c.Key == key {
+			return c.VMRoles
+		}
+	}
+	return nil
 }
 
 // Override returns the explicit override for a cluster key, if any.
@@ -864,6 +1027,22 @@ func (s *Scenario) RemovedHosts(key string) map[int]bool {
 		}
 	}
 	return nil
+}
+
+// clusterVMNumbers resolves a cluster's VM numbers using the same Vary draws
+// as package topology: first hosts, then vmsPerHost.
+func (s *Scenario) clusterVMNumbers(key string) (numbers []int, high int) {
+	r := registry.InMemory(s.Seed)
+	rng := DrawSource(r.Sub(key))
+	var d ClusterSpec
+	d.Hosts = s.Vary.DrawHosts(rng)
+	u := rng.Uint64()
+	if rg := s.Vary.VMsPerHost; rg != nil {
+		d.VMs.PerHost = IntPtr(rg.Min + int(u%uint64(rg.Max-rg.Min+1)))
+	}
+	spec := s.Resolve(key, d)
+	liveHosts := spec.Hosts - len(s.RemovedHosts(key))
+	return s.VMNumbers(key, liveHosts*Int(spec.VMs.PerHost))
 }
 
 // VMNumbers is the VM numbers a cluster has, in order: the ones its hosts

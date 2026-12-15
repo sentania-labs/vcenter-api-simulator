@@ -134,7 +134,14 @@ defaults:                   # per-cluster defaults (built-in values shown)
     localDevices: 1         # NVMe devices with a local VMFS datastore
   vms:
     perHost: 2
-    disksPerVM: 1           # virtual-disk and vscsi entities per VM
+    disksPerVM: 1           # virtual-disk and vscsi entities per VM (1 to 29)
+    rightsizing:            # optional; % of VMs given a lasting role, see "Rightsizing and reclamation"
+      idle: 10              #   well under 100 MHz, almost no I/O
+      poweredOff: 5         #   built powered off and left off
+      oversized: 20         #   8 vCPU / 32 GiB, using a few percent of it
+      undersized: 10        #   CPU flat out with ready time, memory full, ballooning and swapping
+      oldSnapshots: 10      #   a snapshot taken days before the simulator started
+      snapshotAgeDays: {min: 20, max: 120}
 
 vary:                       # each generated cluster draws its own values with
   hosts: [4, 6, 8, 8, 12]   #   its own seed; a list is a weighted choice
@@ -150,6 +157,7 @@ clusters:                   # explicit overrides win over draws and defaults;
     host: {domWorlds: 140}
     seedEpoch: 0            # above 0: this cluster gets its own telemetry seed
                             #   (every sample changes, no identity does)
+    vmRoles: {7: undersized, 12: normal}   # pin single VMs by number; normal pins no role
 
 removed:                    # generated clusters left out (the console's Delete);
   - dc-01/cluster-07        #   the others keep their numbers and the removed
@@ -220,6 +228,71 @@ Latency and timeout holds are applied before the request reaches the
 service, so a hold on one cluster or family never delays another cluster's
 queries (vcsim answers each managed object under a lock, and the
 Performance Manager is one object for every cluster).
+
+## Rightsizing and reclamation
+
+`vms.rightsizing` gives a share of each cluster's VMs a role that capacity tools
+such as VCF Operations look for: reclamation (idle VMs, powered-off VMs, old
+snapshots) and rightsizing (oversized and undersized VMs). The shares are
+percentages, a VM has one role, and the shares add up to at most 100.
+
+In the console, open **Clusters** to change **Rightsizing defaults**, or open a
+cluster and choose **Change rightsizing**. **Follow the defaults** inherits the
+shares and snapshot age together. Turning it off creates that cluster's own
+group of settings. Pins always belong to the cluster, and the console offers
+only VMs that currently exist. The form previews the actual role counts before
+you save. Apply right away or schedule the change for later today.
+
+The console writes `defaults.vms.rightsizing`,
+`clusters[].vms.rightsizing` and `clusters[].vmRoles` to the saved scenario
+in `console.json`. The same fields and validation rules apply when loading a
+scenario file. Applied changes survive a restart. Changes to a cluster's
+rightsizing rebuild the simulated vCenter with the same VM identities, so
+connected tools sign in again. Defaults saved while every cluster uses its own
+shares take effect when a cluster starts following them. Activity skips power
+and backups for VMs with a role and explains when that leaves a cluster with
+no eligible VMs.
+
+| Role | Configured | What a tool sees |
+|---|---|---|
+| `idle` | 2 vCPU, 4 GiB | CPU usage well under 100 MHz, memory about 12% used, almost no disk or network I/O |
+| `poweredOff` | 2 vCPU, 4 GiB | powered off from the start: no boot time, guest not running, zero quick stats and no performance samples |
+| `oversized` | 8 vCPU, 32 GiB | CPU usage and demand 3 to 7%, memory 12 to 18% used |
+| `undersized` | 2 vCPU, 4 GiB | CPU demand from 92% to 125% of the VM's capacity over the day (above 100% as turbo boost and contention allow), usage near full, 8 to 15% ready time; the memory the guest needs fills the VM while the host has room, with paging, ballooning and swapping |
+| `oldSnapshot` | 2 vCPU, 4 GiB | one snapshot (a real snapshot object, tree and files) dated `snapshotAgeDays` back from when the simulator started, its file 5 to 40 GB; the load of a right-sized VM (below), so its size is not what a tool finds to reclaim |
+
+Which VMs get a role is decided by a hash of each VM's identity, never by the
+other VMs, so a VM keeps its role across restarts and when VMs come and go. With
+few VMs the counts are near the shares rather than exact; `vmRoles` on a
+cluster's entry pins single VMs by number (`normal` pins a VM to no role). Each
+pin must name a VM number from 1 to the cluster's highest VM number; if the
+console removes hosts or lowers VMs per host so a pinned VM goes away, that pin
+is dropped and noted in the change record. The
+roles take consecutive slices of the hash in the order of the table, so changing
+one share can move VMs between that role and the ones below it. In a cluster
+with a positive rightsizing share or a pin on a live VM, a VM without a role
+carries a load its size fits: CPU about 50% on average and up to 80% at the day's
+peak, memory 74 to 88% used. If Activity removes the only pinned VM in a cluster
+with no `rightsizing` shares, the other VMs keep the right-sized load until the
+next rebuild and then return to the usual model. So the role VMs are the ones a capacity tool singles
+out, rather than every lightly loaded VM. Clusters without roles keep the usual
+model. Every VM the builder makes reports a creation date long before the
+simulator started, the same on every start, so a tool never takes it for newly
+provisioned (idle-VM detection skips new VMs); a VM Activity adds is made now. A role does not
+follow Activity's CPU and memory dials, and Activity does not power off, remove
+or back up a VM with a role, so a role lasts while Activity runs. Each old
+snapshot gets its own reserved identity range in `registry.json`, so its MoRef
+stays stable across restarts even after Activity adds or removes VMs (a data
+directory created with `oldSnapshots` on an earlier build of this branch gets
+new snapshot MoRefs once on first start, with all other identities unchanged). A snapshot's
+age counts from when the simulator starts, so a restart makes it as old as the
+scenario says again.
+
+VCF Operations judges most roles from what it has collected, so they show only
+after the VM has been that way for the period its settings ask (Administration,
+Global Settings, Reclamation, and the policy's rightsizing settings): lower those
+periods for a lab. It ranks a powered-off or idle VM above its snapshots, which
+is why an old snapshot is a role of its own.
 
 ## Sizing a scenario
 
@@ -328,6 +401,63 @@ is on. A scenario file may also write `conditions:` directly.
 
 `seedEpoch` on a cluster and `-regenerate` are available only in a scenario file
 and at start.
+
+### The configuration as one document
+
+The console's **Configuration as YAML** page (Home, or **Edit as YAML** on
+the rightsizing cards; `#/config`) shows the saved scenario as one document
+in this file format. It is the same configuration the forms change, so it is
+always current. The page can download it, take an uploaded file or edits in
+place, check it, say what applying it would do, and apply it right away or
+later the same day, like any other console change. Its control API is
+`GET /api/task/config` and `POST /api/task/config[/preview]` with
+`params: {yaml, base}`, behind the console sign-in like every task.
+
+- **It is a scenario file.** The downloaded document passed to `-scenario`
+  builds the same environment: the same objects and names. Ids come from the
+  identity registry, so to keep every id, start with this simulator's
+  `registry.json` beside it. On an empty data directory an object that was
+  never removed, replaced or added back gets the same ids; others may not.
+- **Applying it unchanged does nothing**: no rebuild, no history entry.
+- **Checking.** The scenario's own rules apply, and a setting the format does
+  not have is an error, not ignored. Each problem is given with its line and
+  the setting's path, for example `Line 58, defaults.host.speed`.
+- **Not in it: `auth:` and `tls:`.** Sign-in accounts and the certificate come
+  from the deployment (`-username`/`-password`, `-any-login`,
+  `-tls-cert`/`-tls-key`, `-tls-dir`) and are changed on the Users and
+  Security screens. A document that has either section, written out or
+  brought in by a merge key (`<<:`), is refused before any of its values is
+  read, and the problem says where they are set without repeating them.
+- **The seed cannot change here.** A new seed gives every object a new id;
+  use Replace everything on the Clusters screen.
+- **Bookkeeping stays in the document**: `removed`, `removedHosts`,
+  `addedVMs`, `removedVMs`, `vmHigh` and the `id` of each condition. They keep
+  a number or id from being used twice, and without them the document would
+  not build the same environment. Leave them as they are. To remove a
+  cluster, list its key under `removed:` and delete its entry under
+  `clusters:`, if it has one.
+- **Identities.** Clusters, hosts, VMs and datastores that stay keep their
+  ids, also after a restart; new ones get ids that were never used.
+- **Removing inventory asks first.** What a document removes is worked out
+  by comparing the inventory the current and the new configuration build:
+  datacenters, their distributed switch and port groups, clusters, hosts,
+  VMs and datastores (vSAN, NFS, iSCSI and local VMFS). Anything that would
+  go is listed, and the document is applied only after **Remove and apply**
+  is confirmed, or scheduled only after the same box is confirmed. Objects
+  are compared by the identity the registry gives them, not by name: an
+  iSCSI LUN belongs to its cluster, so a LUN of the same name moved to
+  another cluster is one datastore removed and one added. A scheduled
+  document is confirmed once, when it is scheduled; it runs at its time as
+  written, and **Do it now** does not ask again.
+- **Limits.** The YAML is at most 1 MiB (1,048,576 bytes; one over it is
+  told by how many bytes), and no screen can save a
+  configuration that would be larger written out. A document may ask for at
+  most 1,000,000 objects (clusters, hosts, VMs and the threads, DOM worlds,
+  devices and disks of each; any scenario file is held to this). The first
+  50 problems are listed and the rest counted.
+- A licensing manager that is new or changed is checked as the Licensing
+  screen checks it: an id, and an `https://` address without a user name or
+  password.
 
 ## Licensing
 

@@ -449,13 +449,15 @@ func (c *Controller) probe(hostport string) (answered, reached, ours bool) {
 
 // ClusterRow is one cluster in the list.
 type ClusterRow struct {
-	Key     string `json:"key"`
-	Name    string `json:"name"`
-	DC      string `json:"dc"`
-	Hosts   int    `json:"hosts"`
-	VMs     int    `json:"vms"`
-	VSAN    string `json:"vsan"`
-	Version string `json:"version"`
+	Key               string `json:"key"`
+	Name              string `json:"name"`
+	DC                string `json:"dc"`
+	Hosts             int    `json:"hosts"`
+	VMs               int    `json:"vms"`
+	VSAN              string `json:"vsan"`
+	Version           string `json:"version"`
+	FollowRightsizing bool   `json:"followRightsizing"`
+	RoleVMs           int    `json:"roleVMs"`
 }
 
 // ClustersView is the Clusters screen.
@@ -465,7 +467,9 @@ type ClustersView struct {
 	Hosts       int          `json:"hosts"`
 	VMs         int          `json:"vms"`
 	// Domain is the DNS domain generated host names are made under.
-	Domain string `json:"domain"`
+	Domain              string                `json:"domain"`
+	RightsizingDefaults *scenario.Rightsizing `json:"rightsizingDefaults"`
+	RightsizingAge      scenario.Range        `json:"rightsizingAge"`
 }
 
 // Clusters lists the clusters.
@@ -474,6 +478,8 @@ func (c *Controller) Clusters() ClustersView {
 	defer c.mu.Unlock()
 	r := c.applied()
 	v := ClustersView{Rows: []ClusterRow{}, Datacenters: []string{}, Domain: r.sc.DNSDomain()}
+	v.RightsizingDefaults = r.sc.Defaults.VMs.Rightsizing
+	v.RightsizingAge = v.RightsizingDefaults.SnapshotAge()
 	for _, dc := range r.topo.Datacenters {
 		v.Datacenters = append(v.Datacenters, dc.Name)
 	}
@@ -482,10 +488,17 @@ func (c *Controller) Clusters() ClustersView {
 		if mixed {
 			label = "Mixed: " + label
 		}
-		v.Rows = append(v.Rows, ClusterRow{Key: cl.Key, Name: cl.Name, DC: cl.Datacenter.Name, Hosts: len(cl.Hosts), VMs: len(cl.LiveVMs()),
-			VSAN: vsanName(cl.Spec.Architecture), Version: label})
+		vms := cl.LiveVMs()
+		withRole := 0
+		for _, vm := range vms {
+			if vm.Role != "" {
+				withRole++
+			}
+		}
+		v.Rows = append(v.Rows, ClusterRow{Key: cl.Key, Name: cl.Name, DC: cl.Datacenter.Name, Hosts: len(cl.Hosts), VMs: len(vms),
+			VSAN: vsanName(cl.Spec.Architecture), Version: label, FollowRightsizing: followsRightsizing(r.sc, cl.Key), RoleVMs: withRole})
 		v.Hosts += len(cl.Hosts)
-		v.VMs += len(cl.LiveVMs())
+		v.VMs += len(vms)
 	}
 	return v
 }
@@ -524,9 +537,10 @@ type ClusterDetail struct {
 	VsanID string `json:"vsanId"`
 	// Only: this is the last cluster, which cannot be removed. CanShrink:
 	// it has more hosts than vSAN's minimum, so some can be removed.
-	Only      bool `json:"only"`
-	CanShrink bool `json:"canShrink"`
-	CanGrow   bool `json:"canGrow"`
+	Only        bool            `json:"only"`
+	CanShrink   bool            `json:"canShrink"`
+	CanGrow     bool            `json:"canGrow"`
+	Rightsizing rightsizingView `json:"rightsizing"`
 }
 
 func hostState(h life.Host) string {
@@ -555,6 +569,8 @@ func (c *Controller) Cluster(key string) (*ClusterDetail, error) {
 	v := &ClusterDetail{Key: cl.Key, Name: cl.Name, DC: cl.Datacenter.Name, VSAN: vsanName(cl.Spec.Architecture), Version: label, VMs: len(cl.LiveVMs()),
 		Hosts: []HostRow{}, Storage: []ClusterStorage{}, Local: scenario.Int(cl.Spec.Host.LocalDevices), VsanID: cl.VsanUUID,
 		Only: len(r.topo.Clusters()) == 1, CanShrink: len(cl.Hosts) > scenario.MinHosts, CanGrow: len(cl.Hosts) < maxHosts}
+	rs := cl.Spec.VMs.Rightsizing
+	v.Rightsizing = rightsizingView{Follow: followsRightsizing(r.sc, key), Shares: rs, Age: rs.SnapshotAge(), Counts: rightsizingCounts(cl), Pins: rightsizingVMs(cl, true)}
 	var refs []string
 	if cr := r.sim.Cluster(key); cr != nil {
 		v.ID = cr.Ref.Value

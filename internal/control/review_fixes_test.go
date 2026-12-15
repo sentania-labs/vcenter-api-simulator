@@ -355,3 +355,57 @@ func TestLicenseServiceLogSwitch(t *testing.T) {
 		t.Fatalf("not logging after it was switched on: %q", out.String())
 	}
 }
+
+// Removing a host or lowering VMs per host in the console drops vmRoles pins
+// whose VMs go away, notes it in the preview and change record, and keeps
+// the rest of the pins intact across restarts.
+func TestShrinkClusterDropsGoneVMRolesPins(t *testing.T) {
+	t.Run("remove hosts", func(t *testing.T) {
+		dir := t.TempDir()
+		sc := scenario.Phase1("m1-remove-hosts")
+		sc.Clusters = []scenario.ClusterOverride{{
+			Key:     "dc-01/cluster-01",
+			VMRoles: map[int]string{2: scenario.RoleIdle, 4: scenario.RoleUndersized},
+		}}
+		if err := sc.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		c := newCtl(t, sc, dir, "m1")
+		q := map[string]string{"cluster": "dc-01/cluster-01"}
+		wantContains(t, preview(t, c, "remove-hosts", q, map[string]any{"pick": []string{"esx04"}}), "Dropped the role pin on VM 4.")
+		out := must(t, c, "remove-hosts", q, map[string]any{"pick": []string{"esx04"}})
+		wantContains(t, out.Done, "Dropped the role pin on VM 4.")
+		wantContains(t, history(c), "Dropped the role pin on VM 4.")
+		pins := c.applied().sc.VMRoles("dc-01/cluster-01")
+		if len(pins) != 1 || pins[2] != scenario.RoleIdle {
+			t.Fatalf("remaining pins = %v, want {2: idle}", pins)
+		}
+		c.Close()
+		restarted := newCtl(t, sc, dir, "m1")
+		if got := restarted.applied().sc.VMRoles("dc-01/cluster-01"); len(got) != 1 || got[2] != scenario.RoleIdle {
+			t.Fatalf("after restart pins = %v, want {2: idle}", got)
+		}
+	})
+
+	t.Run("lower vms per host", func(t *testing.T) {
+		sc := scenario.Phase1("m1-lower-vms")
+		sc.Defaults.VMs.PerHost = scenario.IntPtr(2)
+		sc.Clusters = []scenario.ClusterOverride{{
+			Key:     "dc-01/cluster-01",
+			VMRoles: map[int]string{2: scenario.RoleIdle, 7: scenario.RoleUndersized, 8: scenario.RoleOversized},
+		}}
+		if err := sc.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		c := newCtl(t, sc, "", "m1")
+		q := map[string]string{"cluster": "dc-01/cluster-01"}
+		wantContains(t, preview(t, c, "hardware", q, map[string]any{"vms": 1}), "Dropped the role pins on VMs 7 and 8.")
+		out := must(t, c, "hardware", q, map[string]any{"vms": 1})
+		wantContains(t, out.Done, "Dropped the role pins on VMs 7 and 8.")
+		wantContains(t, history(c), "Dropped the role pins on VMs 7 and 8.")
+		pins := c.applied().sc.VMRoles("dc-01/cluster-01")
+		if len(pins) != 1 || pins[2] != scenario.RoleIdle {
+			t.Fatalf("remaining pins = %v, want {2: idle}", pins)
+		}
+	})
+}

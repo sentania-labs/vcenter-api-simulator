@@ -43,6 +43,9 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 	if err := clone(next).Validate(); err != nil {
 		return false, &Invalid{err.Error()}
 	}
+	if err := fitsConfig(old.sc, next); err != nil {
+		return false, err
+	}
 	if !freshRegistry && topologyForm(old.sc) == topologyForm(next) {
 		nr := &running{version: old.version, at: old.at, sc: next, topo: old.topo, sim: old.sim}
 		old.sim.Env.Knobs.Set(next.Faults, next.Latency)
@@ -167,7 +170,9 @@ func scrub(kind string, params json.RawMessage) json.RawMessage {
 	if json.Unmarshal(params, &m) != nil {
 		return json.RawMessage("{}")
 	}
-	for _, k := range []string{"pw", "pw2", "cur", "key", "crt"} {
+	// a configuration document is the user's draft: it may hold anything
+	// pasted into it, so it is not kept
+	for _, k := range []string{"pw", "pw2", "cur", "key", "crt", "yaml"} {
 		if plainParams[kind] != k {
 			delete(m, k)
 		}

@@ -117,11 +117,11 @@ func shapeProperties(ctx *simulator.Context, objects []types.ObjectContent) {
 	var frame map[perfRef]workload
 	var perf *storagePerformance
 	for _, obj := range objects {
-		if obj.Obj.Type != "HostSystem" && obj.Obj.Type != "VirtualMachine" {
+		if obj.Obj.Type != "HostSystem" && obj.Obj.Type != "VirtualMachine" && obj.Obj.Type != "ClusterComputeResource" {
 			continue
 		}
 		for _, prop := range obj.PropSet {
-			if prop.Name == "summary" || strings.HasPrefix(prop.Name, "summary.quickStats") {
+			if prop.Name == "summary" || strings.HasPrefix(prop.Name, "summary.quickStats") || strings.HasPrefix(prop.Name, "summary.usageSummary") {
 				perf, _ = ctx.Map.Get(types.ManagedObjectReference{Type: "PerformanceManager", Value: "PerfMgr"}).(*storagePerformance)
 				if perf != nil {
 					state = readPerformanceState(ctx)
@@ -164,7 +164,7 @@ func shapeProperties(ctx *simulator.Context, objects []types.ObjectContent) {
 				}
 			}
 			if state != nil {
-				if n := state.nodes[o.Obj]; n != nil && (o.Obj.Type == "VirtualMachine" || o.Obj.Type == "HostSystem") {
+				if n := state.nodes[o.Obj]; n != nil && (o.Obj.Type == "VirtualMachine" || o.Obj.Type == "HostSystem" || o.Obj.Type == "ClusterComputeResource") {
 					prop = quickStatsProperty(prop, n, frame[o.Obj], perf.now())
 				}
 			}

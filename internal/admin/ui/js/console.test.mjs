@@ -19,6 +19,9 @@ const users = (await import('./users.js')).default;
 const security = (await import('./security.js')).default;
 const faults = (await import('./faults.js')).default;
 const requests = (await import('./requests.js')).default;
+const configModule = await import('./config.js');
+const config = configModule.default;
+const { defaultsCard, rightsizingCard } = await import('./rightsizing.js');
 
 const text = (markup) => String(markup).replace(/<[^>]+>/g, ' ').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ');
 const clean = (markup, name) => { for (const bad of ['undefined', 'NaN', '[object Object]', 'null']) assert.ok(!text(markup).includes(bad), `${name} shows "${bad}": ${text(markup).slice(0, 400)}`); };
@@ -101,6 +104,8 @@ test('Home says what is running, who is connected and what needs attention', () 
   assert.match(t, /Show the other 1/);
   assert.match(t, /The password you chose for this account in step 2 of setup\. It is not the console password\./);
   assert.ok(!t.includes('Every request is being captured'), 'only the three most serious are shown at first');
+  assert.match(t, /One configuration, changed by the forms or as a YAML document\. Configuration as YAML/);
+  assert.ok(String(out).includes('href="#/config"'));
 
   const fresh = home.screen(['home']).render(ctxOf({ ...homeView, tools: [], attention: [], scheduled: [] }));
   clean(fresh, 'Home, fresh');
@@ -124,7 +129,7 @@ test('Home says what is running, who is connected and what needs attention', () 
 
 test('Clusters lists, finds and marks what is new', () => {
   const rows = Array.from({ length: 30 }, (_, i) => ({ key: `dc-01/cluster-${String(i + 1).padStart(2, '0')}`, name: `cluster-${String(i + 1).padStart(2, '0')}`, dc: 'dc-01', hosts: 4, vms: 32, vsan: 'vSAN ESA', version: 'ESX 9.1.1' }));
-  const d = { rows, datacenters: ['dc-01'], hosts: 120, vms: 960 };
+  const d = { rows, datacenters: ['dc-01'], hosts: 120, vms: 960, rightsizingAge: { min: 20, max: 120 } };
   const ctx = { ...ctxOf(homeView), mark: (type, id) => (id === 'dc-01/cluster-30' ? 'New' : '') };
   ctx.page.cl = 1e6;
   const out = clusters.screen(['clusters'], {}).render(ctx, d);
@@ -423,4 +428,373 @@ test('saying yes sends the request the box was about, not a rebuilt one', async 
     assert.equal(sent[1].at, '2026-11-12T23:30:00Z', 'the time in the box is the time sent');
     assert.deepEqual(sent[1].params, sent[0].params);
   } finally { globalThis.fetch = realFetch; }
+});
+
+const { changeRightsizing, readRightsizing, rightsizingFields } = await import('./rightsizing.js');
+const defaultShares = { idle: 15, poweredOff: 5, oversized: 20, undersized: 10, oldSnapshots: 10, min: 20, max: 120 };
+const rightsizingKey = 'dc-01/cluster-01';
+const roleVMs = [
+  { number: 1, name: 'cluster-01-vm-001', role: 'idle' },
+  { number: 9, name: 'cluster-01-vm-009', role: 'normal' },
+];
+const rightsizingOptions = { defaults: defaultShares, name: 'cluster-01', vms: roleVMs, pins: [], counts: { idle: 1, normal: 1 } };
+
+test('Rightsizing validates each share and both snapshot ages as they are typed', () => {
+  for (const [key, value, message] of [
+    ['idle', '', /whole number/],
+    ['idle', '-2', /below 0%/],
+    ['poweredOff', '1.5', /whole percent/],
+    ['oversized', '1,5', /whole percent/],
+    ['undersized', 'ten', /whole number/],
+    ['oldSnapshots', '101', /At most 100%/],
+    ['min', '', /Type a number of days/],
+    ['min', '0', /From 1 to 3,650/],
+    ['max', '3651', /From 1 to 3,650/],
+    ['max', '30.5', /Whole days only/],
+    ['min', '121', /youngest is older/],
+  ]) {
+    const F = { ...defaultShares, [key]: value };
+    assert.match(readRightsizing(F, rightsizingOptions).errors[key], message, key);
+    const out = String(rightsizingFields(F, { ...rightsizingOptions, following: 1, vmCount: 2 }, null));
+    assert.match(out, new RegExp(`aria-invalid="true" aria-describedby="e-${key}"`));
+    assert.match(text(out), message);
+  }
+  const withTotal = (idle) => readRightsizing({ ...defaultShares, idle }, rightsizingOptions);
+  assert.deepEqual(withTotal(' 55 ').errors, {});
+  assert.equal(withTotal('55').sum, 100);
+  assert.match(withTotal('56').errors.total, /add up to 101%.*take 1 off/);
+  assert.deepEqual(readRightsizing({ ...defaultShares, min: '1', max: '3650' }, rightsizingOptions).errors, {});
+});
+
+test('Rightsizing inheritance switches shares and age together and preserves draft pins', () => {
+  const F = { ...defaultShares, cluster: rightsizingKey, idle: '80', min: '6000', pins: { 9: 'oldSnapshot' } };
+  assert.match(readRightsizing(F, rightsizingOptions).errors.total, /125%/);
+  changeRightsizing(F, rightsizingOptions, 'rsFollow');
+  const inherited = readRightsizing(F, rightsizingOptions);
+  assert.deepEqual(inherited.age, { min: 20, max: 120 });
+  assert.equal(inherited.shares.idle, 15);
+  assert.deepEqual(inherited.errors, {});
+  assert.deepEqual(F.pins, { 9: 'oldSnapshot' });
+  const out = String(rightsizingFields(F, rightsizingOptions, { extra: { counts: { idle: 1, oldSnapshot: 1 } } }));
+  assert.match(out, /role="switch" aria-checked="true"/);
+  assert.doesNotMatch(out, /id="f-(idle|min)"/);
+  assert.match(text(out), /From the defaults: dated 20 to 120 days/);
+  assert.match(text(out), /Old snapshots .*1 of 2/);
+  assert.match(text(out), /cluster-01-vm-009 Old snapshot No role/);
+  changeRightsizing(F, rightsizingOptions, 'rsFollow');
+  assert.match(String(rightsizingFields(F, rightsizingOptions, null)), /id="f-idle"[^>]*value="80"/);
+});
+
+test('Rightsizing pins can target listed VMs and one valid role, with removal and stale-pin validation', () => {
+  const F = { ...defaultShares, cluster: rightsizingKey, pins: { 1: 'idle' }, _pinRole: 'normal' };
+  changeRightsizing(F, rightsizingOptions, 'rsPin', 1);
+  changeRightsizing(F, rightsizingOptions, 'rsPin', 2);
+  assert.deepEqual(F.pins, { 1: 'idle' });
+  changeRightsizing({ ...F, _pinRole: 'made-up' }, rightsizingOptions, 'rsPin', 9);
+  assert.deepEqual(F.pins, { 1: 'idle' });
+  changeRightsizing(F, rightsizingOptions, 'rsPin', 9);
+  assert.deepEqual(F.pins, { 1: 'idle', 9: 'normal' });
+  assert.match(text(rightsizingFields(F, rightsizingOptions, null)), /Every VM in this cluster is pinned/);
+  changeRightsizing(F, rightsizingOptions, 'rsUnpin', 1);
+  assert.deepEqual(F.pins, { 9: 'normal' });
+  const stale = { ...rightsizingOptions, vms: roleVMs.slice(0, 1), pins: [{ ...roleVMs[1], role: '' }] };
+  assert.match(readRightsizing(F, stale).errors.pins, /cluster-01-vm-009 no longer exists/);
+  changeRightsizing(F, stale, 'rsUnpin', 9);
+  assert.deepEqual(readRightsizing(F, stale).errors, {});
+});
+
+test('Rightsizing reads actual counts, source and pins and shows the empty state', () => {
+  const base = { key: rightsizingKey, name: 'cluster-01', dc: 'dc-01', hosts: [], vms: 2, storage: [], vsan: 'vSAN ESA', version: 'ESX 9.1.1' };
+  const page = clusters.screen(['cluster', 'dc-01', 'cluster-01'], {});
+  const emptyRoles = { follow: true, age: { min: 20, max: 120 }, counts: { normal: 2 }, pins: [] };
+  const empty = text(page.render(ctxOf(homeView), { ...base, rightsizing: emptyRoles }));
+  assert.match(empty, /Follows the defaults.*No VM here has a rightsizing role/);
+  const own = text(page.render(ctxOf(homeView), { ...base, rightsizing: { ...emptyRoles, follow: false, shares: { oldSnapshots: 100 }, counts: { oldSnapshot: 2 }, pins: [{ ...roleVMs[0], role: 'oldSnapshot', pin: 'oldSnapshot' }] } }));
+  assert.match(own, /Its own shares.*Old snapshots 100% 2/);
+  assert.match(own, /dated 20 to 120 days back.*cluster-01-vm-001 old snapshot/);
+  assert.match(own, /Activity skips this cluster/);
+});
+
+test('Activity explains why power and backups skip fully assigned clusters', () => {
+  const rows = [actRow('power', 'VMs powered off and on'), actRow('backups', 'Nightly backups')];
+  const clustersWithRoles = activityView.clusters.map((c, i) => ({ ...c, roleVMs: i === 0 ? c.vms : 5 }));
+  const scoped = { ...activityView, scope: clustersWithRoles[0].key, rows, clusters: clustersWithRoles };
+  const s = activity.screen(['activity'], {});
+  const one = String(s.render(ctxOf(homeView), scoped));
+  assert.match(text(one), /Nothing in cluster-01 can be powered off: all 201 of its VMs have a rightsizing role/);
+  assert.match(text(one), /Nothing in cluster-01 can be backed up: all 201 of its VMs have a rightsizing role/);
+  assert.match(one, /href="#\/cluster\/dc-01\/cluster-01\/rightsizing"/);
+  assert.match(text(s.render(ctxOf(homeView), { ...scoped, scope: '' })), /nothing to power off.*Elsewhere it carries on/);
+  assert.doesNotMatch(text(s.render(ctxOf(homeView), { ...scoped, scope: clustersWithRoles[1].key })), /can be backed up/);
+});
+
+test('Rightsizing saves through the task endpoint immediately or at the chosen time', async () => {
+  const sent = [], realFetch = globalThis.fetch, realDocument = globalThis.document;
+  const values = { ...defaultShares, cluster: rightsizingKey, idle: ' 18 ', pins: { 9: 'normal' }, _pinVM: 1 };
+  const form = { kind: 'rightsizing', options: rightsizingOptions, crumbs: [['Clusters', '/clusters'], ['cluster-01', '/cluster/' + rightsizingKey]] };
+  const screen = taskScreen('rightsizing', { cluster: rightsizingKey }, 'clusters', 'Rightsizing');
+  const ctx = { ...ctxOf(homeView, { ...values }), data: { form, plan: {} }, go() {}, rerender() {} };
+  const at = '2026-12-14T21:30:00.000Z';
+  try {
+    let focused = false;
+    globalThis.document = { querySelector: () => ({ focus() { focused = true; } }) };
+    globalThis.fetch = async (url, opts) => {
+      sent.push({ url, body: JSON.parse(opts.body) });
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ dest: '/cluster/' + rightsizingKey }) };
+    };
+    ctx.F.idle = '18.5';
+    await screen.actions.taskGo(ctx);
+    assert.equal(focused, true);
+    assert.equal(sent.length, 0);
+    ctx.F.idle = values.idle;
+    ctx.F.when = 'now';
+    await screen.actions.taskGo(ctx);
+    assert.equal(sent[0].url, '/api/task/rightsizing');
+    assert.equal(sent[0].body.params.idle, '18');
+    assert.deepEqual(sent[0].body.params.pins, { 9: 'normal' });
+    assert.equal(sent[0].body.params._pinVM, undefined);
+    assert.equal(sent[0].body.at, undefined);
+    ctx.F.when = 'later';
+    ctx.F.at = at;
+    await screen.actions.taskGo(ctx);
+    assert.equal(sent[1].body.at, at);
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.document = realDocument;
+  }
+});
+
+test('Rightsizing labels actual role counts and explains pins in the panel and editor', () => {
+  const pins = roleVMs.map((vm, i) => ({ ...vm, pin: i === 0 ? 'idle' : 'normal' }));
+  const counts = { idle: 1, normal: 1 };
+  const cluster = {
+    key: rightsizingKey, name: 'cluster-01', dc: 'dc-01', hosts: [], vms: 2, storage: [],
+    vsan: 'vSAN ESA', version: 'ESX 9.1.1',
+    rightsizing: { follow: false, shares: {}, age: { min: 20, max: 120 }, counts, pins },
+  };
+  const screen = clusters.screen(['cluster', 'dc-01', 'cluster-01'], {});
+  const panel = text(screen.render(ctxOf(homeView), cluster));
+  assert.match(panel, /Share of VMs VMs with this role Idle 0% 1/);
+  assert.match(panel, /Counts include 2 pinned VMs\./);
+
+  const draft = { ...defaultShares, cluster: rightsizingKey, pins: { 1: 'idle', 9: 'normal' } };
+  const plan = { extra: { counts } };
+  const editor = text(rightsizingFields(draft, rightsizingOptions, plan));
+  assert.match(editor, /Share of VMs VMs with this role/);
+  assert.match(editor, /Counts include 2 pinned VMs\./);
+  const unpinned = text(rightsizingFields({ ...draft, pins: {} }, rightsizingOptions, plan));
+  assert.doesNotMatch(unpinned, /Counts include/);
+  const defaults = text(rightsizingFields(defaultShares, { ...rightsizingOptions, following: 1, vmCount: 2 }, plan));
+  assert.match(defaults, /Share of VMs VMs with this role/);
+  assert.doesNotMatch(defaults, /VMs it gives/);
+});
+
+test('Rightsizing shows server validation beside its fields and clears it on related edits', async () => {
+  const realFetch = globalThis.fetch, realDocument = globalThis.document;
+  const options = { ...rightsizingOptions, following: 1, vmCount: 2 };
+  const form = { title: 'Rightsizing defaults', options, crumbs: [['Clusters', '/clusters']] };
+  const screen = taskScreen('rightsizing', {}, 'clusters', form.title);
+  const ctx = { ...ctxOf(homeView, { ...defaultShares }), data: { form, plan: { sum: [{ t: 'This preview is stale.' }] } }, rerender() {} };
+  const render = () => String(screen.render(ctx, ctx.data));
+  try {
+    globalThis.document = { querySelector: () => ({ scrollIntoView() {} }) };
+    globalThis.fetch = async () => ({
+      ok: true, status: 200, headers: { get: () => 'application/json' },
+      json: async () => ({ errors: { total: 'Server total error.', min: 'Server age error.' } }),
+    });
+    await screen.actions.taskGo(ctx);
+    assert.match(render(), /id="e-total" role="alert">Server total error\./);
+    assert.match(render(), /id="e-min" role="alert">Server age error\./);
+    assert.match(render(), /Fix what is marked in red/);
+    assert.doesNotMatch(render(), /This preview is stale/);
+
+    screen.input(ctx, { dataset: { f: 'idle' }, value: '12' });
+    assert.doesNotMatch(render(), /Server total error/);
+    assert.match(render(), /Server age error/);
+    screen.input(ctx, { dataset: { f: 'max' }, value: '140' });
+    assert.doesNotMatch(render(), /Server age error/);
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.document = realDocument;
+  }
+});
+
+test('Configuration as YAML shows each state the mockup has', () => {
+  const doc = '# header\nseed: lab\ndatacenters:\n  - name: dc-01\n    clusters: 2\n';
+  const form = { title: 'Configuration as YAML', intro: 'The whole configuration as one document.', values: { yaml: doc, base: 'abc' }, options: { limit: 1048576 }, crumbs: [['Home', '/home']], mix: true };
+  const screen = config.screen(['config'], {});
+  const ctx = { ...ctxOf(homeView), F: { text: doc, base: doc, print: 'abc', checked: null, from: '' } };
+  const draw = () => { const out = screen.render(ctx, { form }); clean(out, 'Configuration as YAML'); return { out: String(out), t: text(out) }; };
+
+  let { out, t } = draw();
+  assert.match(t, /Home (›|&rsaquo;) Configuration as YAML/);
+  assert.match(t, /The current configuration\./);
+  assert.match(t, /Nothing has changed yet\. Edit the document, or upload a file, and press Validate/);
+  assert.match(t, /Sign-in accounts and the certificate are not in this document\./);
+  assert.match(t, /Tab leaves the editor\./);
+  assert.ok(out.includes('aria-label="The configuration as YAML"') && out.includes('data-keep='));
+  assert.ok(/data-act="yDiscard" disabled/.test(out), 'nothing to discard yet');
+  assert.match(t, /Apply this configuration/);
+  assert.match(t, /When should this happen\? Right away/);
+
+  ctx.F.text = doc.replace('clusters: 2', 'clusters: 3');
+  ({ out, t } = draw());
+  assert.match(t, /Changed, not checked yet\./);
+  assert.match(t, /The document has changed\. Press Validate/);
+  assert.ok(!/data-act="yDiscard" disabled/.test(out));
+
+  ctx.F.checked = { idle: 'Fix the 2 problems listed under the editor, then press Validate again.', extra: { problems: [
+    { line: 2, key: 'seed', msg: 'The seed is lab, and it cannot be changed here.' },
+    { line: 5, key: 'datacenters[dc-01].clusters', msg: 'Must be a whole number, not x.' }] } };
+  ({ out, t } = draw());
+  assert.match(t, /2 problems\. Nothing can be applied until they are fixed\./);
+  assert.match(t, /Line 2, seed The seed is lab, and it cannot be changed here\. Go to line/);
+  assert.match(t, /Line 5, datacenters\[dc-01\]\.clusters/);
+  assert.match(t, /Fix the 2 problems listed under the editor/);
+  assert.ok(out.includes('<b>2</b>') && out.includes('<b>5</b>'), 'the gutter marks the lines');
+
+  ctx.F.checkedText = ctx.F.text;
+  ctx.F.checked = { go: 'Apply and remove…', extra: { valid: true, danger: 1, rebuild: 0 }, sum: [{ t: '**cluster-02 is removed:** its 3 hosts and 3 VMs disappear.' }, { t: 'Anything not listed stays as it is.', note: true }] };
+  ({ out, t } = draw());
+  assert.match(t, /Valid\./);
+  assert.match(t, /This removes inventory\. Hosts, VMs or datastores a tool can see will be deleted\. You will be asked to confirm\./);
+  assert.ok(out.includes('<b>cluster-02 is removed:</b>'));
+  assert.ok(out.includes('lat-btn--danger') && t.includes('Apply and remove…'));
+
+  ctx.F.checked = { idle: 'The document is valid and the same as the current configuration. Nothing would change.', extra: { valid: true } };
+  ({ t } = draw());
+  assert.match(t, /The document is valid and the same as the current configuration\. Nothing would change\./);
+
+  ctx.F.from = 'lab.yaml';
+  ({ t } = draw());
+  assert.match(t, /Loaded from lab\.yaml \. Nothing is applied until you press Apply\./);
+});
+
+test('the rightsizing cards link to the YAML page', () => {
+  const ctx = ctxOf(homeView);
+  const d = { rows: [{ key: 'dc-01/cluster-01', name: 'cluster-01', dc: 'dc-01', vms: 4, followRightsizing: true }], rightsizingDefaults: { idle: 10 }, rightsizingAge: { min: 20, max: 120 } };
+  assert.match(text(defaultsCard(ctx, d)), /Change the defaults Edit as YAML/);
+  const c = { key: 'dc-01/cluster-01', vms: 4, rightsizing: { follow: true, shares: {}, counts: { normal: 4 }, pins: [], age: { min: 20, max: 120 } } };
+  const out = rightsizingCard(ctx, c);
+  assert.match(text(out), /Change rightsizing Edit as YAML/);
+  assert.ok(String(out).includes('href="#/config"'));
+});
+
+test('a late Validate answer does not mark newer text valid or move focus', async () => {
+  const realFetch = globalThis.fetch, realDocument = globalThis.document;
+  const screen = config.screen(['config'], {});
+  const doc = 'seed: lab\n';
+  const ctx = { ...ctxOf(homeView), F: { text: doc, base: doc, print: 'abc', checked: null, from: '' }, rerender() {}, say() {} };
+  let release, focused = 0;
+  globalThis.document = { getElementById: () => ({ focus() { focused++; }, value: '' }), querySelector: () => null };
+  globalThis.fetch = (url, o) => new Promise((resolve) => {
+    const data = { idle: 'The document is valid and the same as the current configuration. Nothing would change.', extra: { valid: true } };
+    release = () => resolve({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) });
+  });
+  try {
+    const pending = screen.actions.yValidate(ctx);
+    // the person types while the answer is on its way
+    screen.input(ctx, { id: 'y-ta', value: doc + 'nonsense: 1\n', dataset: {} });
+    release();
+    await pending;
+    assert.equal(ctx.F.checked, null, 'the old answer marked the new text');
+    assert.equal(focused, 0, 'focus moved for an answer nobody waits for');
+    // a current answer is used and focus goes back to Validate
+    const again = screen.actions.yValidate(ctx);
+    release();
+    await again;
+    assert.equal(ctx.F.checked.extra.valid, true);
+    assert.equal(ctx.F.checkedText, doc + 'nonsense: 1\n');
+    assert.equal(focused, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.document = realDocument;
+  }
+});
+
+test('saying yes to a removal sends the document and time the box was about, confirmed', async () => {
+  const realFetch = globalThis.fetch, realDocument = globalThis.document, realWindow = globalThis.window, sent = [];
+  globalThis.window = { scrollTo() {} };
+  const screen = config.screen(['config'], {});
+  const doc = 'seed: lab\n';
+  const F = { text: doc, base: 'seed: lab\nx: 1\n', print: 'abc', checked: null, from: '', when: 'later', at: '2026-12-14T23:30:00Z' };
+  globalThis.document = { getElementById: () => null, querySelector: () => null };
+  globalThis.fetch = async (url, o) => {
+    const body = JSON.parse(o.body);
+    sent.push([url, body]);
+    const data = url.endsWith('/preview') ? { go: 'Apply and remove…', extra: { valid: true, danger: 1 }, sum: [] }
+      : body.confirmed ? { scheduled: { id: 1, at: body.at } } : { confirm: { title: 'Remove inventory?', ok: 'Remove and apply', body: ['Applying this document deletes things a monitoring tool can see:', '• **The datastore nfs-a is removed.**'] } };
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) };
+  };
+  try {
+    const ctx = { ...ctxOf(homeView), F, rerender() {}, say() {}, reload: async () => {},
+      confirm: async () => { F.text = 'seed: other\n'; F.at = '2026-12-14T23:45:00Z'; return true; } };
+    await screen.actions.yApply(ctx);
+    const runs = sent.filter(([u]) => u === '/api/task/config');
+    assert.equal(runs.length, 2);
+    assert.equal(runs[0][1].confirmed, undefined);
+    assert.equal(runs[1][1].confirmed, true);
+    assert.deepEqual(runs[1][1].params, runs[0][1].params, 'the document in the box is the one sent');
+    assert.equal(runs[1][1].at, '2026-12-14T23:30:00Z');
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.document = realDocument;
+    globalThis.window = realWindow;
+  }
+});
+
+test('a file just over the limit is not said to be the size of the limit', () => {
+  const t = configModule.tooLarge('big.yaml', 1048577, 1048576);
+  assert.match(t, /big\.yaml is 1,048,577 bytes, 1 byte more than this page takes \(1 MiB, 1,048,576 bytes\)/);
+});
+
+test('the page polls, and an unedited editor follows the configuration when it changed meanwhile; an edited one is kept', async () => {
+  const realFetch = globalThis.fetch;
+  const screen = config.screen(['config'], {});
+  let doc = 'seed: lab\nx: 1\n', print = 'p1';
+  globalThis.fetch = async () => {
+    const data = { title: 'Configuration as YAML', values: { yaml: doc, base: print }, options: { limit: 1048576 }, crumbs: [['Home', '/home']] };
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) };
+  };
+  try {
+    assert.equal(screen.poll, true, 'the page is not reloaded while it is open');
+    const ctx = { F: {} };
+    await screen.load(ctx);
+    assert.equal(ctx.F.text, 'seed: lab\nx: 1\n');
+    doc = 'seed: lab\n'; print = 'p2';
+    await screen.load(ctx);
+    assert.equal(ctx.F.text, 'seed: lab\n', 'the unedited editor kept the old document');
+    assert.equal(ctx.F.print, 'p2');
+    ctx.F.text = 'seed: lab\nmine: 1\n';
+    doc = 'seed: other\n'; print = 'p3';
+    await screen.load(ctx);
+    assert.equal(ctx.F.text, 'seed: lab\nmine: 1\n', 'typing was thrown away');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('a document that starts with a blank line is put in the editor as it is', () => {
+  const realDocument = globalThis.document;
+  const screen = config.screen(['config'], {});
+  const text = '\nseed: lab\nspeed: 1\n';
+  // what parsing <textarea>${text}</textarea> leaves: the first newline is gone
+  const ta = { id: 'y-ta', value: text.slice(1), scrollTop: 0 };
+  globalThis.document = { getElementById: (id) => (id === 'y-ta' ? ta : null) };
+  try {
+    screen.after({ F: { text } });
+    assert.equal(ta.value, text);
+  } finally {
+    globalThis.document = realDocument;
+  }
+});
+
+test('a long key in the problem list wraps inside the card', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const css = await readFile(new URL('../app.css', import.meta.url), 'utf8');
+  // every block for exactly this selector, together
+  const rule = (sel) => css.split('}').filter((b) => b.split('{')[0].trim().split('\n').pop().trim() === sel).join(';');
+  assert.match(rule('.y-errs li > span'), /overflow-wrap: anywhere/);
+  assert.match(rule('.y-errs li > span'), /min-width: 0/);
+  assert.match(rule('.y-errs li'), /min-width: 0/);
 });

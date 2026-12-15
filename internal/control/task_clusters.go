@@ -546,6 +546,46 @@ func formRemoveHosts(c *Controller, q map[string]string, _ Caller) (*Form, error
 		Options: map[string]any{"hosts": hostNames(cl), "minHosts": scenario.MinHosts}}, nil
 }
 
+// dropGoneVMRoles removes vmRoles pins whose VM numbers are no longer in the
+// cluster's live VM list, returning the dropped numbers in order.
+func dropGoneVMRoles(sc *scenario.Scenario, key string, generated int) []int {
+	o := override(sc, key)
+	if len(o.VMRoles) == 0 {
+		return nil
+	}
+	liveNums, _ := sc.VMNumbers(key, generated)
+	live := make(map[int]bool, len(liveNums))
+	for _, n := range liveNums {
+		live[n] = true
+	}
+	var dropped []int
+	for n := range o.VMRoles {
+		if !live[n] {
+			dropped = append(dropped, n)
+			delete(o.VMRoles, n)
+		}
+	}
+	if len(o.VMRoles) == 0 {
+		o.VMRoles = nil
+	}
+	sort.Ints(dropped)
+	return dropped
+}
+
+func droppedPinsNote(dropped []int) string {
+	if len(dropped) == 0 {
+		return ""
+	}
+	if len(dropped) == 1 {
+		return fmt.Sprintf("Dropped the role pin on VM %d.", dropped[0])
+	}
+	parts := make([]string, len(dropped))
+	for i, n := range dropped {
+		parts[i] = fmt.Sprint(n)
+	}
+	return fmt.Sprintf("Dropped the role pins on VMs %s.", listAnd(parts))
+}
+
 func planRemoveHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 	var in clusterParams
 	if err := decodeParams(raw, &in); err != nil {
@@ -604,6 +644,10 @@ func planRemoveHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error
 	o := override(next, cl.Key)
 	o.RemovedHosts = append(o.RemovedHosts, numbers...)
 	sort.Ints(o.RemovedHosts)
+	pinNote := droppedPinsNote(dropGoneVMRoles(next, cl.Key, left*perHost))
+	if pinNote != "" {
+		p.Sum = append(p.Sum, say("%s", pinNote))
+	}
 	if _, err := reconcileStorage(next, old.sc); err != nil {
 		return nil, &Invalid{err.Error()}
 	}
@@ -612,8 +656,13 @@ func planRemoveHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error
 		if _, err := c.applyScenario(next, false); err != nil {
 			return nil, err
 		}
-		return &Outcome{Done: fmt.Sprintf("%s removed. %s now has %s.", listAnd(pick), clusterLabel(old.sc, cl.Key), plural(left, "host")),
-			history: fmt.Sprintf("%s removed from %s. It now has %s.", listAnd(pick), clusterLabel(old.sc, cl.Key), plural(left, "host"))}, nil
+		done := fmt.Sprintf("%s removed. %s now has %s.", listAnd(pick), clusterLabel(old.sc, cl.Key), plural(left, "host"))
+		hist := fmt.Sprintf("%s removed from %s. It now has %s.", listAnd(pick), clusterLabel(old.sc, cl.Key), plural(left, "host"))
+		if pinNote != "" {
+			done += " " + pinNote
+			hist += " " + pinNote
+		}
+		return &Outcome{Done: done, history: hist}, nil
 	}
 	return p, nil
 }
@@ -703,13 +752,20 @@ func planHardware(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 		dedup, comp := in.Dedup, in.Comp
 		o.Dedup, o.Compression = &dedup, &comp
 	}
+	pinNote := droppedPinsNote(dropGoneVMRoles(next, cl.Key, len(cl.Hosts)*in.VMs.V))
+	if pinNote != "" {
+		p.Sum = append(p.Sum, say("%s", pinNote))
+	}
 	p.text = "Change host hardware in " + clusterLabel(old.sc, cl.Key)
 	p.apply = func() (*Outcome, error) {
 		if _, err := c.applyScenario(next, false); err != nil {
 			return nil, err
 		}
-		return &Outcome{Done: fmt.Sprintf("Hardware changed for all %s in %s.", plural(len(cl.Hosts), "host"), clusterLabel(old.sc, cl.Key)),
-			Marks: []Mark{{Type: "cluster", ID: cl.Key, Tag: "Changed"}}}, nil
+		done := fmt.Sprintf("Hardware changed for all %s in %s.", plural(len(cl.Hosts), "host"), clusterLabel(old.sc, cl.Key))
+		if pinNote != "" {
+			done += " " + pinNote
+		}
+		return &Outcome{Done: done, Marks: []Mark{{Type: "cluster", ID: cl.Key, Tag: "Changed"}}}, nil
 	}
 	return p, nil
 }

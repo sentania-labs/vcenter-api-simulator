@@ -248,6 +248,9 @@ each dial a sentence says what its position means in numbers.
   number stays as typed whatever the size of the environment. One VM every so often
   is spread evenly over day and night. An exact number of vMotions a day still
   comes in bursts, more in working hours. Moving the dial goes back to a level.
+- **VMs with a rightsizing role** (scenario `vms.rightsizing` and `vmRoles`) are
+  left alone: Activity does not power them off, remove them or back them up, and
+  the load dials do not change them. They still move between hosts.
 - **Limits.** The number of VMs stays between two numbers, 5% below and above the
   number there was before Activity changed anything unless you change them. They
   move with clusters and hosts you add or remove. At a limit, adding or removing
@@ -309,9 +312,10 @@ recent-task list after ten minutes, as on a real vCenter.
 - A real vCenter also records a `VmMacAssignedEvent` for a new VM, distributed
   switch port events around power and removal, and a vSphere HA state event when
   a host comes out of maintenance mode. The simulator does not.
-- Only a crashed host raises an alarm. The five proposed extras (datastore-full
-  alarms, hot VMs, network-link failures, forgotten snapshots, and a permanent
-  powered-off VM share) are not built.
+- Only a crashed host raises an alarm. Datastore-full alarms and network-link
+  failures are not built. Permanent powered-off VMs, old snapshots, and
+  undersized VMs are set in the scenario file's `vms.rightsizing`, not in
+  Activity.
 - An event collector created with a filter on one chain id does not receive that
   chain's later events as they happen, though a query made afterwards finds them.
   A tool streaming events at the instant one is posted can see it with its own key
@@ -428,7 +432,13 @@ gaps be closed from what Operations really sends.
   `/rest/com/vmware/cis/session`), for the accounts you set up. A signed-out or
   anonymous `SessionManager.currentSession` read answers an empty result.
 - Datacenters, clusters, hosts, VMs, datastores, networks, resource pools and
-  distributed switches on SOAP, built on vcsim.
+  distributed switches on SOAP, built on vcsim. Every VM the builder creates now
+  reports a fixed `config.createDate` in the past (up to three years before
+  2025-01-01 UTC, derived from the VM's key and the same across restarts), even
+  in clusters with no rightsizing roles. Existing users will see this change on
+  upgrade: earlier builds stamped every VM with the simulator's start time on
+  each start. VMs that Activity adds still report the time Activity created
+  them.
 - The same lists on REST (`/api/vcenter/...`, and `/rest/vcenter/...` with a
   `value` envelope on the older paths). List endpoints honour `names`, the
   parent and state filters that apply to each kind and the id filter of each kind,
@@ -490,8 +500,8 @@ The console's Requests screen shows what your tool asked for that got no answer.
 
 ## Standard vSphere performance
 
-`QueryPerf`, `QueryPerfComposite`, counter discovery and host and VM quickStats
-share one workload model. Six VM groups range from idle to busy, with a daily
+`QueryPerf`, `QueryPerfComposite`, counter discovery, host and VM quickStats and
+cluster `summary.usageSummary` CPU and memory demand share one workload model. Six VM groups range from idle to busy, with a daily
 cycle, a weekly cycle, smooth shorter variation and brief daily peaks of
 contention and latency. Values depend on the telemetry seed, the VM's identity
 and the sample time, with no stored series and no random noise at request time.
@@ -501,8 +511,17 @@ including after a restart.
 The inventory supplies power state, connection state, maintenance mode, placement,
 hardware capacity, network interfaces and datastore membership. Powered-off VMs
 have no samples. VMs on unavailable hosts or hosts in maintenance mode contribute
-no load. A VM that moves takes its load with it. Host CPU and memory budgets cap
-usage when the VMs add up to more. Host values sum their VMs, clusters sum hosts,
+no load. A VM that moves takes its load with it. As on ESXi, configuring more
+vCPUs or memory than a host has (overcommit) takes nothing away by itself: VMs
+get what they ask for while what they use fits the host. Existing environments
+with overcommitted hosts now show higher VM CPU and memory usage than before,
+because overcommit alone no longer scales VMs down while their combined use fits
+the host. When the VMs on a host
+use more CPU or memory than it has, each gets the same share of what it asks
+for, its ready time rises and its demand stays what it asked for. What a VM
+asks for in memory but does not get from a memory-short host shows as ballooned
+and swapped memory (two thirds balloon up to ESXi's default 65% ceiling, and
+the rest swap) on every VM of that host, not only rightsizing role VMs. Host values sum their VMs, clusters sum hosts,
 and datacenters sum clusters. Datastore I/O is split among each VM's datastores,
 and unused datastores have zero I/O. Datastore capacity, used and provisioned
 counters use the same space as the datastore summary, vSAN capacity reads and each
@@ -548,6 +567,61 @@ configured historical interval (normally 300 seconds), including wildcard
 instances. Its `QueryPerfCounterInt` discovery receives 28 enabled guest counters
 with stable simulator-owned ids starting at 20001. Operations' default vStats
 request is for GPU metrics only, which a vCenter with no GPUs answers with nothing.
+
+VM `summary.quickStats.balloonedMemory` and `swappedMemory` (in MiB) follow the
+same model values as `mem.vmmemctl` and `mem.swapped`.
+
+### Added memory counters
+
+Beyond the core workload memory counters (`mem.usage`, `mem.active`,
+`mem.consumed`, `mem.granted`, `mem.overhead`, `mem.shared`, `mem.zero`,
+`mem.vmmemctl`, `mem.swapped`, `mem.swapused`, `mem.swaptarget`,
+`mem.swapinRate`, `mem.swapoutRate`, `mem.compressed`, `mem.compressionRate`,
+`mem.decompressionRate`, `mem.totalmb`, `mem.mementitlement`, `mem.state`,
+`mem.capacity.*`, `mem.consumed.vms`), the simulator serves the host and VM
+memory counters below. Only `mem.reservedCapacity` rolls up to clusters; none
+of these roll up to datacenters.
+
+| Counter | Unit | Objects | Driven by |
+|---|---|---|---|
+| `mem.sysUsage` | KiB | HostSystem | 1.2% of host physical memory |
+| `mem.heap` | KiB | HostSystem | One sixth of `mem.sysUsage` |
+| `mem.heapfree` | KiB | HostSystem | One fifteenth of `mem.sysUsage` |
+| `mem.lowfreethreshold` | KiB | HostSystem | 1% of host physical memory |
+| `mem.totalCapacity` | MiB | HostSystem | Host physical memory minus `mem.sysUsage` |
+| `mem.unreserved` | KiB | HostSystem | `mem.totalCapacity` minus `mem.reservedCapacity` |
+| `mem.reservedCapacity` | MiB | HostSystem, ClusterComputeResource | VM overhead plus one quarter of `mem.sysUsage` plus userworld memory |
+| `mem.reservedCapacity.vm` | KiB | HostSystem | Always 0 (VMs reserve no memory) |
+| `mem.reservedCapacity.vmOvhd` | KiB | HostSystem | 2.5% of host consumed VM memory (matches `mem.overhead`) |
+| `mem.reservedCapacity.vmkOvrhd` | KiB | HostSystem | One quarter of `mem.sysUsage` |
+| `mem.reservedCapacity.userworld` | KiB | HostSystem | 0.8% of host physical memory |
+| `mem.reservedCapacityPct` | % (hundredths) | HostSystem | `mem.reservedCapacity` divided by `mem.totalCapacity` |
+| `mem.sharedcommon` | KiB | HostSystem | Consumed VM memory divided by 90 |
+| `mem.consumed.userworlds` | KiB | HostSystem | 0.8% of host physical memory |
+| `mem.capacity.usage.vmkOvrhd` | KiB | HostSystem | 1.2% of host physical memory (matches `mem.sysUsage`) |
+| `mem.capacity.usage.userworld` | KiB | HostSystem | 0.8% of host physical memory |
+| `mem.swapunreserved` | KiB | HostSystem | Always 0 (idle) |
+| `mem.llSwapIn` | KiB | HostSystem | Always 0 (host cache swap idle) |
+| `mem.llSwapOut` | KiB | HostSystem | Always 0 (host cache swap idle) |
+| `mem.vmfs.pbc.capMissRatio` | % (hundredths) | HostSystem | Always 0 (VMFS pointer block cache idle) |
+| `mem.vmfs.pbc.overhead` | KiB | HostSystem | Always 0 (VMFS pointer block cache idle) |
+| `mem.vmfs.pbc.size` | MiB | HostSystem | Always 0 (VMFS pointer block cache idle) |
+| `mem.vmfs.pbc.sizeMax` | MiB | HostSystem | Always 0 (VMFS pointer block cache idle) |
+| `mem.vmfs.pbc.workingSet` | TiB | HostSystem | Always 0 (VMFS pointer block cache idle) |
+| `mem.vmfs.pbc.workingSetMax` | TiB | HostSystem | Always 0 (VMFS pointer block cache idle) |
+| `mem.entitlement` | KiB | VirtualMachine | 110% of VM consumed memory, capped at configured VM memory |
+| `mem.overheadMax` | KiB | VirtualMachine | Twice VM overhead (5% of consumed memory) |
+| `mem.overheadTouched` | KiB | VirtualMachine | 60% of VM overhead |
+| `mem.vmmemctltarget` | KiB | VirtualMachine | VM ballooned memory: at least 4% of configured memory for `undersized` VMs, and two thirds (up to 65% of VM memory) of what a memory-short host cannot back |
+| `mem.zipped` | KiB | VirtualMachine | Always 0 (compression idle) |
+| `mem.zipSaved` | KiB | VirtualMachine | Always 0 (compression idle) |
+| `mem.latency` | % (hundredths) | HostSystem, VirtualMachine | 150 (1.5%) while swapped memory is above 0, otherwise 0 |
+| `mem.activewrite` | KiB | HostSystem, VirtualMachine | One quarter of active memory |
+| `mem.swapin` | KiB | HostSystem, VirtualMachine | Half of swapped memory |
+| `mem.swapout` | KiB | HostSystem, VirtualMachine | Swapped memory: at least 2% of configured memory for `undersized` VMs, and the remainder beyond ballooning of what a memory-short host cannot back (summed on host) |
+| `mem.llSwapInRate` | KiB/s | HostSystem, VirtualMachine | Always 0 (host cache swap idle) |
+| `mem.llSwapOutRate` | KiB/s | HostSystem, VirtualMachine | Always 0 (host cache swap idle) |
+| `mem.llSwapUsed` | KiB | HostSystem, VirtualMachine | Always 0 (host cache swap idle) |
 
 ## Docker Compose
 
