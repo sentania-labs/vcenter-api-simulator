@@ -221,9 +221,12 @@ its own minimum after host removal.
 Each VM uses one datastore for all its files. Placement hashes each VM key
 with each datastore name. Adding a datastore moves only the VMs that pick
 it, and removing one moves only its VMs. The first datastore's configured
-`freeSpace` determines disk sizing for the cluster. Thin disks are sized to
-provision about 80% of that space and initially commit about half of what
-they provision, subject to the existing disk size limits.
+`freeSpace` is split equally among the clusters without vSAN in the datacenter
+that list it first. Each cluster's thin disks provision about 80% of its
+share and initially commit about half of what they provision, subject to the
+existing disk size limits. Adding another cluster that lists the shared
+datastore first resizes the other clusters' disks when the topology is built
+again.
 
 A cluster without vSAN ignores `host.claimedDevices`, `host.domWorlds`,
 `dedup` and `compression`. Its switch uplinks and local devices remain.

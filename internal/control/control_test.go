@@ -20,6 +20,7 @@ import (
 	"github.com/sentania/vcenter-api-simulator/internal/querylog"
 	"github.com/sentania/vcenter-api-simulator/internal/scenario"
 	"github.com/sentania/vcenter-api-simulator/internal/serve"
+	"github.com/sentania/vcenter-api-simulator/internal/topology"
 	"github.com/sentania/vcenter-api-simulator/internal/vsanhealth"
 )
 
@@ -293,6 +294,33 @@ func TestTaskErrorsArePlainAndChangeNothing(t *testing.T) {
 	r = do(t, c, "add-cluster", nil, map[string]any{"vms": ""})
 	if r.Errors["vms"] == "" {
 		t.Error("an empty number was accepted")
+	}
+}
+
+func TestRemoveHostsUsesStorageKindReason(t *testing.T) {
+	for _, tc := range []struct {
+		kind, want string
+		hosts      int
+	}{
+		{"esa", "At least 3 hosts have to stay, because vSAN needs three hosts. To remove them all, remove the cluster instead.", 3},
+		{"none", "At least 2 hosts have to stay, because HA needs two hosts. To remove them all, remove the cluster instead.", 2},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			cl := &topology.Cluster{Key: "dc/cluster-01", Spec: scenario.ClusterSpec{Architecture: tc.kind}}
+			for i := 1; i <= tc.hosts; i++ {
+				cl.Hosts = append(cl.Hosts, &topology.Host{Name: fmt.Sprintf("esx%02d", i)})
+			}
+			dc := &topology.Datacenter{Clusters: []*topology.Cluster{cl}}
+			c := &Controller{}
+			c.cur.Store(&running{topo: &topology.Topology{Datacenters: []*topology.Datacenter{dc}}})
+			p, err := planRemoveHosts(c, params(t, map[string]any{"cluster": cl.Key, "pick": []string{"esx01"}}), Caller{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := p.Errors["pick"]; got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

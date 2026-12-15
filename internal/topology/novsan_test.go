@@ -3,12 +3,74 @@ package topology
 import (
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/sentania/vcenter-api-simulator/internal/registry"
 	"github.com/sentania/vcenter-api-simulator/internal/scenario"
 )
+
+func TestSharedVMDatastoreDiskSizing(t *testing.T) {
+	const capacity int64 = 8 << 40
+	for _, clusters := range []int{1, 3, 10} {
+		t.Run(strconv.Itoa(clusters), func(t *testing.T) {
+			sc := scenario.Phase1("shared-vm-storage")
+			sc.Datacenters[0].Clusters = clusters
+			sc.Datacenters[0].NFS = []scenario.NFSDatastore{{
+				Name: "shared", RemoteHost: "nfs.sim.invalid", RemotePath: "/shared",
+				Capacity: capacity, FreeSpace: capacity / 2,
+			}}
+			sc.Defaults.Architecture = scenario.ArchitectureNone
+			sc.Defaults.VMDatastores = []string{"shared"}
+			sc.Defaults.VMs.PerHost = scenario.IntPtr(2)
+			if err := sc.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			topo := Generate(sc, registry.InMemory(sc.Seed))
+			var vms []*VM
+			for _, cl := range topo.Clusters() {
+				vms = append(vms, cl.VMs...)
+			}
+			used, _ := DatastoreUsage(capacity, capacity/2, vms)
+			if share := float64(used) / float64(capacity); share < 0.69 || share > 0.71 {
+				t.Fatalf("%d clusters use %.2f%% of the datastore, want about 70%%", clusters, share*100)
+			}
+			t.Logf("%d clusters use %.2f%% of the datastore", clusters, 100*float64(used)/float64(capacity))
+		})
+	}
+}
+
+func TestVMDatastoreSharesCountFirstChoicePerDatacenter(t *testing.T) {
+	const freeSpace int64 = 4 << 40
+	shared := scenario.NFSDatastore{
+		Name: "shared", RemoteHost: "nfs.sim.invalid", RemotePath: "/shared", Capacity: freeSpace, FreeSpace: freeSpace,
+	}
+	other := shared
+	other.Name, other.RemotePath = "other", "/other"
+	sc := scenario.Phase1("vm-storage-scope")
+	sc.Defaults.Architecture = scenario.ArchitectureNone
+	sc.Defaults.VMDatastores = []string{"shared"}
+	sc.Datacenters = []scenario.Datacenter{
+		{Name: "east", Clusters: 4, NFS: []scenario.NFSDatastore{shared, other}},
+		{Name: "west", Clusters: 1, NFS: []scenario.NFSDatastore{shared}},
+	}
+	sc.Clusters = []scenario.ClusterOverride{
+		{Key: "east/cluster-02", ClusterSpec: scenario.ClusterSpec{VMDatastores: []string{"other", "shared"}}},
+		{Key: "east/cluster-03", ClusterSpec: scenario.ClusterSpec{Architecture: "esa"}},
+	}
+	sc.Removed = []string{"east/cluster-04"}
+	if err := sc.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	topo := Generate(sc, registry.InMemory(sc.Seed))
+	want := diskKB(freeSpace, 4)
+	for _, cl := range topo.Clusters() {
+		if !cl.VSAN() && cl.DiskKB != want {
+			t.Errorf("%s disk size = %d KB, want %d KB", cl.Key, cl.DiskKB, want)
+		}
+	}
+}
 
 func TestNoVSANTopology(t *testing.T) {
 	sc, err := scenario.Load("../../examples/scenarios/nfs-only.yaml")

@@ -621,7 +621,8 @@ func planRemoveHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error
 	}
 	left := len(cl.Hosts) - len(pick)
 	if minimum := scenario.MinHostsFor(cl.Spec.Architecture); left < minimum {
-		p.bad("pick", "At least %d hosts have to stay, because vSAN needs three. To remove them all, remove the cluster instead.", minimum)
+		p.bad("pick", "At least %d hosts have to stay, because %s. To remove them all, remove the cluster instead.",
+			minimum, scenario.HostMinimumReason(cl.Spec.Architecture))
 	}
 	perHost := scenario.Int(cl.Spec.VMs.PerHost)
 	them := "those hosts"

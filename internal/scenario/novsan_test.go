@@ -36,6 +36,25 @@ datacenters:
       - {name: remote, remoteHost: nfs.sim.invalid, remotePath: /remote, capacity: 8192, freeSpace: 8192}
 `
 
+func TestDocumentLocatesInheritedNoVSANSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, settings, lineText, key, cluster string
+	}{
+		{"missing VM datastores", "defaults:\n  architecture: none\nclusters: [{key: dc/cluster-01, vmDatastores: [shared]}]\n",
+			"  architecture: none", "defaults.architecture", "dc/cluster-02"},
+		{"out of scope datastore", "defaults:\n  architecture: none\n  vmDatastores: [scoped]\n",
+			"  vmDatastores: [scoped]", "defaults.vmDatastores[1]", "dc/cluster-02"},
+		{"stats primary off", "defaults:\n  architecture: none\n  vmDatastores: [shared]\n  statsPrimary: false\n",
+			"  statsPrimary: false", "defaults.statsPrimary", "dc/cluster-01"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := noVSANStorage + tc.settings
+			line := strings.Count(text[:strings.Index(text, tc.lineText)], "\n") + 1
+			wantProblem(t, text, line, tc.key, tc.cluster)
+		})
+	}
+}
+
 func TestNoVSANScenarioRules(t *testing.T) {
 	const none = "clusters: [{key: dc/cluster-01, architecture: none, vmDatastores: [scoped, shared, lun]}]\n"
 	for _, tc := range []struct {
@@ -55,8 +74,8 @@ func TestNoVSANScenarioRules(t *testing.T) {
 		{"defaults resolved per datacenter", "defaults: {architecture: none, vmDatastores: [shared], hosts: 2}", ""},
 		{"datastore inherited only by no-vSAN clusters", "defaults: {architecture: none, vmDatastores: [shared]}\nclusters: [{key: dc/cluster-01, architecture: esa}]", ""},
 		{"each cluster can provide its own list", "defaults: {architecture: none}\nclusters: [{key: dc/cluster-01, vmDatastores: [lun]}, {key: dc/cluster-02, architecture: osa}, {key: other/cluster-01, vmDatastores: [remote]}]", ""},
-		{"missing inherited list", "defaults: {architecture: none}\nclusters: [{key: dc/cluster-01, vmDatastores: [shared]}]", "clusters[dc/cluster-02]: vmDatastores needs at least one"},
-		{"unresolved inherited name", "defaults: {architecture: none, vmDatastores: [scoped]}", "clusters[dc/cluster-02]: vmDatastores: \"scoped\""},
+		{"missing inherited list", "defaults: {architecture: none}\nclusters: [{key: dc/cluster-01, vmDatastores: [shared]}]", "defaults.vmDatastores: For \"dc/cluster-02\", vmDatastores needs at least one"},
+		{"unresolved inherited name", "defaults: {architecture: none, vmDatastores: [scoped]}", "defaults.vmDatastores: For \"dc/cluster-02\", vmDatastores: \"scoped\""},
 		{"removed cluster needs no list", "defaults: {architecture: none}\nremoved: [dc/cluster-02, other/cluster-01]\nclusters: [{key: dc/cluster-01, vmDatastores: [shared]}]", ""},
 		{"two hosts with mixed storage and an NFS mount fault", strings.Replace(none, "architecture: none", "architecture: none, hosts: 2", 1), ""},
 		{"one host", strings.Replace(none, "architecture: none", "architecture: none, hosts: 1", 1), "hosts must be at least 2"},

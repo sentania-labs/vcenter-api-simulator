@@ -707,7 +707,7 @@ func (s *Scenario) Validate() error {
 		}
 		architecture := merge(s.Defaults, c.ClusterSpec).Architecture
 		if minimum := MinHostsFor(architecture); total-len(gone) < minimum {
-			return fmt.Errorf("scenario: clusters[%s]: removedHosts leaves fewer than %d hosts (%s)", c.Key, minimum, hostMinimumReason(architecture))
+			return fmt.Errorf("scenario: clusters[%s]: removedHosts leaves fewer than %d hosts (%s)", c.Key, minimum, HostMinimumReason(architecture))
 		}
 	}
 	for _, c := range s.Clusters {
@@ -732,7 +732,7 @@ func (s *Scenario) Validate() error {
 	for _, v := range s.Vary.Hosts {
 		architecture := s.Defaults.Architecture
 		if minimum := MinHostsFor(architecture); v < minimum {
-			return fmt.Errorf("scenario: vary.hosts values must be at least %d (%s)", minimum, hostMinimumReason(architecture))
+			return fmt.Errorf("scenario: vary.hosts values must be at least %d (%s)", minimum, HostMinimumReason(architecture))
 		}
 	}
 	if len(s.Vary.ClaimedDevices) > 0 {
@@ -921,7 +921,7 @@ func (c ClusterSpec) check(where string) error {
 	case c.Architecture != ArchitectureNone && c.VMDatastores != nil:
 		return fmt.Errorf("scenario: %s: vmDatastores is only for clusters without vSAN", where)
 	case c.Hosts < minimum:
-		return fmt.Errorf("scenario: %s: hosts must be at least %d (%s)", where, minimum, hostMinimumReason(c.Architecture))
+		return fmt.Errorf("scenario: %s: hosts must be at least %d (%s)", where, minimum, HostMinimumReason(c.Architecture))
 	case c.Host.Threads < 1:
 		return fmt.Errorf("scenario: %s: host.threads must be at least 1", where)
 	case c.Architecture != ArchitectureNone && Int(c.Host.DomWorlds) < 0:

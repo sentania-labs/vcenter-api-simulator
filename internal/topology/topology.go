@@ -539,11 +539,35 @@ func Generate(s *scenario.Scenario, r *registry.Registry) *Topology {
 	for _, d := range s.Datacenters {
 		dc := &Datacenter{Name: d.Name, Key: d.Name, Serial: r.Serial("datacenter/" + d.Name), VDS: "vds-01", Domain: s.DNSDomain()}
 		dc.VDSUUID = vdsUUID(r.Hex("vds", r.Serial("vds/"+d.Name), 32))
+		type clusterBuild struct {
+			number    int
+			spec      scenario.ClusterSpec
+			freeSpace int64
+		}
+		var clusters []clusterBuild
+		firstStoreUsers := map[string]int64{}
 		for n := 1; n <= d.Clusters; n++ {
-			if s.IsRemoved(scenario.ClusterKey(d.Name, n)) {
+			key := scenario.ClusterKey(d.Name, n)
+			if s.IsRemoved(key) {
 				continue
 			}
-			dc.Clusters = append(dc.Clusters, generateCluster(s, r, dc, d, t.TelemetrySeed, n))
+			spec := s.Resolve(key, draw(s.Vary, r.Sub(key)))
+			build := clusterBuild{number: n, spec: spec}
+			if spec.Architecture == scenario.ArchitectureNone {
+				store := spec.VMDatastores[0]
+				firstStoreUsers[store]++
+				build.freeSpace, _ = d.VMDatastoreFreeSpace(key, store)
+			}
+			clusters = append(clusters, build)
+		}
+		// Size disks after counting shares, while allocating serials in the
+		// same cluster, host and VM order as before.
+		for _, build := range clusters {
+			freeSpace := build.freeSpace
+			if build.spec.Architecture == scenario.ArchitectureNone {
+				freeSpace /= firstStoreUsers[build.spec.VMDatastores[0]]
+			}
+			dc.Clusters = append(dc.Clusters, generateCluster(s, r, dc, t.TelemetrySeed, build.number, build.spec, freeSpace))
 		}
 		t.Datacenters = append(t.Datacenters, dc)
 	}
@@ -574,10 +598,9 @@ func vdsUUID(h string) string {
 	return strings.Join(parts[:8], " ") + "-" + strings.Join(parts[8:], " ")
 }
 
-func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter, dcSpec scenario.Datacenter, telemetrySeed string, n int) *Cluster {
+func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter, telemetrySeed string, n int, spec scenario.ClusterSpec, freeSpace int64) *Cluster {
 	name := fmt.Sprintf("cluster-%02d", n)
 	key := dc.Name + "/" + name
-	spec := s.Resolve(key, draw(s.Vary, r.Sub(key)))
 	cl := &Cluster{
 		Name: name, Short: name, Key: key, Datacenter: dc,
 		Serial:        r.Serial("cluster/" + key),
@@ -632,11 +655,9 @@ func generateCluster(s *scenario.Scenario, r *registry.Registry, dc *Datacenter,
 	// Size disks from the scenario's own population, not the current one, so
 	// VMs Activity or the console added or removed never resize the survivors
 	// when the inventory is rebuilt.
-	var capacity int64
+	capacity := freeSpace
 	if cl.VSAN() {
 		capacity = VsanCapacity(cl)
-	} else {
-		capacity, _ = dcSpec.VMDatastoreFreeSpace(key, cl.VMDatastores[0])
 	}
 	cl.DiskKB = diskKB(capacity, spec.Hosts*scenario.Int(spec.VMs.PerHost)*spec.VMs.DisksPerVM)
 	for _, vi := range numbers {

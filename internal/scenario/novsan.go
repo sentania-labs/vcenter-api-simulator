@@ -17,7 +17,8 @@ func MinHostsFor(architecture string) int {
 	return 3
 }
 
-func hostMinimumReason(architecture string) string {
+// HostMinimumReason explains why a cluster needs the host minimum.
+func HostMinimumReason(architecture string) string {
 	if architecture == ArchitectureNone {
 		return "HA needs two hosts"
 	}
@@ -88,22 +89,29 @@ func (s *Scenario) checkVMPlacement() ([]string, error) {
 			if spec.Architecture != ArchitectureNone {
 				continue
 			}
-			where := "scenario: clusters[" + key + "]"
 			if len(spec.VMDatastores) == 0 {
-				return nil, fmt.Errorf("%s: vmDatastores needs at least one datastore for a cluster without vSAN", where)
+				return nil, s.placementError(key, "vmDatastores", "vmDatastores needs at least one datastore for architecture: none")
 			}
 			for _, name := range spec.VMDatastores {
 				if _, ok := dc.VMDatastoreFreeSpace(key, name); !ok {
-					return nil, fmt.Errorf("%s: vmDatastores: %q is not an NFS datastore or iSCSI LUN available to this cluster", where, name)
+					msg := fmt.Sprintf("vmDatastores: %q is not an NFS datastore or iSCSI LUN available to this cluster", name)
+					return nil, s.placementError(key, "vmDatastores", msg)
 				}
 			}
 			if spec.StatsPrimary != nil && !*spec.StatsPrimary {
-				return nil, fmt.Errorf("%s: statsPrimary: false requires vSAN", where)
+				return nil, s.placementError(key, "statsPrimary", "statsPrimary: false requires vSAN")
 			}
 			noVSAN = append(noVSAN, key)
 		}
 	}
 	return noVSAN, nil
+}
+
+func (s *Scenario) placementError(key, field, msg string) error {
+	if _, ok := s.Override(key); ok {
+		return fmt.Errorf("scenario: clusters[%s]: %s", key, msg)
+	}
+	return fmt.Errorf("scenario: defaults.%s: For %q, %s", field, key, msg)
 }
 
 func checkVSANTargets(where string, targets, noVSAN []string) error {
