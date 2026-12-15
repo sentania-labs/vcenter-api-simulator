@@ -422,7 +422,8 @@ func (c *Controller) runScheduled(s *Scheduled) (*Outcome, error) {
 	return c.carryOut(s.kind, s.params, p)
 }
 
-// ScheduledNow makes a scheduled change at once.
+// ScheduledNow makes a scheduled change at once. One that needed a yes got
+// it when it was scheduled, so it is not asked for again.
 func (c *Controller) ScheduledNow(id int) (*RunResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

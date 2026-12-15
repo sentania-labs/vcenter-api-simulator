@@ -409,6 +409,27 @@ test('an unknown tool address is not replaced with the console address', () => {
   assert.doesNotMatch(req, /Point a tool at/);
 });
 
+test('saying yes sends the request the box was about, not a rebuilt one', async () => {
+  const realFetch = globalThis.fetch, sent = [];
+  globalThis.fetch = async (url, o = {}) => {
+    const body = JSON.parse(o.body || '{}');
+    sent.push(body);
+    const data = body.confirmed ? { scheduled: { id: 1 }, dest: '/clusters' } : { confirm: { title: 'Replace?', ok: 'Yes', body: ['It will happen at {{time:2026-11-12T23:30:00Z}}, not now.'] } };
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => data, text: async () => JSON.stringify(data) };
+  };
+  try {
+    const screen = taskScreen('replace-everything', {}, 'clusters', 'Replace');
+    const F = { start: 'tiny', key: 'lab-b', when: 'later', at: '2026-11-12T23:30:00Z' };
+    const ctx = { ...ctxOf(homeView), F, data: { form: { crumbs: [['Clusters', '/clusters']] } }, screen, rerender() {}, go() {},
+      confirm: async () => { F.at = '2026-11-12T23:35:00Z'; return true; } }; // the form moved on while the box was open
+    await screen.actions.taskGo(ctx);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].confirmed, true);
+    assert.equal(sent[1].at, '2026-11-12T23:30:00Z', 'the time in the box is the time sent');
+    assert.deepEqual(sent[1].params, sent[0].params);
+  } finally { globalThis.fetch = realFetch; }
+});
+
 const { changeRightsizing, readRightsizing, rightsizingFields } = await import('./rightsizing.js');
 const defaultShares = { idle: 15, poweredOff: 5, oversized: 20, undersized: 10, oldSnapshots: 10, min: 20, max: 120 };
 const rightsizingKey = 'dc-01/cluster-01';
