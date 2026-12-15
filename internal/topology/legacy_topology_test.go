@@ -67,6 +67,7 @@ func TestLegacyTopologyUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	examples = append(examples, "testdata/legacy-rich.yaml")
 	digests := map[string]string{"built-in-phase1": legacyTopologyDigest(t, scenario.Phase1("legacy-compatibility"))}
 	for _, path := range examples {
 		if filepath.Base(path) == "nfs-only.yaml" {
