@@ -128,3 +128,35 @@ func equal(a, b map[string]string) bool {
 	}
 	return true
 }
+
+// A size a tool gave a VM is kept for the role the VM had then. A VM that has
+// another role since (shares, pins, the console) is built for its new role,
+// and one without a kept size is built as its role builds it.
+func TestKeptSizeFollowsRole(t *testing.T) {
+	sizes := map[int]scenario.VMSize{
+		1: {CPUs: 4, MemoryMB: 8192, Role: scenario.RoleUndersized}, // still undersized: kept
+		2: {CPUs: 4, MemoryMB: 16384, Role: scenario.RoleOversized}, // now idle: built for idle
+		3: {CPUs: 1, MemoryMB: 2048},                                // no role then, none now: kept
+	}
+	sc := rightsizingScenario(t, nil, map[int]string{1: scenario.RoleUndersized, 2: scenario.RoleIdle, 4: scenario.RoleOversized})
+	sc.Clusters[0].VMSizes = sizes
+	if err := sc.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	want := map[int][4]int{
+		1: {4, 8192, VMCPUs, VMMemoryMB},
+		2: {VMCPUs, VMMemoryMB, VMCPUs, VMMemoryMB},
+		3: {1, 2048, VMCPUs, VMMemoryMB},
+		4: {OversizedCPUs, OversizedMemoryMB, OversizedCPUs, OversizedMemoryMB},
+	}
+	topo := Generate(sc, registry.InMemory(sc.Seed))
+	for _, vm := range topo.Clusters()[0].VMs {
+		w, ok := want[vm.Index+1]
+		if !ok {
+			continue
+		}
+		if got := [4]int{vm.CPUs, vm.MemoryMB, vm.BuiltCPUs, vm.BuiltMemoryMB}; got != w {
+			t.Errorf("%s (%s): %v vCPUs, MB, built vCPUs, built MB; want %v", vm.Name, vm.Role, got, w)
+		}
+	}
+}
