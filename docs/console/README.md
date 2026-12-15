@@ -22,3 +22,26 @@ or VCF Operations was involved.
 | See what a tool asks for, and report what got no answer | [Requests](36-requests.png), [one request](37-request-details.png) |
 | Make the environment change by itself | [Activity, not started](51a-activity-before-start.png), [starting asks first](51b-activity-start-asks-first.png), [running](51-activity.png), [one cluster's dials](52-activity-one-cluster.png), ["Do it now" asks first](52b-activity-do-it-now-asks-first.png), [an exact number](53-activity-exact-number.png), [what has happened](55-what-has-happened.png), [Home with Activity](56-home-with-activity.png) |
 | Dark theme and phone | [Home, dark](42-home-dark.png), [Activity, dark](59-activity-dark.png), [Home on a phone](45-phone-home.png), [the menu](46-phone-menu.png), [Activity on a phone](57-phone-activity.png) |
+
+## Rightsizing
+
+Open **Clusters** for the environment's **Rightsizing defaults**. The
+**Rightsizing** column shows whether each cluster follows those defaults or has
+its own shares, and how many of its VMs have a role.
+
+Open a cluster for its **Rightsizing** panel, which shows shares and VM counts,
+the old snapshot age range, and any pinned VMs. Select **Change rightsizing**
+to edit it. **Follow the defaults** controls both the shares and snapshot age.
+Pins stay with the cluster, including when it follows the defaults. Use
+**Pinned VMs** to give one VM a specific role or leave it without a role.
+
+The form shows a live total and the VM counts the settings will give. Use whole
+percentages that add up to at most 100 and an age range from 1 to 3,650 days.
+Review **What will happen**, then choose **Right away** or **Later today**.
+Home shows the pending change and lets you run it early or cancel it. Applied
+changes appear under **Recent changes** and remain in the saved scenario after
+a restart.
+
+**Activity** explains when a cluster has nothing to power off or back up
+because every VM has a rightsizing role. The message links to the cluster's
+rightsizing form when it identifies one cluster.

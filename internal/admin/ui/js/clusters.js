@@ -1,6 +1,7 @@
 // Clusters: the list, one cluster's page, and the tasks that change them.
 import { api, html, raw, badge, btn, link, lbtn, card, table, fit, plural, num, list, pager, pageOf } from './lib.js';
 import { taskScreen } from './task.js';
+import { defaultsCard, rightsizingCard } from './rightsizing.js';
 
 const listScreen = {
   title: 'Clusters', tab: 'clusters', poll: true,
@@ -11,17 +12,19 @@ const listScreen = {
     const per = fit(372);
     const shown = pageOf(ctx, 'cl', rows, per).map((c) => {
       const tag = ctx.mark('cluster', c.key);
-      return { _cls: tag ? 'is-new' : '', name: html`<a class="rowlink" href="#/cluster/${c.key}">${c.name}</a> ${tag ? badge('ok', tag) : ''}`, dc: c.dc, hosts: c.hosts, vms: num(c.vms), vsan: c.vsan, ver: c.version, act: lbtn('Open', '/cluster/' + c.key) };
+      const rs = html`${c.followRightsizing ? 'Defaults' : c.roleVMs ? 'Its own' : 'None'}${c.roleVMs ? html`<span class="m-small"> · ${plural(c.roleVMs, 'VM')}</span>` : ''}`;
+      return { _cls: tag ? 'is-new' : '', name: html`<a class="rowlink" href="#/cluster/${c.key}">${c.name}</a> ${tag ? badge('ok', tag) : ''}`, dc: c.dc, hosts: c.hosts, vms: num(c.vms), rs, ver: html`${c.version}<div class="m-small">${c.vsan}</div>`, act: lbtn('Open', '/cluster/' + c.key) };
     });
     const dcs = d.datacenters;
     const listCard = card('', html`<div class="m-row" style="margin-bottom:10px"><input class="lat-input" style="max-width:260px" id="f-q" data-f="q" value="${F.q || ''}" placeholder="Find a cluster by name" aria-label="Find a cluster by name">
         ${dcs.length > 1 ? html`<label for="f-dc" class="m-small">Datacenter</label><select class="lat-select" style="max-width:160px" id="f-dc" data-f="dc">${[['all', 'All of them'], ...dcs.map((x) => [x, x])].map(([v, t]) => html`<option value="${v}" ${dc === v ? raw('selected') : ''}>${t}</option>`)}</select>` : ''}
         <span class="m-small">${rows.length === d.rows.length ? plural(rows.length, 'cluster') : `${rows.length} of ${plural(d.rows.length, 'cluster')}`}</span></div>
-      ${rows.length ? html`${table([{ h: 'Cluster', k: 'name' }, { h: 'Datacenter', k: 'dc' }, { h: 'Hosts', k: 'hosts', cls: 'num' }, { h: 'VMs', k: 'vms', cls: 'num' }, { h: 'vSAN type', k: 'vsan' }, { h: 'Version', k: 'ver' }, { h: '', k: 'act', cls: 'act dup' }], shown)}${pager(ctx, 'cl', rows.length, per)}`
+      ${rows.length ? html`${table([{ h: 'Cluster', k: 'name' }, { h: 'Datacenter', k: 'dc' }, { h: 'Hosts', k: 'hosts', cls: 'num' }, { h: 'VMs', k: 'vms', cls: 'num' }, { h: 'Rightsizing', k: 'rs' }, { h: 'Version', k: 'ver' }, { h: '', k: 'act', cls: 'act dup' }], shown)}${pager(ctx, 'cl', rows.length, per)}`
         : html`<div class="m-empty"><h3>${q ? `No cluster is called "${F.q}"` : 'No cluster is in that datacenter'}</h3><p>Check the spelling, or clear the box to see them all.</p></div>`}`);
     return html`<div class="m-page"><div class="m-head"><div><h1>Clusters and hosts</h1><p class="sub">${plural(d.rows.length, 'cluster')}, ${plural(d.hosts, 'host')} and ${plural(d.vms, 'VM')} in ${plural(dcs.length, 'datacenter')}. Open a cluster to see its hosts, or to add and remove hosts.</p></div>
       <div class="acts">${lbtn('Add a cluster', '/clusters/add', 'lat-btn--primary')}</div></div>
-      ${listCard}${card('Host names', html`<p class="m-lead">Names are made under <b>${d.domain}</b>, for example <code>esx01.cluster-01.dc-01.${d.domain}</code>.</p><p class="m-small" style="margin-top:6px">Changing the domain renames hosts and VM guest host names. Their ids stay the same, so a tool sees the same objects with new names.</p><div class="m-row" style="margin-top:10px">${lbtn('Change the DNS domain', '/clusters/domain')}</div>`)}<p class="m-small">Starting a new test at a different size? ${link('Replace everything with a new environment', '/clusters/build')}. That removes every cluster listed above and builds new ones.</p></div>`;
+      <div class="m-grid m-g21 rs-clusters"><div class="m-stack">${listCard}${card('Host names', html`<p class="m-lead">Names are made under <b>${d.domain}</b>, for example <code>esx01.cluster-01.dc-01.${d.domain}</code>.</p><p class="m-small" style="margin-top:6px">Changing the domain renames hosts and VM guest host names. Their ids stay the same, so a tool sees the same objects with new names.</p><div class="m-row" style="margin-top:10px">${lbtn('Change the DNS domain', '/clusters/domain')}</div>`)}
+      <p class="m-small">Starting a new test at a different size? ${link('Replace everything with a new environment', '/clusters/build')}. That removes every cluster listed above and builds new ones.</p></div><div class="m-stack">${defaultsCard(ctx, d)}</div></div></div>`;
   },
   input(ctx, el) { if (el.dataset.f) { ctx.F[el.dataset.f] = el.value; ctx.page.cl = 0; ctx.rerender(); } },
 };
@@ -41,9 +44,10 @@ function detailScreen(key) {
       return html`<div class="m-page"><div class="m-crumb">${link('Clusters', '/clusters')} ${raw('&rsaquo;')} ${c.name}</div>
         <div class="m-head"><div><h1>${c.name} ${ctx.mark('cluster', c.key) ? badge('ok', ctx.mark('cluster', c.key)) : ''}</h1><p class="sub">In ${c.dc}. ${c.vsan}. ${plural(n, 'host')} and ${plural(c.vms, 'VM')}. ${c.version}.</p></div>
           <div class="acts">${c.canShrink ? lbtn('Remove hosts', `/cluster/${c.key}/remove-hosts`) : ''}${c.canGrow ? lbtn('Add hosts', `/cluster/${c.key}/add-hosts`, 'lat-btn--primary') : ''}</div></div>
-        <div class="m-grid m-g21">${card('Hosts', html`${table([{ h: 'Host', k: 'n' }, { h: 'Version', k: 'v' }, { h: 'VMs', k: 'vms', cls: 'num' }, { h: 'Disks', k: 'd' }, { h: 'State', k: 'st' }], rows)}
+        <div class="m-grid m-g21"><div class="m-stack">${card('Hosts', html`${table([{ h: 'Host', k: 'n' }, { h: 'Version', k: 'v' }, { h: 'VMs', k: 'vms', cls: 'num' }, { h: 'Disks', k: 'd' }, { h: 'State', k: 'st' }], rows)}
             ${tail ? html`<div class="m-pager"><span>Showing hosts ${from + 1} to ${n} of ${n}, so that every new one is in view.</span>${btn('Show from the first host', 'hostsTop')}</div>` : pager(ctx, 'h-' + c.key, n, per)}
             ${c.canShrink ? '' : html`<p class="m-small" style="margin-top:8px">This cluster has ${plural(n, 'host')}, the fewest vSAN allows, so none can be removed.</p>`}`, plural(n, 'host'))}
+          ${rightsizingCard(ctx, c)}</div>
           <div class="m-stack">${card('Storage this cluster uses', html`<ul class="m-list"><li><div class="grow"><div class="t">Its own ${c.vsan} datastore</div><div class="d">${own}</div></div></li>
               ${c.storage.map((s) => html`<li><div class="grow"><div class="t">${link(s.name, '/storage/' + s.id)}</div><div class="d">${s.detail}</div></div></li>`)}</ul>
               <div class="m-row" style="margin-top:8px">${lbtn('Add an iSCSI datastore', '/storage/add-iscsi?cluster=' + encodeURIComponent(c.key))}${lbtn('Add an NFS datastore', '/storage/add-nfs?cluster=' + encodeURIComponent(c.key))}</div>`)}
@@ -81,10 +85,11 @@ export default {
       if (p[1] === 'add') return taskScreen('add-cluster', q, 'clusters', 'Add a cluster');
       if (p[1] === 'domain') return taskScreen('domain', q, 'clusters', 'DNS domain');
       if (p[1] === 'build') return taskScreen('replace-everything', q, 'clusters', 'Replace everything');
+      if (p[1] === 'rightsizing') return taskScreen('rightsizing', { ...q, cluster: '' }, 'clusters', 'Rightsizing defaults');
       return listScreen;
     }
     const key = `${p[1]}/${p[2]}`;
-    if (['add-hosts', 'remove-hosts', 'hardware'].includes(p[3])) return taskScreen(p[3], { ...q, cluster: key }, 'clusters', 'Clusters');
+    if (['add-hosts', 'remove-hosts', 'hardware', 'rightsizing'].includes(p[3])) return taskScreen(p[3], { ...q, cluster: key }, 'clusters', 'Clusters');
     return detailScreen(key);
   },
 };

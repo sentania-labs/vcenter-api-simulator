@@ -124,7 +124,7 @@ test('Home says what is running, who is connected and what needs attention', () 
 
 test('Clusters lists, finds and marks what is new', () => {
   const rows = Array.from({ length: 30 }, (_, i) => ({ key: `dc-01/cluster-${String(i + 1).padStart(2, '0')}`, name: `cluster-${String(i + 1).padStart(2, '0')}`, dc: 'dc-01', hosts: 4, vms: 32, vsan: 'vSAN ESA', version: 'ESX 9.1.1' }));
-  const d = { rows, datacenters: ['dc-01'], hosts: 120, vms: 960 };
+  const d = { rows, datacenters: ['dc-01'], hosts: 120, vms: 960, rightsizingAge: { min: 20, max: 120 } };
   const ctx = { ...ctxOf(homeView), mark: (type, id) => (id === 'dc-01/cluster-30' ? 'New' : '') };
   ctx.page.cl = 1e6;
   const out = clusters.screen(['clusters'], {}).render(ctx, d);
@@ -402,4 +402,193 @@ test('an unknown tool address is not replaced with the console address', () => {
   const req = text(requests.screen(['requests'], {}).render(ctxOf(unknown), d));
   assert.match(req, /cannot tell which address your tool should use/);
   assert.doesNotMatch(req, /Point a tool at/);
+});
+
+const { changeRightsizing, readRightsizing, rightsizingFields } = await import('./rightsizing.js');
+const defaultShares = { idle: 15, poweredOff: 5, oversized: 20, undersized: 10, oldSnapshots: 10, min: 20, max: 120 };
+const rightsizingKey = 'dc-01/cluster-01';
+const roleVMs = [
+  { number: 1, name: 'cluster-01-vm-001', role: 'idle' },
+  { number: 9, name: 'cluster-01-vm-009', role: 'normal' },
+];
+const rightsizingOptions = { defaults: defaultShares, name: 'cluster-01', vms: roleVMs, pins: [], counts: { idle: 1, normal: 1 } };
+
+test('Rightsizing validates each share and both snapshot ages as they are typed', () => {
+  for (const [key, value, message] of [
+    ['idle', '', /whole number/],
+    ['idle', '-2', /below 0%/],
+    ['poweredOff', '1.5', /whole percent/],
+    ['oversized', '1,5', /whole percent/],
+    ['undersized', 'ten', /whole number/],
+    ['oldSnapshots', '101', /At most 100%/],
+    ['min', '', /Type a number of days/],
+    ['min', '0', /From 1 to 3,650/],
+    ['max', '3651', /From 1 to 3,650/],
+    ['max', '30.5', /Whole days only/],
+    ['min', '121', /youngest is older/],
+  ]) {
+    const F = { ...defaultShares, [key]: value };
+    assert.match(readRightsizing(F, rightsizingOptions).errors[key], message, key);
+    const out = String(rightsizingFields(F, { ...rightsizingOptions, following: 1, vmCount: 2 }, null));
+    assert.match(out, new RegExp(`aria-invalid="true" aria-describedby="e-${key}"`));
+    assert.match(text(out), message);
+  }
+  const withTotal = (idle) => readRightsizing({ ...defaultShares, idle }, rightsizingOptions);
+  assert.deepEqual(withTotal(' 55 ').errors, {});
+  assert.equal(withTotal('55').sum, 100);
+  assert.match(withTotal('56').errors.total, /add up to 101%.*take 1 off/);
+  assert.deepEqual(readRightsizing({ ...defaultShares, min: '1', max: '3650' }, rightsizingOptions).errors, {});
+});
+
+test('Rightsizing inheritance switches shares and age together and preserves draft pins', () => {
+  const F = { ...defaultShares, cluster: rightsizingKey, idle: '80', min: '6000', pins: { 9: 'oldSnapshot' } };
+  assert.match(readRightsizing(F, rightsizingOptions).errors.total, /125%/);
+  changeRightsizing(F, rightsizingOptions, 'rsFollow');
+  const inherited = readRightsizing(F, rightsizingOptions);
+  assert.deepEqual(inherited.age, { min: 20, max: 120 });
+  assert.equal(inherited.shares.idle, 15);
+  assert.deepEqual(inherited.errors, {});
+  assert.deepEqual(F.pins, { 9: 'oldSnapshot' });
+  const out = String(rightsizingFields(F, rightsizingOptions, { extra: { counts: { idle: 1, oldSnapshot: 1 } } }));
+  assert.match(out, /role="switch" aria-checked="true"/);
+  assert.doesNotMatch(out, /id="f-(idle|min)"/);
+  assert.match(text(out), /From the defaults: dated 20 to 120 days/);
+  assert.match(text(out), /Old snapshots .*1 of 2/);
+  assert.match(text(out), /cluster-01-vm-009 Old snapshot No role/);
+  changeRightsizing(F, rightsizingOptions, 'rsFollow');
+  assert.match(String(rightsizingFields(F, rightsizingOptions, null)), /id="f-idle"[^>]*value="80"/);
+});
+
+test('Rightsizing pins can target listed VMs and one valid role, with removal and stale-pin validation', () => {
+  const F = { ...defaultShares, cluster: rightsizingKey, pins: { 1: 'idle' }, _pinRole: 'normal' };
+  changeRightsizing(F, rightsizingOptions, 'rsPin', 1);
+  changeRightsizing(F, rightsizingOptions, 'rsPin', 2);
+  assert.deepEqual(F.pins, { 1: 'idle' });
+  changeRightsizing({ ...F, _pinRole: 'made-up' }, rightsizingOptions, 'rsPin', 9);
+  assert.deepEqual(F.pins, { 1: 'idle' });
+  changeRightsizing(F, rightsizingOptions, 'rsPin', 9);
+  assert.deepEqual(F.pins, { 1: 'idle', 9: 'normal' });
+  assert.match(text(rightsizingFields(F, rightsizingOptions, null)), /Every VM in this cluster is pinned/);
+  changeRightsizing(F, rightsizingOptions, 'rsUnpin', 1);
+  assert.deepEqual(F.pins, { 9: 'normal' });
+  const stale = { ...rightsizingOptions, vms: roleVMs.slice(0, 1), pins: [{ ...roleVMs[1], role: '' }] };
+  assert.match(readRightsizing(F, stale).errors.pins, /cluster-01-vm-009 no longer exists/);
+  changeRightsizing(F, stale, 'rsUnpin', 9);
+  assert.deepEqual(readRightsizing(F, stale).errors, {});
+});
+
+test('Rightsizing reads actual counts, source and pins and shows the empty state', () => {
+  const base = { key: rightsizingKey, name: 'cluster-01', dc: 'dc-01', hosts: [], vms: 2, storage: [], vsan: 'vSAN ESA', version: 'ESX 9.1.1' };
+  const page = clusters.screen(['cluster', 'dc-01', 'cluster-01'], {});
+  const emptyRoles = { follow: true, age: { min: 20, max: 120 }, counts: { normal: 2 }, pins: [] };
+  const empty = text(page.render(ctxOf(homeView), { ...base, rightsizing: emptyRoles }));
+  assert.match(empty, /Follows the defaults.*No VM here has a rightsizing role/);
+  const own = text(page.render(ctxOf(homeView), { ...base, rightsizing: { ...emptyRoles, follow: false, shares: { oldSnapshots: 100 }, counts: { oldSnapshot: 2 }, pins: [{ ...roleVMs[0], role: 'oldSnapshot', pin: 'oldSnapshot' }] } }));
+  assert.match(own, /Its own shares.*Old snapshots 100% 2/);
+  assert.match(own, /dated 20 to 120 days back.*cluster-01-vm-001 old snapshot/);
+  assert.match(own, /Activity skips this cluster/);
+});
+
+test('Activity explains why power and backups skip fully assigned clusters', () => {
+  const rows = [actRow('power', 'VMs powered off and on'), actRow('backups', 'Nightly backups')];
+  const clustersWithRoles = activityView.clusters.map((c, i) => ({ ...c, roleVMs: i === 0 ? c.vms : 5 }));
+  const scoped = { ...activityView, scope: clustersWithRoles[0].key, rows, clusters: clustersWithRoles };
+  const s = activity.screen(['activity'], {});
+  const one = String(s.render(ctxOf(homeView), scoped));
+  assert.match(text(one), /Nothing in cluster-01 can be powered off: all 201 of its VMs have a rightsizing role/);
+  assert.match(text(one), /Nothing in cluster-01 can be backed up: all 201 of its VMs have a rightsizing role/);
+  assert.match(one, /href="#\/cluster\/dc-01\/cluster-01\/rightsizing"/);
+  assert.match(text(s.render(ctxOf(homeView), { ...scoped, scope: '' })), /nothing to power off.*Elsewhere it carries on/);
+  assert.doesNotMatch(text(s.render(ctxOf(homeView), { ...scoped, scope: clustersWithRoles[1].key })), /can be backed up/);
+});
+
+test('Rightsizing saves through the task endpoint immediately or at the chosen time', async () => {
+  const sent = [], realFetch = globalThis.fetch, realDocument = globalThis.document;
+  const values = { ...defaultShares, cluster: rightsizingKey, idle: ' 18 ', pins: { 9: 'normal' }, _pinVM: 1 };
+  const form = { kind: 'rightsizing', options: rightsizingOptions, crumbs: [['Clusters', '/clusters'], ['cluster-01', '/cluster/' + rightsizingKey]] };
+  const screen = taskScreen('rightsizing', { cluster: rightsizingKey }, 'clusters', 'Rightsizing');
+  const ctx = { ...ctxOf(homeView, { ...values }), data: { form, plan: {} }, go() {}, rerender() {} };
+  const at = '2026-12-14T21:30:00.000Z';
+  try {
+    let focused = false;
+    globalThis.document = { querySelector: () => ({ focus() { focused = true; } }) };
+    globalThis.fetch = async (url, opts) => {
+      sent.push({ url, body: JSON.parse(opts.body) });
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ dest: '/cluster/' + rightsizingKey }) };
+    };
+    ctx.F.idle = '18.5';
+    await screen.actions.taskGo(ctx);
+    assert.equal(focused, true);
+    assert.equal(sent.length, 0);
+    ctx.F.idle = values.idle;
+    ctx.F.when = 'now';
+    await screen.actions.taskGo(ctx);
+    assert.equal(sent[0].url, '/api/task/rightsizing');
+    assert.equal(sent[0].body.params.idle, '18');
+    assert.deepEqual(sent[0].body.params.pins, { 9: 'normal' });
+    assert.equal(sent[0].body.params._pinVM, undefined);
+    assert.equal(sent[0].body.at, undefined);
+    ctx.F.when = 'later';
+    ctx.F.at = at;
+    await screen.actions.taskGo(ctx);
+    assert.equal(sent[1].body.at, at);
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.document = realDocument;
+  }
+});
+
+test('Rightsizing labels actual role counts and explains pins in the panel and editor', () => {
+  const pins = roleVMs.map((vm, i) => ({ ...vm, pin: i === 0 ? 'idle' : 'normal' }));
+  const counts = { idle: 1, normal: 1 };
+  const cluster = {
+    key: rightsizingKey, name: 'cluster-01', dc: 'dc-01', hosts: [], vms: 2, storage: [],
+    vsan: 'vSAN ESA', version: 'ESX 9.1.1',
+    rightsizing: { follow: false, shares: {}, age: { min: 20, max: 120 }, counts, pins },
+  };
+  const screen = clusters.screen(['cluster', 'dc-01', 'cluster-01'], {});
+  const panel = text(screen.render(ctxOf(homeView), cluster));
+  assert.match(panel, /Share of VMs VMs with this role Idle 0% 1/);
+  assert.match(panel, /Counts include 2 pinned VMs\./);
+
+  const draft = { ...defaultShares, cluster: rightsizingKey, pins: { 1: 'idle', 9: 'normal' } };
+  const plan = { extra: { counts } };
+  const editor = text(rightsizingFields(draft, rightsizingOptions, plan));
+  assert.match(editor, /Share of VMs VMs with this role/);
+  assert.match(editor, /Counts include 2 pinned VMs\./);
+  const unpinned = text(rightsizingFields({ ...draft, pins: {} }, rightsizingOptions, plan));
+  assert.doesNotMatch(unpinned, /Counts include/);
+  const defaults = text(rightsizingFields(defaultShares, { ...rightsizingOptions, following: 1, vmCount: 2 }, plan));
+  assert.match(defaults, /Share of VMs VMs with this role/);
+  assert.doesNotMatch(defaults, /VMs it gives/);
+});
+
+test('Rightsizing shows server validation beside its fields and clears it on related edits', async () => {
+  const realFetch = globalThis.fetch, realDocument = globalThis.document;
+  const options = { ...rightsizingOptions, following: 1, vmCount: 2 };
+  const form = { title: 'Rightsizing defaults', options, crumbs: [['Clusters', '/clusters']] };
+  const screen = taskScreen('rightsizing', {}, 'clusters', form.title);
+  const ctx = { ...ctxOf(homeView, { ...defaultShares }), data: { form, plan: { sum: [{ t: 'This preview is stale.' }] } }, rerender() {} };
+  const render = () => String(screen.render(ctx, ctx.data));
+  try {
+    globalThis.document = { querySelector: () => ({ scrollIntoView() {} }) };
+    globalThis.fetch = async () => ({
+      ok: true, status: 200, headers: { get: () => 'application/json' },
+      json: async () => ({ errors: { total: 'Server total error.', min: 'Server age error.' } }),
+    });
+    await screen.actions.taskGo(ctx);
+    assert.match(render(), /id="e-total" role="alert">Server total error\./);
+    assert.match(render(), /id="e-min" role="alert">Server age error\./);
+    assert.match(render(), /Fix what is marked in red/);
+    assert.doesNotMatch(render(), /This preview is stale/);
+
+    screen.input(ctx, { dataset: { f: 'idle' }, value: '12' });
+    assert.doesNotMatch(render(), /Server total error/);
+    assert.match(render(), /Server age error/);
+    screen.input(ctx, { dataset: { f: 'max' }, value: '140' });
+    assert.doesNotMatch(render(), /Server age error/);
+  } finally {
+    globalThis.fetch = realFetch;
+    globalThis.document = realDocument;
+  }
 });

@@ -812,7 +812,7 @@ func (e *Engine) Reconcile(w World) {
 	e.State.Maint = maint
 	var off []OffVM
 	for _, o := range e.State.Off {
-		if known[o.Cluster] {
+		if known[o.Cluster] && !vmHasRole(w, o.Cluster, o.VM) {
 			off = append(off, o)
 		}
 	}
@@ -822,6 +822,11 @@ func (e *Engine) Reconcile(w World) {
 			delete(e.Settings.Clusters, key)
 		}
 	}
+}
+
+func vmHasRole(w World, cluster, vm string) bool {
+	roles, ok := w.(interface{ VMHasRole(string, string) bool })
+	return ok && roles.VMHasRole(cluster, vm)
 }
 
 func (e *Engine) add(t int64, en Entry) {

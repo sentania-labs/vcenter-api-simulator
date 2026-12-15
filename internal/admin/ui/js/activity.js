@@ -1,7 +1,7 @@
 // Activity: the environment changes by itself. One dial for each thing that
 // happens, for the whole vCenter or for one cluster; what has happened; and
 // one button that stops or starts all of it.
-import { api, html, raw, badge, btn, link, lbtn, card, plural, num, rich, timeText, dateText } from './lib.js';
+import { api, html, raw, badge, btn, link, lbtn, card, plural, num, rich, timeText, dateText, list } from './lib.js';
 
 const enc = encodeURIComponent;
 const UNITS = { minutes: 'minutes', hours: 'hours', days: 'days', perDay: 'a day', percent: '%' };
@@ -21,6 +21,17 @@ async function ask(ctx, path, body) {
   await ctx.reload();
 }
 
+function roleExclusion(d, key) {
+  if (key !== 'power' && key !== 'backups') return '';
+  const skipped = d.clusters.filter((c) => (!d.scope || c.key === d.scope) && c.vms && c.roleVMs === c.vms);
+  if (!skipped.length) return '';
+  const c = skipped[0], power = key === 'power', action = power ? 'power off' : 'back up', verb = power ? 'powers off' : 'backs up';
+  const text = d.scope
+    ? `Nothing in ${c.label} can be ${power ? 'powered off' : 'backed up'}: ${c.vms === 1 ? 'its VM has' : `all ${num(c.vms)} of its VMs have`} a rightsizing role, and Activity never ${verb} a VM with a role, so the role lasts.`
+    : `${list(skipped.map((cluster) => cluster.label))}: nothing to ${action}. Every VM there has a rightsizing role, and Activity never ${verb} a VM with a role.${d.clusters.some((cluster) => cluster.vms > (cluster.roleVMs || 0)) ? ' Elsewhere it carries on.' : ''}`;
+  return html`<p class="a-note"><span>${text}</span>${skipped.length === 1 ? lbtn('Change its rightsizing', '/cluster/' + c.key + '/rightsizing') : ''}</p>`;
+}
+
 function dialRow(d, r) {
   const i = Math.max(0, r.levels.findIndex((l) => l.v === r.level));
   const follows = r.follows;
@@ -31,6 +42,7 @@ function dialRow(d, r) {
     <p class="a-text" id="t-${r.key}">${r.text}</p>
     <p class="m-small">${r.what}</p>
     ${r.note ? html`<p class="a-note">${rich(r.note)} ${r.held ? btn('Switch it on again', 'actResume', '', { b: r.key }) : ''}</p>` : ''}
+    ${roleExclusion(d, r.key)}
     <div class="a-dial-c">
       <input type="range" class="a-range" id="r-${r.key}" min="0" max="${r.levels.length - 1}" step="1" value="${i}" data-dial="${r.key}" aria-label="${r.name}: slower to busier" aria-valuetext="${label}" list="ticks-${r.key}">
       <datalist id="ticks-${r.key}">${r.levels.map((l, n) => html`<option value="${n}" label="${l.label}"></option>`)}</datalist>

@@ -304,6 +304,11 @@ func taskRoute(kind string, raw json.RawMessage) string {
 		return "/clusters/build"
 	case "add-hosts", "remove-hosts", "hardware":
 		return "/cluster/" + p.Cluster + "/" + kind
+	case "rightsizing":
+		if p.Cluster != "" {
+			return "/cluster/" + p.Cluster + "/rightsizing"
+		}
+		return "/clusters/rightsizing"
 	case "cluster-versions":
 		return "/versions/cluster/" + p.Cluster
 	case "vcenter-version":

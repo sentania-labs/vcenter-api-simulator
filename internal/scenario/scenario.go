@@ -242,6 +242,12 @@ func (r *Rightsizing) Share(role string) int {
 	return 0
 }
 
+// HasShares reports whether the shares assign any roles. An empty group can
+// override nonzero defaults or set an age for pinned snapshots.
+func (r *Rightsizing) HasShares() bool {
+	return r != nil && (r.Idle > 0 || r.PoweredOff > 0 || r.Oversized > 0 || r.Undersized > 0 || r.OldSnapshots > 0)
+}
+
 // SnapshotAge is the range of old-snapshot ages in days, with its default.
 func (r *Rightsizing) SnapshotAge() Range {
 	if r == nil || r.SnapshotAgeDays == nil {
@@ -250,7 +256,8 @@ func (r *Rightsizing) SnapshotAge() Range {
 	return *r.SnapshotAgeDays
 }
 
-func (r *Rightsizing) check(where string) error {
+// Validate checks the shares and age range for a scenario location.
+func (r *Rightsizing) Validate(where string) error {
 	if r == nil {
 		return nil
 	}
@@ -891,7 +898,7 @@ func (c ClusterSpec) check(where string) error {
 	case c.VMs.DisksPerVM < 1:
 		return fmt.Errorf("scenario: %s: vms.disksPerVM must be at least 1", where)
 	}
-	return c.VMs.Rightsizing.check(where)
+	return c.VMs.Rightsizing.Validate(where)
 }
 
 // merge overlays the non-zero fields of over onto base.

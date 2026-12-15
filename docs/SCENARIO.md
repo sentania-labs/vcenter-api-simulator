@@ -236,6 +236,23 @@ such as VCF Operations look for: reclamation (idle VMs, powered-off VMs, old
 snapshots) and rightsizing (oversized and undersized VMs). The shares are
 percentages, a VM has one role, and the shares add up to at most 100.
 
+In the console, open **Clusters** to change **Rightsizing defaults**, or open a
+cluster and choose **Change rightsizing**. **Follow the defaults** inherits the
+shares and snapshot age together. Turning it off creates that cluster's own
+group of settings. Pins always belong to the cluster, and the console offers
+only VMs that currently exist. The form previews the actual role counts before
+you save. Apply right away or schedule the change for later today.
+
+The console writes `defaults.vms.rightsizing`,
+`clusters[].vms.rightsizing` and `clusters[].vmRoles` to the saved scenario
+in `console.json`. The same fields and validation rules apply when loading a
+scenario file. Applied changes survive a restart. Changes to a cluster's
+rightsizing rebuild the simulated vCenter with the same VM identities, so
+connected tools sign in again. Defaults saved while every cluster uses its own
+shares take effect when a cluster starts following them. Activity skips power
+and backups for VMs with a role and explains when that leaves a cluster with
+no eligible VMs.
+
 | Role | Configured | What a tool sees |
 |---|---|---|
 | `idle` | 2 vCPU, 4 GiB | CPU usage well under 100 MHz, memory about 12% used, almost no disk or network I/O |
@@ -252,7 +269,8 @@ pin must name a VM number from 1 to the cluster's highest VM number; if the
 console removes hosts or lowers VMs per host so a pinned VM goes away, that pin
 is dropped and noted in the change record. The
 roles take consecutive slices of the hash in the order of the table, so changing
-one share can move VMs between that role and the ones below it. In a cluster that gives roles (`rightsizing`, or `vmRoles` while at least one pin matches a live VM), a VM without a role
+one share can move VMs between that role and the ones below it. In a cluster
+with a positive rightsizing share or a pin on a live VM, a VM without a role
 carries a load its size fits: CPU about 50% on average and up to 80% at the day's
 peak, memory 74 to 88% used. If Activity removes the only pinned VM in a cluster
 with no `rightsizing` shares, the other VMs keep the right-sized load until the

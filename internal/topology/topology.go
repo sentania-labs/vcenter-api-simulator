@@ -385,29 +385,13 @@ var snapshotNames = []string{"Before patching", "Before application upgrade", "P
 // assignRole gives a VM its role, size and old snapshot. A VM the cluster
 // pins keeps that role; the others are dealt from the cluster's shares by a
 // hash of the VM's identity, so a VM keeps its role across restarts.
-func assignRole(cl *Cluster, vm *VM, n int) {
+func assignRole(cl *Cluster, vm *VM) {
 	vm.CPUs, vm.MemoryMB = VMCPUs, VMMemoryMB
 	days := hashNumber(vm.Key, "created") % createdSpread
 	vm.Created = createdBefore.Add(-time.Duration(days)*24*time.Hour - time.Duration(hashNumber(vm.Key, "created-at")%36000)*time.Second)
 	rs := cl.Spec.VMs.Rightsizing
-	if pinned, ok := cl.VMRoles[n]; ok {
-		if pinned != scenario.RoleNormal {
-			vm.Role = pinned
-		}
-	} else if rs != nil {
-		// the hash places the VM on 0..9999; the roles take consecutive
-		// slices of that line in the fixed order of scenario.Roles
-		at := hashNumber(vm.Key, roleHashKind) % roleHashSpace
-		edge := uint64(0)
-		for _, role := range scenario.Roles {
-			edge += uint64(rs.Share(role)) * roleHashSpace / 100
-			if at < edge {
-				vm.Role = role
-				break
-			}
-		}
-	}
-	vm.RightSized = vm.Role == "" && (rs != nil || cl.hasPinnedVM)
+	vm.Role = RoleForVM(vm, rs, cl.VMRoles)
+	vm.RightSized = vm.Role == "" && (rs.HasShares() || cl.hasPinnedVM)
 	switch vm.Role {
 	case scenario.RoleOversized:
 		vm.CPUs, vm.MemoryMB = OversizedCPUs, OversizedMemoryMB
@@ -420,6 +404,29 @@ func assignRole(cl *Cluster, vm *VM, n int) {
 		vm.SetSnapshotBytes(vm.OldSnapshotBytes)
 		vm.SnapshotName = snapshotNames[hashNumber(vm.Key, snapshotHashKind+"-name")%uint64(len(snapshotNames))]
 	}
+}
+
+// RoleForVM deals a role from the given shares and pins using the VM's
+// existing identity. An empty role is the ordinary workload.
+func RoleForVM(vm *VM, rs *scenario.Rightsizing, pins map[int]string) string {
+	if pinned, ok := pins[vm.Index+1]; ok {
+		if pinned == scenario.RoleNormal {
+			return ""
+		}
+		return pinned
+	}
+	if rs != nil {
+		// The roles take consecutive slices of the hash in scenario.Roles order.
+		at := hashNumber(vm.Key, roleHashKind) % roleHashSpace
+		edge := uint64(0)
+		for _, role := range scenario.Roles {
+			edge += uint64(rs.Share(role)) * roleHashSpace / 100
+			if at < edge {
+				return role
+			}
+		}
+	}
+	return ""
 }
 
 func hashNumber(key, kind string) uint64 {
@@ -771,7 +778,7 @@ func generateVM(r *registry.Registry, cl *Cluster, n int) *VM {
 	vm.UUID = r.UUID("vm-smbios", vm.Serial)
 	vm.InstanceUUID = r.UUID("vm-instance", vm.Serial)
 	vm.NamespaceUUID = r.UUID("vm-namespace", vm.Serial)
-	assignRole(cl, vm, n)
+	assignRole(cl, vm)
 	// A VMDK path carries the VM name on a real vCenter too
 	// ("[ds] <namespace>/<vm>.vmdk"); the pack joins it to the VM through
 	// backing.fileName, never through the name, so this is the one

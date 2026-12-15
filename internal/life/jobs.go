@@ -541,7 +541,7 @@ func (e *Engine) reconcileJobs(w World) {
 	j.Crashes = crashes
 	var snapshots []Backup
 	for _, b := range j.Snapshots {
-		if hosts[b.Cluster] != nil {
+		if hosts[b.Cluster] != nil && !vmHasRole(w, b.Cluster, b.VM) {
 			snapshots = append(snapshots, b)
 		}
 	}
