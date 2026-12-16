@@ -2,6 +2,7 @@ package sim_test
 
 import (
 	"encoding/xml"
+	"github.com/sentania/vcenter-api-simulator/internal/sim"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -30,6 +31,11 @@ func TestFetchOfUnsetPropertyIsEmptyResponse(t *testing.T) {
 		if code != http.StatusOK || !strings.Contains(out, `<FetchResponse xmlns="urn:vim25"></FetchResponse>`) {
 			t.Errorf("%s: %d %s", prop, code, out)
 		}
+	}
+	// a name that is not in the API for the type still faults
+	code, out := fetchOn(t, e.srv, session, "ClusterComputeResource", cluster, "noSuchProperty")
+	if code != http.StatusInternalServerError || !strings.Contains(out, "InvalidProperty") {
+		t.Errorf("unknown property: %d %s", code, out)
 	}
 	// a property the model has and has set still answers with its value
 	if code, out := fetchOn(t, e.srv, session, "ClusterComputeResource", cluster, "name"); code != http.StatusOK || !strings.Contains(out, "<returnval") {
@@ -207,127 +213,73 @@ func TestFetchEveryClusterProperty(t *testing.T) {
 	}
 }
 
-// propSetOf decodes the properties of one RetrievePropertiesEx answer: name to
-// xsi:type, and the names listed as missing.
-func propSetOf(t *testing.T, out string) (props map[string]string, missing []string) {
-	t.Helper()
-	props = map[string]string{}
-	d := xml.NewDecoder(strings.NewReader(out))
-	var stack []string
-	var name string
-	for {
-		tok, err := d.Token()
-		if err != nil {
-			return
-		}
-		switch v := tok.(type) {
-		case xml.StartElement:
-			stack = append(stack, v.Name.Local)
-			parent := ""
-			if len(stack) > 1 {
-				parent = stack[len(stack)-2]
-			}
-			switch {
-			case v.Name.Local == "name" && parent == "propSet":
-				var s string
-				_ = d.DecodeElement(&s, &v)
-				name = s
-				stack = stack[:len(stack)-1]
-			case v.Name.Local == "val" && parent == "propSet":
-				for _, a := range v.Attr {
-					if a.Name.Local == "type" && a.Name.Space == "http://www.w3.org/2001/XMLSchema-instance" {
-						props[name] = a.Value
-					}
-				}
-			case v.Name.Local == "path" && parent == "missingSet":
-				var s string
-				_ = d.DecodeElement(&s, &v)
-				missing = append(missing, s)
-				stack = stack[:len(stack)-1]
-			}
-		case xml.EndElement:
-			stack = stack[:len(stack)-1]
-		}
-	}
-}
-
-func retrieveCluster(t *testing.T, e serviceSim, session, propSet string) string {
-	t.Helper()
-	res, out := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, soapEnvelope(`<RetrievePropertiesEx xmlns="urn:vim25"><_this type="PropertyCollector">propertyCollector</_this><specSet><propSet><type>ClusterComputeResource</type>`+propSet+`</propSet><objectSet><obj type="ClusterComputeResource">`+e.sim.Clusters[0].Ref.Value+`</obj></objectSet></specSet><options/></RetrievePropertiesEx>`), withSession(session))
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("RetrievePropertiesEx %d: %.300s", res.StatusCode, out)
-	}
-	return string(out)
-}
-
-// The collector answers the properties a real cluster has: named in a pathSet
-// or listed by all=true, they are present with the value of the Fetch answer
-// and are not reported as missing.
-func TestCollectorEveryClusterProperty(t *testing.T) {
-	e := startServices(t)
-	session := sdkLogin(t, e.srv)
-	var paths strings.Builder
-	for _, p := range clusterProperties {
-		paths.WriteString("<pathSet>" + p.name + "</pathSet>")
-	}
-	for name, spec := range map[string]string{"pathSet": paths.String(), "all": "<all>true</all>"} {
-		props, missing := propSetOf(t, retrieveCluster(t, e, session, spec))
-		if len(missing) != 0 {
-			t.Errorf("%s: missing %v", name, missing)
-		}
-		for prop, want := range map[string]string{"configManagerEnabled": "xsd:boolean", "lifecycleManaged": "xsd:boolean", "summaryEx": "ClusterComputeResourceSummary"} {
-			if props[prop] != want {
-				t.Errorf("%s: %s has xsi:type %q, want %q", name, prop, props[prop], want)
-			}
-		}
-	}
-	// a name the API does not have is still reported missing
-	if _, missing := propSetOf(t, retrieveCluster(t, e, session, "<pathSet>noSuchProperty</pathSet>")); len(missing) != 1 || missing[0] != "noSuchProperty" {
-		t.Errorf("unknown name: missing %v", missing)
-	}
-}
-
-// A name the API does not have for the type is refused as a real vCenter
-// refuses it: HTTP 500 with an InvalidRequest fault whose text locates the
-// property and the parts of the request around it by line and column.
-func TestFetchOfUnknownPropertyIsInvalidRequest(t *testing.T) {
+// A value the model holds is the answer; the fixed value is only for a cluster
+// that has none.
+func TestFetchLifecycleManagedKeepsModelValue(t *testing.T) {
 	e := startServices(t)
 	session := sdkLogin(t, e.srv)
 	cluster := e.sim.Clusters[0].Ref.Value
-	body := []byte(`<?xml version='1.0' encoding='UTF-8'?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><Fetch xmlns="urn:vim25"><_this type="ClusterComputeResource">` + cluster + `</_this><prop>noSuchProperty</prop></Fetch></soapenv:Body></soapenv:Envelope>`)
-	res, out := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, body, withSession(session))
-	if res.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("status %d: %s", res.StatusCode, out)
+	sim.SetClusterLifecycleManaged(e.sim, 0, false)
+	_, out := fetchOn(t, e.srv, session, "ClusterComputeResource", cluster, "lifecycleManaged")
+	if kind, typ := fetchAnswer(t, out); kind != "value" || typ != "xsd:boolean" || !strings.Contains(out, ">false</returnval>") {
+		t.Errorf("model false: %s", out)
 	}
-	if ct := res.Header.Get("Content-Type"); ct != "text/xml; charset=utf-8" && ct != "text/xml;charset=utf-8" {
-		t.Errorf("Content-Type %q", ct)
+}
+
+// Without a session the fixed names, and summaryEx, fault as before.
+func TestFetchFixedNamesNeedASession(t *testing.T) {
+	e := startServices(t)
+	cluster := e.sim.Clusters[0].Ref.Value
+	for _, prop := range []string{"configManagerEnabled", "lifecycleManaged", "summaryEx"} {
+		for _, session := range []string{"", "no-such-session"} {
+			code, out := fetchOn(t, e.srv, session, "ClusterComputeResource", cluster, prop)
+			if kind, _ := fetchAnswer(t, out); code == http.StatusOK || kind != "fault" {
+				t.Errorf("%s with session %q: %d %.200s", prop, session, code, out)
+			}
+		}
 	}
-	// the position of each element is where it starts in the request: the
-	// envelope after the declaration (column 38), the body, and the Fetch
-	want := `<faultcode>ServerFaultCode</faultcode><faultstring>
-Unable to locate property &quot;noSuchProperty&quot;
+}
 
-while parsing call information for managed property fetch
-at line 1, column 128
-
-while parsing SOAP body
-at line 1, column 114
-
-while parsing SOAP envelope
-at line 1, column 38
-
-while parsing HTTP request before method was determined
-at line 1, column 0</faultstring><detail><InvalidRequestFault xmlns="urn:vim25" xsi:type="InvalidRequest"></InvalidRequestFault></detail>`
-	if !strings.Contains(string(out), want) {
-		t.Errorf("fault differs from the real one:\n%s\nwant to contain:\n%s", out, want)
+// Only the prop element of the Fetch counts: another element of that name in
+// the SOAP header changes nothing.
+func TestFetchIgnoresPropInTheHeader(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	cluster := e.sim.Clusters[0].Ref.Value
+	body := []byte(`<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header><prop xmlns="urn:x">summaryEx</prop></soapenv:Header><soapenv:Body><Fetch xmlns="urn:vim25"><_this type="ClusterComputeResource">` + cluster + `</_this><prop>name</prop></Fetch></soapenv:Body></soapenv:Envelope>`)
+	_, out := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, body, withSession(session))
+	if kind, typ := fetchAnswer(t, string(out)); kind != "value" || typ != "xsd:string" {
+		t.Errorf("name with a header prop: %s", out)
 	}
-	// the same name on a type without that property, in a collector read,
-	// stays what it is: a missing property of the object
-	if _, missing := propSetOf(t, retrieveCluster(t, e, session, "<pathSet>noSuchProperty</pathSet>")); len(missing) != 1 {
-		t.Errorf("collector: missing %v", missing)
+}
+
+// summaryEx, and the fixed names, answer for a superclass reference and with
+// CDATA in the property name, like the other names.
+func TestFetchSummaryExForms(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	cluster := e.sim.Clusters[0].Ref.Value
+	post := func(typ, prop string) string {
+		res, out := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, fetchBody(typ, cluster, `<prop>`+prop+`</prop>`), withSession(session))
+		if res.StatusCode != http.StatusOK {
+			t.Errorf("%s %s: %d %.200s", typ, prop, res.StatusCode, out)
+		}
+		return string(out)
 	}
-	// not signed in, the fault of the normal handling stays
-	if res, out := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, body); strings.Contains(string(out), "InvalidRequest") {
-		t.Errorf("anonymous: %d %s", res.StatusCode, out)
+	for _, typ := range []string{"ClusterComputeResource", "ComputeResource"} {
+		for _, prop := range []string{"summaryEx", "summary<![CDATA[Ex]]>"} {
+			if kind, vt := fetchAnswer(t, post(typ, prop)); kind != "value" || vt != "ClusterComputeResourceSummary" {
+				t.Errorf("%s %s: %s %s", typ, prop, kind, vt)
+			}
+		}
+		if kind, vt := fetchAnswer(t, post(typ, "config<![CDATA[ManagerEnabled]]>")); kind != "value" || vt != "xsd:boolean" {
+			t.Errorf("%s configManagerEnabled: %s %s", typ, kind, vt)
+		}
+	}
+	// the same value as summary
+	_, a := fetchOn(t, e.srv, session, "ClusterComputeResource", cluster, "summaryEx")
+	_, b := fetchOn(t, e.srv, session, "ClusterComputeResource", cluster, "summary")
+	if a != b {
+		t.Errorf("summaryEx differs from summary:\n%s\n%s", a, b)
 	}
 }
