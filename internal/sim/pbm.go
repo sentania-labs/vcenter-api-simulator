@@ -56,13 +56,14 @@ type pbmAboutInfo struct {
 // pbmContent has its elements in the order of the PbmServiceInstanceContent
 // schema.
 type pbmContent struct {
-	Type                      string       `xml:"xsi:type,attr"`
+	Type                      string       `xml:"xsi:type,attr,omitempty"`
 	AboutInfo                 pbmAboutInfo `xml:"aboutInfo"`
 	SessionManager            pbmRef       `xml:"sessionManager"`
 	CapabilityMetadataManager pbmRef       `xml:"capabilityMetadataManager"`
 	ProfileManager            pbmRef       `xml:"profileManager"`
 	ComplianceManager         pbmRef       `xml:"complianceManager"`
 	PlacementSolver           pbmRef       `xml:"placementSolver"`
+	ReplicationManager        pbmRef       `xml:"replicationManager"`
 }
 
 type pbmFetchResponse struct {
@@ -100,12 +101,13 @@ func (h *handler) pbmContent() pbmContent {
 		about.InstanceUUID = h.sim.Topology.InstanceUUID
 	}
 	return pbmContent{
-		Type:                      "PbmServiceInstanceContent",
+		Type:                      "pbm:PbmServiceInstanceContent",
 		AboutInfo:                 about,
 		SessionManager:            pbmRef{"PbmSessionManager", "SessionManager"},
 		CapabilityMetadataManager: pbmRef{"PbmCapabilityMetadataManager", "CapabilityMetadataManager"},
 		ProfileManager:            pbmRef{"PbmProfileProfileManager", "ProfileManager"},
 		ComplianceManager:         pbmRef{"PbmComplianceManager", "complianceManager"},
 		PlacementSolver:           pbmRef{"PbmPlacementSolver", "placementSolver"},
+		ReplicationManager:        pbmRef{"PbmReplicationManager", "ReplicationManager"},
 	}
 }
