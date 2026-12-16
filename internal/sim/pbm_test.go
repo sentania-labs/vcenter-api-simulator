@@ -3,6 +3,7 @@ package sim_test
 import (
 	"encoding/xml"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/sentania/vcenter-api-simulator/internal/querylog"
@@ -28,7 +29,7 @@ func TestPbmFetchContent(t *testing.T) {
 			Response struct {
 				XMLName   xml.Name
 				Returnval struct {
-					Type     string `xml:"type,attr"`
+					Attrs    []xml.Attr `xml:",any,attr"`
 					Children []struct {
 						XMLName xml.Name
 						Type    string `xml:"type,attr"`
@@ -49,8 +50,25 @@ func TestPbmFetchContent(t *testing.T) {
 	if resp.XMLName.Space != "urn:pbm" {
 		t.Errorf("FetchResponse namespace %q, want urn:pbm", resp.XMLName.Space)
 	}
-	if resp.Returnval.Type != "PbmServiceInstanceContent" {
-		t.Errorf("returnval type %q, want PbmServiceInstanceContent", resp.Returnval.Type)
+	// a Java client reads the type from xsi:type: the xsi prefix must be
+	// bound to the XMLSchema-instance namespace (the decoder resolves it) and
+	// the value, unprefixed, resolves in the default namespace urn:pbm
+	var xsiType string
+	for _, a := range resp.Returnval.Attrs {
+		if a.Name.Local == "type" {
+			if a.Name.Space != "http://www.w3.org/2001/XMLSchema-instance" {
+				t.Errorf("returnval type attribute in namespace %q, want XMLSchema-instance", a.Name.Space)
+			}
+			xsiType = a.Value
+		}
+	}
+	if xsiType != "PbmServiceInstanceContent" {
+		t.Errorf("returnval xsi:type %q, want PbmServiceInstanceContent", xsiType)
+	}
+	for _, raw := range []string{`xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"`, `<FetchResponse xmlns="urn:pbm"><returnval xsi:type="PbmServiceInstanceContent">`} {
+		if !strings.Contains(string(out), raw) {
+			t.Errorf("raw answer lacks %s: %s", raw, out)
+		}
 	}
 	want := []struct{ name, typ, value string }{
 		{"aboutInfo", "", ""},
@@ -95,6 +113,9 @@ func TestPbmOtherRequestsUnanswered(t *testing.T) {
 		`<Fetch xmlns="urn:vim25"><_this type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop></Fetch>`,
 		`<PbmRetrieveServiceContent xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this></PbmRetrieveServiceContent>`,
 		`<Fetch xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop><prop>x</prop></Fetch>`,
+		`<Fetch xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this><prop xmlns="urn:vim25">content</prop></Fetch>`,
+		`<Fetch xmlns="urn:pbm"><_this xmlns:o="urn:other" o:type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop></Fetch>`,
+		`<Fetch xmlns="urn:pbm"><_this xmlns="urn:vim25" type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop></Fetch>`,
 	}
 	for _, op := range others {
 		res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, pbmEnvelope(op))

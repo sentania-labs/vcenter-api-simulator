@@ -21,8 +21,24 @@ const (
 
 type pbmFetchRequest struct {
 	XMLName xml.Name `xml:"urn:pbm Fetch"`
-	This    thisRef  `xml:"_this"`
-	Props   []string `xml:"prop"`
+	This    pbmThis  `xml:"urn:pbm _this"`
+	Props   []string `xml:"urn:pbm prop"`
+}
+
+// pbmThis keeps the attributes whole, so that only an unqualified type
+// attribute counts: a type in another namespace is not the one asked for.
+type pbmThis struct {
+	Attrs []xml.Attr `xml:",any,attr"`
+	Value string     `xml:",chardata"`
+}
+
+func (t pbmThis) typ() string {
+	for _, a := range t.Attrs {
+		if a.Name.Space == "" && a.Name.Local == "type" {
+			return a.Value
+		}
+	}
+	return ""
 }
 
 // pbmRef is a managed object reference element.
@@ -67,7 +83,7 @@ func (h *handler) servePbm(w http.ResponseWriter, r *http.Request) bool {
 	}
 	var req pbmFetchRequest
 	if err := decodeOperation(body, &req); err != nil ||
-		req.This.Type != "PbmServiceInstance" || strings.TrimSpace(req.This.Value) != "ServiceInstance" ||
+		req.This.typ() != "PbmServiceInstance" || strings.TrimSpace(req.This.Value) != "ServiceInstance" ||
 		len(req.Props) != 1 || strings.TrimSpace(req.Props[0]) != "content" {
 		rewind(r, body)
 		return false
