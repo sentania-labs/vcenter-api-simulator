@@ -1,0 +1,128 @@
+package sim_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sentania/vcenter-api-simulator/internal/sim"
+)
+
+type refusal struct {
+	Event          string   `json:"event"`
+	Path           string   `json:"path"`
+	Operation      string   `json:"operation"`
+	Reason         string   `json:"reason"`
+	ValueLength    int      `json:"valueLength"`
+	ValueQuoted    bool     `json:"valueQuoted"`
+	HeaderElements []string `json:"headerElements"`
+}
+
+func refusals(t *testing.T, out *bytes.Buffer) []refusal {
+	t.Helper()
+	var got []refusal
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var r refusal
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("not a JSON line: %v: %s", err, line)
+		}
+		got = append(got, r)
+	}
+	return got
+}
+
+func headerWith(inner string) []byte {
+	return []byte(`<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header>` +
+		inner + `</soapenv:Header><soapenv:Body>` + smsAbout + `</soapenv:Body></soapenv:Envelope>`)
+}
+
+// A refused storage call prints one stdout line that says why, without any
+// value from the request.
+func TestStorageAuthRefusedLine(t *testing.T) {
+	var out bytes.Buffer
+	defer sim.SetAuthDiagOutput(&out)()
+	e := startServices(t)
+	live := sdkLogin(t, e.srv)
+	const secret = "made-up-secret-value-1234"
+
+	res, body := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, soapEnvelope(`<AcquireCloneTicket xmlns="urn:vim25"><_this type="SessionManager">SessionManager</_this></AcquireCloneTicket>`), &http.Cookie{Name: "vmware_soap_session", Value: live})
+	m := regexp.MustCompile(`<returnval>([^<]+)</returnval>`).FindSubmatch(body)
+	if res.StatusCode != http.StatusOK || m == nil {
+		t.Fatalf("clone ticket %d: %s", res.StatusCode, body)
+	}
+	cookie := func(v string) string { return `<vcSessionCookie xmlns="urn:vim25">` + v + `</vcSessionCookie>` }
+	cases := []struct {
+		name, path string
+		body       []byte
+		want       refusal
+	}{
+		{"no header", "/sms/sdk", smsEnvelope("", smsAbout), refusal{Reason: "no-header", Operation: "QueryAboutInfo"}},
+		{"other element", "/sms/sdk", headerWith(`<other xmlns="urn:x">` + secret + `</other>`), refusal{Reason: "no-session-element", HeaderElements: []string{"other"}}},
+		{"empty", "/sms/sdk", headerWith(cookie("  ")), refusal{Reason: "empty-value", HeaderElements: []string{"vcSessionCookie"}}},
+		{"unknown", "/sms/sdk", headerWith(cookie(secret)), refusal{Reason: "unknown-session", ValueLength: len(secret), HeaderElements: []string{"vcSessionCookie"}}},
+		{"unknown quoted", "/sms/sdk", headerWith(cookie(`"` + secret + `"`)), refusal{Reason: "unknown-session", ValueLength: len(secret) + 2, ValueQuoted: true, HeaderElements: []string{"vcSessionCookie"}}},
+		{"clone ticket", "/sms/sdk", headerWith(cookie(string(m[1]))), refusal{Reason: "not-signed-in", ValueLength: len(m[1]), HeaderElements: []string{"vcSessionCookie"}}},
+		{"pbm", "/pbm", []byte(strings.Replace(string(headerWith(cookie(secret))), smsAbout, pbmQueryRequirement, 1)), refusal{Reason: "unknown-session", Operation: "PbmQueryProfile", ValueLength: len(secret), HeaderElements: []string{"vcSessionCookie"}}},
+		{"pbm retrieve", "/pbm", []byte(strings.Replace(string(headerWith(cookie(secret))), smsAbout, pbmRetrieveProfiles("a"), 1)), refusal{Reason: "unknown-session", Operation: "PbmRetrieveContent", ValueLength: len(secret), HeaderElements: []string{"vcSessionCookie"}}},
+	}
+	for _, c := range cases {
+		out.Reset()
+		res, _ := postTo(t, e.srv, c.path, `"urn:sms/version1"`, c.body)
+		if res.StatusCode != http.StatusInternalServerError {
+			t.Errorf("%s: status %d, want 500", c.name, res.StatusCode)
+			continue
+		}
+		if strings.Contains(out.String(), secret) || strings.Contains(out.String(), string(m[1])) || strings.Contains(out.String(), live) {
+			t.Errorf("%s: the line holds a value from the request: %s", c.name, out.String())
+		}
+		got := refusals(t, &out)
+		if len(got) != 1 {
+			t.Errorf("%s: %d lines, want 1: %s", c.name, len(got), out.String())
+			continue
+		}
+		g := got[0]
+		if g.Event != "storage-auth-refused" || g.Path != c.path {
+			t.Errorf("%s: %+v", c.name, g)
+		}
+		if c.want.Operation != "" && g.Operation != c.want.Operation || g.Operation == "" {
+			t.Errorf("%s: operation %q, want %q", c.name, g.Operation, c.want.Operation)
+		}
+		if g.Reason != c.want.Reason || g.ValueLength != c.want.ValueLength || g.ValueQuoted != c.want.ValueQuoted ||
+			strings.Join(g.HeaderElements, ",") != strings.Join(c.want.HeaderElements, ",") {
+			t.Errorf("%s: got %+v, want %+v", c.name, g, c.want)
+		}
+	}
+
+	// a session that has timed out
+	e.sim.SetSessionTimeout(time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	out.Reset()
+	postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(live, smsAbout))
+	if got := refusals(t, &out); len(got) != 1 || got[0].Reason != "expired" || got[0].ValueLength != len(live) {
+		t.Errorf("expired: %+v", got)
+	}
+	if strings.Contains(out.String(), live) {
+		t.Errorf("the line holds the session id: %s", out.String())
+	}
+}
+
+// An accepted call prints nothing.
+func TestStorageAuthAcceptedPrintsNothing(t *testing.T) {
+	var out bytes.Buffer
+	defer sim.SetAuthDiagOutput(&out)()
+	e := startServices(t)
+	live := sdkLogin(t, e.srv)
+	if res, _ := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(live, smsAbout)); res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	if out.Len() != 0 {
+		t.Errorf("printed %q", out.String())
+	}
+}

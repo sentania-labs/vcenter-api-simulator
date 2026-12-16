@@ -95,65 +95,93 @@ func smsNotAuthenticated() *smsFault {
 	}
 }
 
+// storageHeader is what the SOAP header of a storage call holds: whether
+// there is one, the names of its child elements, and the text of the
+// vcSessionCookie element.
+type storageHeader struct {
+	hasHeader  bool
+	elements   []string
+	hasSession bool
+	value      string // the text of the session element, as sent, trimmed
+}
+
 // storageSessionKey reads the session id from the vcSessionCookie element, which
 // counts only as a direct child of the SOAP Header.
-func storageSessionKey(body []byte) string {
+func storageSessionKey(body []byte) string { return readStorageHeader(body).value }
+
+func readStorageHeader(body []byte) storageHeader {
 	const envNS = "http://schemas.xmlsoap.org/soap/envelope/"
+	var h storageHeader
 	d := xml.NewDecoder(bytes.NewReader(body))
 	var path []string
 	for {
 		tok, err := d.Token()
 		if err != nil {
-			return ""
+			return h
 		}
 		switch t := tok.(type) {
 		case xml.EndElement:
 			path = path[:len(path)-1]
 		case xml.StartElement:
-			if len(path) == 2 && path[0] == "Envelope" && path[1] == "Header" &&
-				t.Name.Local == "vcSessionCookie" && t.Name.Space == "urn:vim25" {
-				var v struct {
-					Value string `xml:",chardata"`
+			if len(path) == 2 && path[0] == "Envelope" && path[1] == "Header" {
+				h.elements = append(h.elements, t.Name.Local)
+				if !h.hasSession && t.Name.Local == "vcSessionCookie" && t.Name.Space == "urn:vim25" {
+					var v struct {
+						Value string `xml:",chardata"`
+					}
+					if d.DecodeElement(&v, &t) != nil {
+						return h
+					}
+					h.hasSession, h.value = true, strings.TrimSpace(v.Value)
+					continue
 				}
-				if d.DecodeElement(&v, &t) != nil {
-					return ""
-				}
-				return strings.TrimSpace(v.Value)
 			}
 			if len(path) < 2 && t.Name.Space != envNS {
-				return ""
+				return h
 			}
 			if len(path) == 1 && t.Name.Local == "Body" {
-				return ""
+				return h
+			}
+			if len(path) == 1 && t.Name.Local == "Header" {
+				h.hasHeader = true
 			}
 			path = append(path, t.Name.Local)
 		}
 	}
 }
 
-// liveSession reports whether key is the id of a signed-in /sdk session that
-// has not timed out.
-func (h *handler) liveSession(key string) bool {
-	if key == "" {
-		return false
-	}
+// sessionState says why key is not a live session: "unknown-session" for a
+// key no session has, "not-signed-in" for an entry of the session list that
+// no sign-in answered with (a clone ticket), "expired" for a signed-in
+// session that timed out. It is empty for a live session.
+func (h *handler) sessionState(key string) string {
 	timeout := time.Duration(h.timeout.Load())
 	probe := &simulator.Session{Map: h.registry, Registry: simulator.NewRegistry()}
 	view := probe.Get(h.registry.SessionManager().Reference()).(*simulator.SessionManager)
 	h.signedMu.Lock()
 	_, signed := h.signedIn[key]
 	h.signedMu.Unlock()
-	if !signed {
-		// AcquireCloneTicket files a one-use ticket in the same list; only a
-		// key a sign-in answered with is a session
-		return false
-	}
 	for _, session := range view.SessionList {
-		if session.Key == key {
-			return timeout <= 0 || time.Since(session.LastActiveTime) < timeout
+		if session.Key != key {
+			continue
 		}
+		switch {
+		case !signed:
+			// AcquireCloneTicket files a one-use ticket in the same list; only a
+			// key a sign-in answered with is a session
+			return "not-signed-in"
+		case timeout > 0 && time.Since(session.LastActiveTime) >= timeout:
+			return "expired"
+		}
+		return ""
 	}
-	return false
+	return "unknown-session"
+}
+
+// liveSession reports whether key is the id of a signed-in /sdk session that
+// has not timed out.
+func (h *handler) liveSession(key string) bool {
+	return key != "" && h.sessionState(key) == ""
 }
 
 // serveSms answers the one request above and leaves every other request on
@@ -174,6 +202,7 @@ func (h *handler) serveSms(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if !h.liveSession(storageSessionKey(body)) {
+		h.logStorageRefusal(smsPath, "QueryAboutInfo", body)
 		// the fault is the real server's answer, not a request left unanswered
 		querylog.Note(r, false, "", "")
 		anonymousCookieAt(w, smsCookiePath)

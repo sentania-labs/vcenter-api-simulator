@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"io"
 	"reflect"
 	"sync"
 	"time"
@@ -37,4 +38,18 @@ func HandlerRegistered(s *Simulator, ref types.ManagedObjectReference) bool {
 		}
 	}
 	return false
+}
+
+// SetAuthDiagOutput sends the storage refusal lines to w for a test and
+// returns a func that restores stdout.
+func SetAuthDiagOutput(w io.Writer) func() {
+	authDiagMu.Lock()
+	old := authDiagOut
+	authDiagOut = w
+	authDiagMu.Unlock()
+	return func() {
+		authDiagMu.Lock()
+		authDiagOut = old
+		authDiagMu.Unlock()
+	}
 }
