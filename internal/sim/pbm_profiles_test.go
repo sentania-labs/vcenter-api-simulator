@@ -2,6 +2,7 @@ package sim_test
 
 import (
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -90,4 +91,60 @@ func TestPbmQueryProfileRequirementEmpty(t *testing.T) {
 		t.Fatalf("status %d: %s", res.StatusCode, out)
 	}
 	sameAsVCenterBody(t, out, strings.ReplaceAll(pbmQueryResponse, "RETURNVALS", ""))
+}
+
+func pbmRetrieveProfiles(ids ...string) string {
+	s := `<PbmRetrieveContent xmlns="urn:pbm"><_this type="PbmProfileProfileManager">ProfileManager</_this>`
+	for _, id := range ids {
+		s += `<profileIds><uniqueId>` + id + `</uniqueId></profileIds>`
+	}
+	return s + `</PbmRetrieveContent>`
+}
+
+// PbmRetrieveContent for the listed ids answers the PbmCapabilityProfile
+// structure of a real vCenter 9.1.1, with the fields in its order.
+func TestPbmRetrieveContent(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	id := e.sim.Topology.Clusters()[0].PolicyUUID
+	res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, pbmRetrieveProfiles(id)))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", res.StatusCode, out)
+	}
+	want, err := os.ReadFile("testdata/vcenter_pbm_content.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameAsVCenterBody(t, out, strings.ReplaceAll(string(want), "PROFILE-ID", id))
+	for _, ck := range res.Cookies() {
+		if ck.Path != "/pbm" {
+			t.Errorf("cookie %+v not scoped to /pbm", ck)
+		}
+	}
+}
+
+// Without a session the call is refused like the listing; an id the simulator
+// does not have, or no id, is left unanswered.
+func TestPbmRetrieveContentSessionAndUnknown(t *testing.T) {
+	capture, err := querylog.NewCapture(t.TempDir(), "", querylog.Settings{Full: true, Unanswered: true}, nil, 0, querylog.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := startServicesLogged(t, capture)
+	session := sdkLogin(t, e.srv)
+	id := e.sim.Topology.Clusters()[0].PolicyUUID
+	res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope("", pbmRetrieveProfiles(id)))
+	if res.StatusCode != http.StatusInternalServerError {
+		t.Errorf("no session: status %d: %s", res.StatusCode, out)
+	}
+	sameAsVCenter(t, out, "vcenter_pbm_fault.xml", e.sim.Topology.InstanceUUID)
+	for name, ids := range map[string][]string{"unknown": {"11111111-2222-3333-4444-555555555555"}, "one unknown": {id, "11111111-2222-3333-4444-555555555555"}, "none": nil} {
+		res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, pbmRetrieveProfiles(ids...)))
+		if res.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: status %d, want 404: %s", name, res.StatusCode, out)
+		}
+	}
+	if n := len(capture.Records(true)); n != 3 {
+		t.Errorf("%d unanswered records, want 3", n)
+	}
 }

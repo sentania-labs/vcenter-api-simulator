@@ -2,6 +2,7 @@ package sim
 
 import (
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/sentania/vcenter-api-simulator/internal/querylog"
@@ -63,6 +64,10 @@ func pbmNotAuthenticated() *pbmFault {
 // servePbmProfiles answers the policy calls above, and reports false for any
 // other request so that it stays unanswered.
 func (h *handler) servePbmProfiles(w http.ResponseWriter, r *http.Request, body []byte) bool {
+	var content pbmRetrieveContentRequest
+	if decodeOperation(body, &content) == nil {
+		return h.servePbmRetrieveContent(w, r, body, &content)
+	}
 	var req pbmQueryProfileRequest
 	if err := decodeOperation(body, &req); err != nil ||
 		req.This.typ() != "PbmProfileProfileManager" || strings.TrimSpace(req.This.Value) != "ProfileManager" ||
@@ -136,4 +141,123 @@ func (h *handler) pbmPolicies() []pbmPolicy {
 		out = append(out, p)
 	}
 	return out
+}
+
+type pbmRetrieveContentRequest struct {
+	XMLName    xml.Name `xml:"urn:pbm PbmRetrieveContent"`
+	This       pbmThis  `xml:"urn:pbm _this"`
+	ProfileIDs []struct {
+		UniqueID string `xml:"urn:pbm uniqueId"`
+	} `xml:"urn:pbm profileIds"`
+}
+
+// pbmProfileTime is the creation and update time of every policy: the
+// simulator's policies do not change.
+const pbmProfileTime = "2025-01-01T00:00:00.000Z"
+
+// pbmCapabilityProfile has its elements in the order a real vCenter 9.1.1
+// sends them.
+type pbmCapabilityProfile struct {
+	Type            string       `xml:"xsi:type,attr"`
+	ProfileID       pbmProfileID `xml:"profileId"`
+	Name            string       `xml:"name"`
+	Description     string       `xml:"description"`
+	CreationTime    string       `xml:"creationTime"`
+	CreatedBy       string       `xml:"createdBy"`
+	LastUpdatedTime string       `xml:"lastUpdatedTime"`
+	LastUpdatedBy   string       `xml:"lastUpdatedBy"`
+	ProfileCategory string       `xml:"profileCategory"`
+	ResourceType    struct {
+		ResourceType string `xml:"resourceType"`
+	} `xml:"resourceType"`
+	Constraints struct {
+		Type        string `xml:"xsi:type,attr"`
+		SubProfiles struct {
+			Name       string `xml:"name"`
+			Capability struct {
+				ID struct {
+					Namespace string `xml:"namespace"`
+					ID        string `xml:"id"`
+				} `xml:"id"`
+				Constraint struct {
+					PropertyInstance struct {
+						ID    string `xml:"id"`
+						Value struct {
+							Type string `xml:"xsi:type,attr"`
+							Text string `xml:",chardata"`
+						} `xml:"value"`
+					} `xml:"propertyInstance"`
+				} `xml:"constraint"`
+			} `xml:"capability"`
+		} `xml:"subProfiles"`
+	} `xml:"constraints"`
+	GenerationID           string `xml:"generationId"`
+	IsDefault              bool   `xml:"isDefault"`
+	K8sCompliantName       string `xml:"k8sCompliantName"`
+	OtherK8sCompliantNames string `xml:"otherK8sCompliantNames"`
+}
+
+type pbmRetrieveContentResponse struct {
+	XMLName   xml.Name               `xml:"urn:pbm PbmRetrieveContentResponse"`
+	PBM       string                 `xml:"xmlns:pbm,attr"`
+	Returnval []pbmCapabilityProfile `xml:"returnval"`
+}
+
+var nonK8sName = regexp.MustCompile(`[^a-z0-9]+`)
+
+func k8sName(name string) string {
+	return strings.Trim(nonK8sName.ReplaceAllString(strings.ToLower(name), "-"), "-")
+}
+
+func pbmProfile(p pbmPolicy) pbmCapabilityProfile {
+	var c pbmCapabilityProfile
+	c.Type = "pbm:PbmCapabilityProfile"
+	c.ProfileID.UniqueID = p.ID
+	c.Name, c.Description = p.Name, p.Description
+	c.CreationTime, c.LastUpdatedTime = pbmProfileTime, pbmProfileTime
+	c.CreatedBy, c.LastUpdatedBy = "Temporary user handle", "Temporary user handle"
+	c.ProfileCategory = "REQUIREMENT"
+	c.ResourceType.ResourceType = "STORAGE"
+	c.Constraints.Type = "pbm:PbmCapabilitySubProfileConstraints"
+	sp := &c.Constraints.SubProfiles
+	sp.Name = "VSAN sub-profile"
+	sp.Capability.ID.Namespace, sp.Capability.ID.ID = "VSAN", "hostFailuresToTolerate"
+	pi := &sp.Capability.Constraint.PropertyInstance
+	pi.ID = "hostFailuresToTolerate"
+	pi.Value.Type, pi.Value.Text = "xsd:int", "1"
+	c.GenerationID = "0"
+	c.K8sCompliantName = k8sName(p.Name)
+	c.OtherK8sCompliantNames = c.K8sCompliantName + "-latebinding"
+	return c
+}
+
+// servePbmRetrieveContent answers PbmRetrieveContent for ids of the
+// simulator's own policies. A request naming an id it does not have, or none,
+// stays unanswered: what a real vCenter answers for them is not known.
+func (h *handler) servePbmRetrieveContent(w http.ResponseWriter, r *http.Request, body []byte, req *pbmRetrieveContentRequest) bool {
+	if req.This.typ() != "PbmProfileProfileManager" || strings.TrimSpace(req.This.Value) != "ProfileManager" || len(req.ProfileIDs) == 0 {
+		rewind(r, body)
+		return false
+	}
+	have := map[string]pbmPolicy{}
+	for _, p := range h.pbmPolicies() {
+		have[p.ID] = p
+	}
+	resp := &pbmRetrieveContentResponse{PBM: "urn:pbm"}
+	for _, id := range req.ProfileIDs {
+		p, ok := have[strings.TrimSpace(id.UniqueID)]
+		if !ok {
+			rewind(r, body)
+			return false
+		}
+		resp.Returnval = append(resp.Returnval, pbmProfile(p))
+	}
+	anonymousCookieAt(w, pbmPath)
+	if !h.liveSession(storageSessionKey(body)) {
+		querylog.Note(r, false, "", "")
+		encodeSOAP(w, http.StatusInternalServerError, pbmNotAuthenticated())
+		return true
+	}
+	encodeSOAP(w, http.StatusOK, resp)
+	return true
 }
