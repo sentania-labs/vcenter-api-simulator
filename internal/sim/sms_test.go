@@ -87,6 +87,15 @@ func sameAsVCenter(t *testing.T, got []byte, file, uuid string, drop ...string) 
 	}
 }
 
+// sameAsVCenterBody compares an answer with an expected document given as text.
+func sameAsVCenterBody(t *testing.T, got []byte, want string) {
+	t.Helper()
+	g, w := rawTokens(t, got), rawTokens(t, []byte(want))
+	if strings.Join(g, "\n") != strings.Join(w, "\n") {
+		t.Errorf("answer differs from the real vCenter shape\ngot:  %s\nwant: %s", got, want)
+	}
+}
+
 // Without a session in the vcSessionCookie SOAP header the real server
 // answers 500 with a NotAuthenticated fault. The HTTP session cookie alone
 // does not sign the call in.

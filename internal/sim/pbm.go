@@ -100,8 +100,7 @@ func (h *handler) servePbm(w http.ResponseWriter, r *http.Request) bool {
 	var retrieve pbmRetrieveRequest
 	if decodeOperation(body, &retrieve) == nil {
 		if retrieve.This.typ() != "PbmServiceInstance" || strings.TrimSpace(retrieve.This.Value) != "ServiceInstance" {
-			rewind(r, body)
-			return false
+			return h.servePbmProfiles(w, r, body)
 		}
 		content := h.pbmContent()
 		content.Type = ""
@@ -113,8 +112,7 @@ func (h *handler) servePbm(w http.ResponseWriter, r *http.Request) bool {
 	if err := decodeOperation(body, &req); err != nil ||
 		req.This.typ() != "PbmServiceInstance" || strings.TrimSpace(req.This.Value) != "ServiceInstance" ||
 		len(req.Props) != 1 || strings.TrimSpace(req.Props[0]) != "content" {
-		rewind(r, body)
-		return false
+		return h.servePbmProfiles(w, r, body)
 	}
 	anonymousCookieAt(w, pbmPath)
 	encodeSOAP(w, http.StatusOK, &pbmFetchResponse{PBM: "urn:pbm", Returnval: h.pbmContent()})
