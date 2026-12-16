@@ -1137,7 +1137,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.serveLicense(w, r) {
 		return
 	}
-	if h.serveLookup(w, r) || h.serveSSOAdmin(w, r) || h.serveSTS(w, r) || h.servePbm(w, r) {
+	if h.serveLookup(w, r) || h.serveSSOAdmin(w, r) || h.serveSTS(w, r) || h.servePbm(w, r) || h.serveSms(w, r) {
 		return
 	}
 	if r.Method == http.MethodGet {
