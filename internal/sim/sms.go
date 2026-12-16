@@ -102,6 +102,7 @@ type storageHeader struct {
 	hasHeader  bool
 	elements   []string
 	hasSession bool
+	sessionNS  string // of the first element named vcSessionCookie: "vim25", "other" or "none"
 	value      string // the text of the session element, as sent, trimmed
 	key        string // value with one pair of double quotes taken off
 }
@@ -116,7 +117,7 @@ func storageSessionKey(body []byte) string { return readStorageHeader(body).key 
 
 func readStorageHeader(body []byte) storageHeader {
 	const envNS = "http://schemas.xmlsoap.org/soap/envelope/"
-	var h storageHeader
+	h := storageHeader{sessionNS: "none"}
 	d := xml.NewDecoder(bytes.NewReader(body))
 	var path []string
 	for {
@@ -130,6 +131,12 @@ func readStorageHeader(body []byte) storageHeader {
 		case xml.StartElement:
 			if len(path) == 2 && path[0] == "Envelope" && path[1] == "Header" {
 				h.elements = append(h.elements, t.Name.Local)
+				if h.sessionNS == "none" && t.Name.Local == "vcSessionCookie" {
+					h.sessionNS = "other"
+					if t.Name.Space == "urn:vim25" {
+						h.sessionNS = "vim25"
+					}
+				}
 				if !h.hasSession && t.Name.Local == "vcSessionCookie" && t.Name.Space == "urn:vim25" {
 					var v struct {
 						Value string `xml:",chardata"`

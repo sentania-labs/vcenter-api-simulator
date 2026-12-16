@@ -20,6 +20,7 @@ type refusal struct {
 	ValueLength    int      `json:"valueLength"`
 	ValueQuoted    bool     `json:"valueQuoted"`
 	HeaderElements []string `json:"headerElements"`
+	Namespace      string   `json:"sessionElementNamespace"`
 }
 
 func refusals(t *testing.T, out *bytes.Buffer) []refusal {
@@ -64,7 +65,9 @@ func TestStorageAuthRefusedLine(t *testing.T) {
 		want       refusal
 	}{
 		{"no header", "/sms/sdk", smsEnvelope("", smsAbout), refusal{Reason: "no-header", Operation: "QueryAboutInfo"}},
-		{"other element", "/sms/sdk", headerWith(`<other xmlns="urn:x">` + secret + `</other>`), refusal{Reason: "no-session-element", HeaderElements: []string{"other"}}},
+		{"other element", "/sms/sdk", headerWith(`<other xmlns="urn:x">` + secret + `</other>`), refusal{Reason: "no-session-element", HeaderElements: []string{"other"}, Namespace: "none"}},
+		{"secret element name", "/sms/sdk", headerWith(`<` + secret + ` xmlns="urn:x">1</` + secret + `><operationID xmlns="urn:x">1</operationID><s:Security xmlns:s="urn:` + secret + `">1</s:Security>`), refusal{Reason: "no-session-element", HeaderElements: []string{"other", "operationID", "Security"}, Namespace: "none"}},
+		{"session element in another namespace", "/sms/sdk", headerWith(`<vcSessionCookie xmlns="urn:` + secret + `">` + live + `</vcSessionCookie>`), refusal{Reason: "no-session-element", HeaderElements: []string{"vcSessionCookie"}, Namespace: "other"}},
 		{"empty", "/sms/sdk", headerWith(cookie("  ")), refusal{Reason: "empty-value", HeaderElements: []string{"vcSessionCookie"}}},
 		{"unknown", "/sms/sdk", headerWith(cookie(secret)), refusal{Reason: "unknown-session", ValueLength: len(secret), HeaderElements: []string{"vcSessionCookie"}}},
 		{"unknown quoted", "/sms/sdk", headerWith(cookie(`"` + secret + `"`)), refusal{Reason: "unknown-session", ValueLength: len(secret) + 2, ValueQuoted: true, HeaderElements: []string{"vcSessionCookie"}}},
@@ -95,7 +98,7 @@ func TestStorageAuthRefusedLine(t *testing.T) {
 			t.Errorf("%s: operation %q, want %q", c.name, g.Operation, c.want.Operation)
 		}
 		if g.Reason != c.want.Reason || g.ValueLength != c.want.ValueLength || g.ValueQuoted != c.want.ValueQuoted ||
-			strings.Join(g.HeaderElements, ",") != strings.Join(c.want.HeaderElements, ",") {
+			strings.Join(g.HeaderElements, ",") != strings.Join(c.want.HeaderElements, ",") || g.Namespace != wantNS(c.want) {
 			t.Errorf("%s: got %+v, want %+v", c.name, g, c.want)
 		}
 	}
@@ -172,5 +175,29 @@ func TestStorageSessionQuotedAndSpaced(t *testing.T) {
 		if res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(s, smsAbout)); res.StatusCode != http.StatusInternalServerError {
 			t.Errorf("logged out %q: status %d: %s", s, res.StatusCode, out)
 		}
+	}
+}
+
+func wantNS(r refusal) string {
+	switch {
+	case r.Namespace != "":
+		return r.Namespace
+	case len(r.HeaderElements) == 1 && r.HeaderElements[0] == "vcSessionCookie":
+		return "vim25"
+	}
+	return "none"
+}
+
+func TestStorageAuthDiagCapsElements(t *testing.T) {
+	var out bytes.Buffer
+	defer sim.SetAuthDiagOutput(&out)()
+	e := startServices(t)
+	var inner string
+	for i := 0; i < 20; i++ {
+		inner += `<x xmlns="urn:x">1</x>`
+	}
+	postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, headerWith(inner))
+	if got := refusals(t, &out); len(got) != 1 || len(got[0].HeaderElements) != 8 {
+		t.Errorf("got %+v, want 8 elements", got)
 	}
 }

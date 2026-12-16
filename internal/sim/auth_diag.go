@@ -29,25 +29,33 @@ type storageRefusal struct {
 	ValueLength    int       `json:"valueLength"`
 	ValueQuoted    bool      `json:"valueQuoted"`
 	HeaderElements []string  `json:"headerElements"`
+	// SessionElementNamespace is vim25, other or none: whether a
+	// vcSessionCookie element is there, and whether in the vim25 namespace.
+	// No namespace is printed.
+	SessionElementNamespace string `json:"sessionElementNamespace"`
 }
 
-const (
-	maxDiagElements = 32
-	maxDiagName     = 64
-)
+// diagElements are the header elements a name is printed for. A client
+// chooses the other names, and a name must never be logged.
+var diagElements = map[string]bool{"vcSessionCookie": true, "Security": true, "operationID": true}
+
+const maxDiagElements = 8
 
 func (h *handler) logStorageRefusal(path, op string, body []byte) {
 	hdr := readStorageHeader(body)
 	line := storageRefusal{
 		Event: "storage-auth-refused", Time: time.Now().UTC(), Path: path, Operation: op,
-		ValueLength: len(hdr.value), HeaderElements: []string{},
+		ValueLength: len(hdr.value), HeaderElements: []string{}, SessionElementNamespace: hdr.sessionNS,
 	}
 	line.ValueQuoted = len(hdr.value) >= 2 && strings.HasPrefix(hdr.value, `"`) && strings.HasSuffix(hdr.value, `"`)
 	for _, name := range hdr.elements {
 		if len(line.HeaderElements) == maxDiagElements {
 			break
 		}
-		line.HeaderElements = append(line.HeaderElements, name[:min(len(name), maxDiagName)])
+		if !diagElements[name] {
+			name = "other"
+		}
+		line.HeaderElements = append(line.HeaderElements, name)
 	}
 	switch {
 	case !hdr.hasHeader:
