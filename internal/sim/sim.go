@@ -1189,6 +1189,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if h.datastoreFetch(w, r, body) {
 				return
 			}
+			if h.unsetFetch(w, r, body) {
+				return
+			}
 			if h.currentSessionNull(w, r, body) {
 				return
 			}
@@ -1202,6 +1205,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if bytes.Contains(body, []byte("LoginBySessionTicket")) && soapOperation(body) == "LoginBySessionTicket" {
 					invalidTicket(w)
 					return
+				}
+				if bytes.Contains(body, []byte("Fetch")) && soapOperation(body) == "Fetch" {
+					shape := &fetchShape{ResponseWriter: w}
+					defer shape.finish()
+					w = shape
 				}
 				if bytes.Contains(body, []byte("Extension")) {
 					switch op := soapOperation(body); {
