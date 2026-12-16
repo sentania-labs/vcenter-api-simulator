@@ -224,7 +224,7 @@ func New(opts Options) (*Simulator, error) {
 	s.server = m.Service.NewServer()
 	signOnSettings(m, opts.PublicAddress)
 	vsanhealth.Install(m.Service, s.Env)
-	h := &handler{mux: m.Service.ServeMux, cat: cat, env: s.Env, strictLogin: len(creds) > 0 || opts.Authenticate != nil, role: opts.UserRole, registry: m.Service.Context.Map, rest: restSessions{tokens: map[string]restSession{}, credentials: creds, check: opts.Authenticate, registry: m.Service.Context.Map, catalog: cat, publicAddress: opts.PublicAddress, network: network}, license: *newLicenseSessions(creds, opts.Authenticate), tls: opts.Certificate}
+	h := &handler{mux: m.Service.ServeMux, cat: cat, env: s.Env, strictLogin: len(creds) > 0 || opts.Authenticate != nil, role: opts.UserRole, registry: m.Service.Context.Map, waits: newWaitHub(), rest: restSessions{tokens: map[string]restSession{}, credentials: creds, check: opts.Authenticate, registry: m.Service.Context.Map, catalog: cat, publicAddress: opts.PublicAddress, network: network}, license: *newLicenseSessions(creds, opts.Authenticate), tls: opts.Certificate}
 	h.timeout.Store(int64(opts.SessionTimeout))
 	h.rest.timeout = &h.timeout
 	h.rest.access = &h.accessMu
@@ -236,6 +236,7 @@ func New(opts Options) (*Simulator, error) {
 	h.rest.bearer = h.bearerUser
 	h.rest.exchange = h.exchangeToken
 	s.Handler = h
+	waitHubs.Store(h.registry, h.waits)
 	s.SetLicensing(opts.Licensing)
 	return s, nil
 }
@@ -245,6 +246,10 @@ func New(opts Options) (*Simulator, error) {
 func (s *Simulator) Close() {
 	if h, ok := s.Handler.(*handler); ok {
 		h.rest.closeStats()
+		// Release long collector waits first: the server's Close waits
+		// for every request in flight.
+		h.waits.close()
+		waitHubs.Delete(h.registry)
 	}
 	if s.server != nil {
 		s.server.Close()
@@ -997,6 +1002,7 @@ type handler struct {
 	timeout     atomic.Int64
 	role        func(string) string
 	registry    *simulator.Registry
+	waits       *waitHub
 	rest        restSessions
 	license     licenseSessions
 	// signedIn holds the keys of sessions an /sdk answer set as the login
@@ -1195,6 +1201,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case strings.HasPrefix(r.URL.Path, "/sdk"):
 				defer h.noteLogins(w)
+				if bytes.Contains(body, []byte("WaitForUpdates")) {
+					if op := soapOperation(body); op == "WaitForUpdatesEx" || op == "WaitForUpdates" {
+						defer h.waits.track(r, body)()
+					}
+				}
 				if h.strictLogin && otherLogins.Match(body) {
 					invalidLogin(w)
 					return

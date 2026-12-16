@@ -21,6 +21,23 @@ type propertyCollector struct {
 	active  *simulator.PropertyCollector
 	waitMu  sync.Mutex
 	stateMu sync.RWMutex
+	// empty holds the empty-version waits now blocked on this collector.
+	emptyMu sync.Mutex
+	empty   map[*emptyWait]struct{}
+}
+
+// emptyWait is an empty-version wait whose snapshot held nothing. It ends
+// early when the client cancels or creates a filter on the collector.
+type emptyWait struct {
+	cancel chan struct{}
+	filter chan struct{}
+}
+
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 // govmomi tracks objects already sent inside each filter, and retains pending
@@ -68,6 +85,11 @@ func (p *propertyCollector) Get() mo.Reference {
 // Cancellation can arrive while a wait is in progress. Keep the delegate
 // alive through the call instead of overwriting a mutex used by its handlers.
 func (p *propertyCollector) CancelWaitForUpdates(req *types.CancelWaitForUpdates) soap.HasFault {
+	p.emptyMu.Lock()
+	for w := range p.empty {
+		signal(w.cancel)
+	}
+	p.emptyMu.Unlock()
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
 	return p.delegate().CancelWaitForUpdates(req)
@@ -75,8 +97,16 @@ func (p *propertyCollector) CancelWaitForUpdates(req *types.CancelWaitForUpdates
 
 func (p *propertyCollector) CreateFilter(ctx *simulator.Context, req *types.CreateFilter) soap.HasFault {
 	p.stateMu.Lock()
-	defer p.stateMu.Unlock()
-	return p.delegate().CreateFilter(ctx, req)
+	response := p.delegate().CreateFilter(ctx, req)
+	p.stateMu.Unlock()
+	if response.Fault() == nil {
+		p.emptyMu.Lock()
+		for w := range p.empty {
+			signal(w.filter)
+		}
+		p.emptyMu.Unlock()
+	}
+	return response
 }
 
 func (p *propertyCollector) DestroyPropertyCollector(ctx *simulator.Context, req *types.DestroyPropertyCollector) soap.HasFault {
@@ -187,31 +217,156 @@ func (p *propertyCollector) WaitForUpdates(ctx *simulator.Context, req *types.Wa
 	result := &methods.WaitForUpdatesBody{Fault_: body.Fault_}
 	if body.Res != nil && body.Res.Returnval != nil {
 		result.Res = &types.WaitForUpdatesResponse{Returnval: *body.Res.Returnval}
+	} else if result.Fault_ == nil {
+		// WaitForUpdates has no empty answer: it only ends without
+		// updates when the wait is cut off.
+		result.Fault_ = simulator.Fault("", new(types.RequestCanceled))
 	}
 	return result
 }
 
 func (p *propertyCollector) WaitForUpdatesEx(ctx *simulator.Context, req *types.WaitForUpdatesEx) soap.HasFault {
-	if req.Version == "" {
-		// A resync must not queue behind an orphaned incremental long poll.
-		// Serialize delegate replacement, cancel its old wait, and retain the
-		// selected delegate without holding this lock across a blocking call.
-		p.waitMu.Lock()
-		p.CancelWaitForUpdates(&types.CancelWaitForUpdates{This: req.This})
-		p.restartSnapshot(ctx)
+	if req.Version != "" {
+		p.stateMu.RLock()
+		delegate := p.delegate()
+		p.stateMu.RUnlock()
+		return shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, req))
 	}
+	// A resync must not queue behind an orphaned incremental long poll, so
+	// it cancels the old wait first. It registers before taking the
+	// snapshot, so a filter created meanwhile is not missed.
+	p.waitMu.Lock()
+	p.CancelWaitForUpdates(&types.CancelWaitForUpdates{This: req.This})
+	w := &emptyWait{cancel: make(chan struct{}, 1), filter: make(chan struct{}, 1)}
+	p.emptyMu.Lock()
+	if p.empty == nil {
+		p.empty = map[*emptyWait]struct{}{}
+	}
+	p.empty[w] = struct{}{}
+	p.emptyMu.Unlock()
+	p.waitMu.Unlock()
+	defer func() {
+		p.emptyMu.Lock()
+		delete(p.empty, w)
+		p.emptyMu.Unlock()
+	}()
+	response := p.snapshot(ctx, req)
+	if !emptySnapshot(response) {
+		return response
+	}
+	return p.waitEmpty(ctx, req, w, response.(*methods.WaitForUpdatesExBody).Res.Returnval.Version)
+}
+
+// snapshot restarts the collector's filters and collects their full state,
+// without blocking.
+func (p *propertyCollector) snapshot(ctx *simulator.Context, req *types.WaitForUpdatesEx) soap.HasFault {
+	p.waitMu.Lock()
+	p.restartSnapshot(ctx)
 	p.stateMu.RLock()
 	delegate := p.delegate()
 	p.stateMu.RUnlock()
-	if req.Version == "" {
-		p.waitMu.Unlock()
-	}
-	response := delegate.WaitForUpdatesEx(ctx, req)
+	p.waitMu.Unlock()
+	return shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, req))
+}
+
+func shapeResponse(ctx *simulator.Context, response soap.HasFault) soap.HasFault {
 	if body, ok := response.(*methods.WaitForUpdatesExBody); ok && body.Res != nil {
 		shapeUpdates(ctx, body.Res.Returnval)
 	}
 	return response
 }
+
+// emptySnapshot reports a first answer with nothing in it: no filter, or
+// filters that match no object.
+func emptySnapshot(response soap.HasFault) bool {
+	body, ok := response.(*methods.WaitForUpdatesExBody)
+	if !ok || body.Fault_ != nil || body.Res == nil || body.Res.Returnval == nil {
+		return false
+	}
+	set := body.Res.Returnval
+	return len(set.FilterSet) == 0 && (set.Truncated == nil || !*set.Truncated)
+}
+
+// emptyWaitPoll is how often a blocked empty-version wait looks for objects
+// entering its filters and for its session ending.
+const emptyWaitPoll = 50 * time.Millisecond
+
+// waitEmpty blocks an empty-version wait whose snapshot held nothing, as a
+// real vCenter does: up to maxWaitSeconds (none: no limit, as vcsim's
+// incremental wait), then a response without returnval. vcsim instead
+// answered at once with a bare version, which VMware's Java client re-asks
+// in a tight loop. It answers early with the update when an object enters a
+// filter or a filter is created, with RequestCanceled on
+// CancelWaitForUpdates, with NotAuthenticated when the session ends, and
+// without returnval when the client goes away or the simulator closes.
+func (p *propertyCollector) waitEmpty(ctx *simulator.Context, req *types.WaitForUpdatesEx, w *emptyWait, version string) soap.HasFault {
+	empty := &methods.WaitForUpdatesExBody{Res: &types.WaitForUpdatesExResponse{}}
+	var timeout <-chan time.Time
+	if req.Options != nil && req.Options.MaxWaitSeconds != nil {
+		switch max := *req.Options.MaxWaitSeconds; {
+		case max == 0:
+			return empty
+		case max > 0:
+			timer := time.NewTimer(time.Duration(max) * time.Second)
+			defer timer.Stop()
+			timeout = timer.C
+		}
+	}
+	var gone, closed <-chan struct{}
+	if hub := hubFor(ctx.Map); hub != nil {
+		closed = hub.closed
+		if ctx.Session != nil {
+			gone = hub.requestDone(ctx.Session.Key, req.This.Value)
+		}
+	}
+	poll := time.NewTicker(emptyWaitPoll)
+	defer poll.Stop()
+	var maxObjects int32
+	if req.Options != nil {
+		maxObjects = req.Options.MaxObjectUpdates
+	}
+	for {
+		select {
+		case <-timeout:
+			return empty
+		case <-gone:
+			return empty
+		case <-closed:
+			return empty
+		case <-w.cancel:
+			return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.RequestCanceled))}
+		case <-w.filter:
+			response := p.snapshot(ctx, req)
+			if !emptySnapshot(response) {
+				return response
+			}
+			version = response.(*methods.WaitForUpdatesExBody).Res.Returnval.Version
+		case <-poll.C:
+			if !sessionActive(ctx) {
+				return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.NotAuthenticated))}
+			}
+			// One non-blocking incremental pass: objects that entered a
+			// filter since the snapshot.
+			p.stateMu.RLock()
+			delegate := p.delegate()
+			p.stateMu.RUnlock()
+			response := shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, &types.WaitForUpdatesEx{This: req.This, Version: version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(0), MaxObjectUpdates: maxObjects}}))
+			if body := response.(*methods.WaitForUpdatesExBody); body.Fault_ != nil || (body.Res != nil && body.Res.Returnval != nil) {
+				return response
+			}
+		}
+	}
+}
+
+func sessionActive(ctx *simulator.Context) bool {
+	if ctx.Session == nil {
+		return true
+	}
+	response := ctx.Map.SessionManager().SessionIsActive(ctx, &types.SessionIsActive{SessionID: ctx.Session.Key, UserName: ctx.Session.UserName})
+	body, ok := response.(*methods.SessionIsActiveBody)
+	return !ok || body.Res == nil || body.Res.Returnval
+}
+
 func shapeUpdates(ctx *simulator.Context, update *types.UpdateSet) {
 	if update == nil {
 		return
