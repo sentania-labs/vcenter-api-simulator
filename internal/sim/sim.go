@@ -121,6 +121,10 @@ type Simulator struct {
 	tasks    *taskWaiter
 	registry *registry.Registry
 
+	// closed is closed by Close, ending parked collector waits.
+	closed    chan struct{}
+	closeOnce sync.Once
+
 	dcs   map[*topology.Datacenter]*dcRefs
 	hosts map[*topology.Host]*simulator.HostSystem
 
@@ -182,7 +186,7 @@ func New(opts Options) (*Simulator, error) {
 		}
 		return nil, fmt.Errorf("sim: create model: %w", err)
 	}
-	s := &Simulator{Topology: topo, Catalog: cat, model: m, registry: opts.Registry, dcs: map[*topology.Datacenter]*dcRefs{}, hosts: map[*topology.Host]*simulator.HostSystem{}}
+	s := &Simulator{closed: make(chan struct{}), Topology: topo, Catalog: cat, model: m, registry: opts.Registry, dcs: map[*topology.Datacenter]*dcRefs{}, hosts: map[*topology.Host]*simulator.HostSystem{}}
 	s.home, err = os.MkdirTemp("", "vcsimulator-")
 	if err != nil {
 		m.Remove()
@@ -206,7 +210,7 @@ func New(opts Options) (*Simulator, error) {
 			creds[n] = p
 		}
 	}
-	collector := &propertyCollector{}
+	collector := &propertyCollector{closed: s.closed}
 	collector.Self = m.ServiceContent.PropertyCollector
 	m.Service.Context.Map.Put(collector)
 	index := m.Service.Context.Map.Get(*m.ServiceContent.SearchIndex).(*simulator.SearchIndex)
@@ -243,6 +247,9 @@ func New(opts Options) (*Simulator, error) {
 // Close ends attached stats streams, stops the internal server, and removes
 // vcsim's temporary files.
 func (s *Simulator) Close() {
+	// Parked collector waits answer first: the server's Close waits for
+	// every request in flight.
+	s.closeOnce.Do(func() { close(s.closed) })
 	if h, ok := s.Handler.(*handler); ok {
 		h.rest.closeStats()
 	}

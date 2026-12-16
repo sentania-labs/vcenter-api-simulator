@@ -1,0 +1,40 @@
+package sim
+
+import (
+	"reflect"
+	"sync"
+	"time"
+	"unsafe"
+
+	"github.com/vmware/govmomi/vim25/types"
+)
+
+// SetEmptyWaitCap shortens the cap on parked empty-version waits for a test
+// and returns a func that restores it.
+func SetEmptyWaitCap(d time.Duration) func() {
+	old := emptyWaitCap.Swap(int64(d))
+	return func() { emptyWaitCap.Store(old) }
+}
+
+// SetFilterWakeHook runs f in a parked wait after it chose a filter wake and
+// before it takes the snapshot again, and returns a func that removes it.
+func SetFilterWakeHook(f func()) func() {
+	filterWakeHook.Store(&f)
+	return func() { filterWakeHook.Store(nil) }
+}
+
+// HandlerRegistered reports whether vcsim's registry holds an update
+// listener for ref. vcsim keeps that table private; read it under its lock.
+func HandlerRegistered(s *Simulator, ref types.ManagedObjectReference) bool {
+	reg := reflect.ValueOf(s.model.Service.Context.Map).Elem()
+	mu := reg.FieldByName("m")
+	lock := (*sync.Mutex)(unsafe.Pointer(mu.UnsafeAddr()))
+	lock.Lock()
+	defer lock.Unlock()
+	for _, k := range reg.FieldByName("handlers").MapKeys() {
+		if k.FieldByName("Type").String() == ref.Type && k.FieldByName("Value").String() == ref.Value {
+			return true
+		}
+	}
+	return false
+}
