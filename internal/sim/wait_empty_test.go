@@ -4,8 +4,8 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,12 +14,15 @@ import (
 	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/soap"
 	"github.com/vmware/govmomi/vim25/types"
+
+	"github.com/sentania/vcenter-api-simulator/internal/sim"
 )
 
 // A real vCenter answers an empty-version WaitForUpdatesEx whose snapshot
 // holds nothing (no filter, or filters that match nothing) by blocking for
 // maxWaitSeconds and then sending a response without returnval. Answering at
 // once with a bare version made VMware's Java client re-ask in a tight loop.
+// The simulator parks such a wait for at most a cap (30 s; shortened here).
 
 type waitResult struct {
 	update  *types.UpdateSet
@@ -109,26 +112,34 @@ func secondSession(t *testing.T, e *env) (*vim25.Client, string) {
 	return other.client, other.cookie
 }
 
+const testCap = 300 * time.Millisecond
+
+func shortCap(t *testing.T) {
+	t.Cleanup(sim.SetEmptyWaitCap(testCap))
+}
+
+func wantEmptyAfterCap(t *testing.T, r waitResult) {
+	t.Helper()
+	if r.err != nil || r.update != nil {
+		t.Fatalf("got %+v (err %v), want no returnval", r.update, r.err)
+	}
+	if r.elapsed < testCap-20*time.Millisecond || r.elapsed > testCap+700*time.Millisecond {
+		t.Fatalf("answered after %v, want about the %v cap", r.elapsed, testCap)
+	}
+}
+
 func TestEmptySnapshotWaitBlocks(t *testing.T) {
+	shortCap(t)
 	e := start(t, "wait-empty")
 	pc := e.client.ServiceContent.PropertyCollector
 	ctx := context.Background()
 
 	t.Run("NoFilter", func(t *testing.T) {
-		r := receive(t, waitEx(ctx, e.client, pc, "", types.NewInt32(1)), 5*time.Second)
-		if r.err != nil {
-			t.Fatal(r.err)
-		}
-		if r.elapsed < 900*time.Millisecond {
-			t.Fatalf("answered after %v, want about maxWaitSeconds", r.elapsed)
-		}
-		if r.update != nil {
-			t.Fatalf("got returnval %+v, want none", r.update)
-		}
+		wantEmptyAfterCap(t, receive(t, waitEx(ctx, e.client, pc, "", types.NewInt32(600)), 5*time.Second))
 	})
 
 	t.Run("NoFilterRawResponse", func(t *testing.T) {
-		body := `<?xml version='1.0' encoding='UTF-8'?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><WaitForUpdatesEx xmlns="urn:vim25"><_this type="PropertyCollector">propertyCollector</_this><version></version><options><maxWaitSeconds>1</maxWaitSeconds><maxObjectUpdates>50</maxObjectUpdates></options></WaitForUpdatesEx></soapenv:Body></soapenv:Envelope>`
+		body := `<?xml version='1.0' encoding='UTF-8'?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><WaitForUpdatesEx xmlns="urn:vim25"><_this type="PropertyCollector">propertyCollector</_this><version></version><options><maxWaitSeconds>600</maxWaitSeconds><maxObjectUpdates>50</maxObjectUpdates></options></WaitForUpdatesEx></soapenv:Body></soapenv:Envelope>`
 		r, _ := http.NewRequest("POST", e.srv.URL+"/sdk", strings.NewReader(body))
 		r.Header.Set("Content-Type", "text/xml; charset=utf-8")
 		r.Header.Set("SOAPAction", "urn:vim25/9.0.0.0")
@@ -143,7 +154,7 @@ func TestEmptySnapshotWaitBlocks(t *testing.T) {
 		if res.StatusCode != http.StatusOK || !strings.Contains(string(b), `<WaitForUpdatesExResponse xmlns="urn:vim25"></WaitForUpdatesExResponse>`) {
 			t.Fatalf("%d %s", res.StatusCode, b)
 		}
-		if time.Since(start) < 900*time.Millisecond {
+		if time.Since(start) < testCap-20*time.Millisecond {
 			t.Fatalf("answered after %v", time.Since(start))
 		}
 	})
@@ -152,45 +163,60 @@ func TestEmptySnapshotWaitBlocks(t *testing.T) {
 		c, _ := secondSession(t, e)
 		pc := c.ServiceContent.PropertyCollector
 		emptyViewFilter(t, &env{t: t, sim: e.sim, srv: e.srv, client: c}, pc)
-		r := receive(t, waitEx(ctx, c, pc, "", types.NewInt32(1)), 5*time.Second)
-		if r.err != nil || r.update != nil || r.elapsed < 900*time.Millisecond {
-			t.Fatalf("got %+v after %v (err %v), want no returnval after about 1 s", r.update, r.elapsed, r.err)
-		}
+		wantEmptyAfterCap(t, receive(t, waitEx(ctx, c, pc, "", types.NewInt32(600)), 5*time.Second))
 	})
 
 	t.Run("MaxWaitZero", func(t *testing.T) {
 		r := receive(t, waitEx(ctx, e.client, pc, "", types.NewInt32(0)), 5*time.Second)
-		if r.err != nil || r.update != nil || r.elapsed > 500*time.Millisecond {
+		if r.err != nil || r.update != nil || r.elapsed > 200*time.Millisecond {
 			t.Fatalf("got %+v after %v (err %v), want no returnval at once", r.update, r.elapsed, r.err)
 		}
 	})
 
-	// Without maxWaitSeconds the vendored simulator's incremental wait has no
-	// deadline; the empty snapshot waits the same way, until cancelled.
 	t.Run("NoMaxWait", func(t *testing.T) {
-		ch := waitEx(ctx, e.client, pc, "", nil)
-		defer func() { _, _ = methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc}) }()
-		stillBlocked(t, ch, 1200*time.Millisecond)
-		if _, err := methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc}); err != nil {
-			t.Fatal(err)
-		}
-		if r := receive(t, ch, 2*time.Second); !isFault[types.RequestCanceled](r.err) {
-			t.Fatalf("got %+v, want RequestCanceled", r)
+		ch := make(chan waitResult, 1)
+		go func() {
+			start := time.Now()
+			res, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{This: pc})
+			r := waitResult{err: err, elapsed: time.Since(start)}
+			if err == nil {
+				r.update = res.Returnval
+			}
+			ch <- r
+		}()
+		wantEmptyAfterCap(t, receive(t, ch, 5*time.Second))
+	})
+
+	// maxWaitSeconds below the cap ends the wait first.
+	t.Run("MaxWaitBelowCap", func(t *testing.T) {
+		t.Cleanup(sim.SetEmptyWaitCap(10 * time.Second))
+		r := receive(t, waitEx(ctx, e.client, pc, "", types.NewInt32(1)), 5*time.Second)
+		if r.err != nil || r.update != nil || r.elapsed < 980*time.Millisecond || r.elapsed > 2*time.Second {
+			t.Fatalf("got %+v after %v (err %v), want no returnval after 1 s", r.update, r.elapsed, r.err)
 		}
 	})
 
+	// WaitForUpdates has no empty answer: at the cap it answers the bare
+	// version vcsim always gave.
 	t.Run("LegacyWaitForUpdates", func(t *testing.T) {
+		begin := time.Now()
+		res, err := methods.WaitForUpdates(ctx, e.client, &types.WaitForUpdates{This: pc})
+		if err != nil || res.Returnval.Version == "" || len(res.Returnval.FilterSet) != 0 {
+			t.Fatalf("got %+v (err %v)", res, err)
+		}
+		if time.Since(begin) < testCap-20*time.Millisecond {
+			t.Fatalf("answered after %v", time.Since(begin))
+		}
+	})
+
+	t.Run("LegacyCancel", func(t *testing.T) {
+		t.Cleanup(sim.SetEmptyWaitCap(10 * time.Second))
 		ch := make(chan error, 1)
 		go func() {
 			_, err := methods.WaitForUpdates(ctx, e.client, &types.WaitForUpdates{This: pc})
 			ch <- err
 		}()
-		defer func() { _, _ = methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc}) }()
-		select {
-		case err := <-ch:
-			t.Fatalf("WaitForUpdates answered at once: %v", err)
-		case <-time.After(500 * time.Millisecond):
-		}
+		time.Sleep(100 * time.Millisecond)
 		if _, err := methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc}); err != nil {
 			t.Fatal(err)
 		}
@@ -224,94 +250,16 @@ func TestSnapshotWithDataAnswersAtOnce(t *testing.T) {
 	}
 }
 
-func serverWaiting() bool {
-	buf := make([]byte, 1<<20)
-	n := runtime.Stack(buf, true)
-	return strings.Contains(string(buf[:n]), "(*propertyCollector).waitEmpty")
-}
-
-func TestEmptySnapshotWaitEndsEarly(t *testing.T) {
+func TestEmptySnapshotWaitWakes(t *testing.T) {
 	ctx := context.Background()
-	long := types.NewInt32(30)
-
-	t.Run("ClientDisconnect", func(t *testing.T) {
-		e := start(t, "wait-disconnect")
-		pc := e.client.ServiceContent.PropertyCollector
-		cctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-		defer cancel()
-		r := receive(t, waitEx(cctx, e.client, pc, "", long), 5*time.Second)
-		if r.err == nil {
-			t.Fatal("client wait should have been cut off")
-		}
-		deadline := time.Now().Add(3 * time.Second)
-		for serverWaiting() {
-			if time.Now().After(deadline) {
-				t.Fatal("server wait still running after the client went away")
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-	})
-
-	t.Run("CancelWaitForUpdates", func(t *testing.T) {
-		e := start(t, "wait-cancel")
-		pc := e.client.ServiceContent.PropertyCollector
-		ch := waitEx(ctx, e.client, pc, "", long)
-		stillBlocked(t, ch, 300*time.Millisecond)
-		if _, err := methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc}); err != nil {
-			t.Fatal(err)
-		}
-		if r := receive(t, ch, 2*time.Second); !isFault[types.RequestCanceled](r.err) {
-			t.Fatalf("got %+v, want RequestCanceled", r)
-		}
-	})
-
-	t.Run("Logout", func(t *testing.T) {
-		e := start(t, "wait-logout")
-		pc := e.client.ServiceContent.PropertyCollector
-		ch := waitEx(ctx, e.client, pc, "", long)
-		stillBlocked(t, ch, 300*time.Millisecond)
-		if err := session.NewManager(e.client).Logout(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if r := receive(t, ch, 2*time.Second); !isFault[types.NotAuthenticated](r.err) {
-			t.Fatalf("got %+v, want NotAuthenticated", r)
-		}
-	})
-
-	t.Run("TerminateSession", func(t *testing.T) {
-		e := start(t, "wait-terminate")
-		c, key := secondSession(t, e)
-		pc := c.ServiceContent.PropertyCollector
-		ch := waitEx(ctx, c, pc, "", long)
-		stillBlocked(t, ch, 300*time.Millisecond)
-		if _, err := methods.TerminateSession(ctx, e.client, &types.TerminateSession{This: *e.client.ServiceContent.SessionManager, SessionId: []string{key}}); err != nil {
-			t.Fatal(err)
-		}
-		if r := receive(t, ch, 2*time.Second); !isFault[types.NotAuthenticated](r.err) {
-			t.Fatalf("got %+v, want NotAuthenticated", r)
-		}
-	})
-
-	t.Run("SimulatorClose", func(t *testing.T) {
-		e := start(t, "wait-close")
-		pc := e.client.ServiceContent.PropertyCollector
-		ch := waitEx(ctx, e.client, pc, "", long)
-		stillBlocked(t, ch, 300*time.Millisecond)
-		closed := make(chan struct{})
-		go func() { e.sim.Close(); close(closed) }()
-		receive(t, ch, 3*time.Second)
-		select {
-		case <-closed:
-		case <-time.After(3 * time.Second):
-			t.Fatal("Close blocked behind the wait")
-		}
-	})
+	long := types.NewInt32(600)
 
 	t.Run("FilterCreated", func(t *testing.T) {
+		t.Cleanup(sim.SetEmptyWaitCap(10 * time.Second))
 		e := start(t, "wait-filter")
 		pc := e.client.ServiceContent.PropertyCollector
 		ch := waitEx(ctx, e.client, pc, "", long)
-		stillBlocked(t, ch, 300*time.Millisecond)
+		stillBlocked(t, ch, 100*time.Millisecond)
 		f := clusterFilter(t, e, e.client, pc)
 		r := receive(t, ch, 2*time.Second)
 		if r.err != nil || r.update == nil || r.update.Version == "" {
@@ -330,4 +278,174 @@ func TestEmptySnapshotWaitEndsEarly(t *testing.T) {
 			t.Fatalf("incremental: %+v after %v (err %v)", r.update, r.elapsed, r.err)
 		}
 	})
+
+	// The default collector has one reference for every session; a filter
+	// in another session must not wake this one.
+	t.Run("FilterInOtherSession", func(t *testing.T) {
+		shortCap(t)
+		e := start(t, "wait-other")
+		pc := e.client.ServiceContent.PropertyCollector
+		ch := waitEx(ctx, e.client, pc, "", long)
+		stillBlocked(t, ch, 50*time.Millisecond)
+		c, _ := secondSession(t, e)
+		clusterFilter(t, e, c, c.ServiceContent.PropertyCollector)
+		wantEmptyAfterCap(t, receive(t, ch, 5*time.Second))
+	})
+
+	t.Run("CreateFilterThatMatchesNothing", func(t *testing.T) {
+		shortCap(t)
+		e := start(t, "wait-nothing")
+		pc := e.client.ServiceContent.PropertyCollector
+		ch := waitEx(ctx, e.client, pc, "", long)
+		stillBlocked(t, ch, 50*time.Millisecond)
+		emptyViewFilter(t, e, pc)
+		wantEmptyAfterCap(t, receive(t, ch, 5*time.Second))
+	})
+
+	t.Run("CancelWaitForUpdates", func(t *testing.T) {
+		t.Cleanup(sim.SetEmptyWaitCap(10 * time.Second))
+		e := start(t, "wait-cancel")
+		pc := e.client.ServiceContent.PropertyCollector
+		ch := waitEx(ctx, e.client, pc, "", long)
+		stillBlocked(t, ch, 100*time.Millisecond)
+		if _, err := methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc}); err != nil {
+			t.Fatal(err)
+		}
+		if r := receive(t, ch, 2*time.Second); !isFault[types.RequestCanceled](r.err) {
+			t.Fatalf("got %+v, want RequestCanceled", r)
+		}
+	})
+
+	// A second first wait cancels the first, the resync rule of #33; each
+	// is woken: the first by that cancel, the second by a new filter.
+	t.Run("TwoWaitsOneCollector", func(t *testing.T) {
+		t.Cleanup(sim.SetEmptyWaitCap(10 * time.Second))
+		e := start(t, "wait-two")
+		pc := e.client.ServiceContent.PropertyCollector
+		first := waitEx(ctx, e.client, pc, "", long)
+		stillBlocked(t, first, 100*time.Millisecond)
+		second := waitEx(ctx, e.client, pc, "", long)
+		if r := receive(t, first, 2*time.Second); !isFault[types.RequestCanceled](r.err) {
+			t.Fatalf("first: got %+v, want RequestCanceled", r)
+		}
+		stillBlocked(t, second, 100*time.Millisecond)
+		f := clusterFilter(t, e, e.client, pc)
+		r := receive(t, second, 2*time.Second)
+		if r.err != nil || r.update == nil || len(r.update.FilterSet) != 1 || r.update.FilterSet[0].Filter != f {
+			t.Fatalf("second: got %+v (err %v)", r.update, r.err)
+		}
+	})
+
+	t.Run("Logout", func(t *testing.T) {
+		shortCap(t)
+		e := start(t, "wait-logout")
+		pc := e.client.ServiceContent.PropertyCollector
+		ch := waitEx(ctx, e.client, pc, "", long)
+		stillBlocked(t, ch, 50*time.Millisecond)
+		if err := session.NewManager(e.client).Logout(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if r := receive(t, ch, 3*time.Second); !isFault[types.NotAuthenticated](r.err) {
+			t.Fatalf("got %+v, want NotAuthenticated at the cap", r)
+		}
+	})
+
+	t.Run("SimulatorClose", func(t *testing.T) {
+		t.Cleanup(sim.SetEmptyWaitCap(10 * time.Second))
+		e := start(t, "wait-close")
+		pc := e.client.ServiceContent.PropertyCollector
+		ch := waitEx(ctx, e.client, pc, "", long)
+		stillBlocked(t, ch, 100*time.Millisecond)
+		closed := make(chan struct{})
+		begin := time.Now()
+		go func() { e.sim.Close(); close(closed) }()
+		receive(t, ch, 3*time.Second)
+		select {
+		case <-closed:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Close blocked behind the wait")
+		}
+		if time.Since(begin) > time.Second {
+			t.Fatalf("Close took %v", time.Since(begin))
+		}
+	})
+}
+
+// reviewListFilter makes an empty ListView and a filter on it that the
+// cluster's hosts do not match.
+func reviewListFilter(t *testing.T, c *vim25.Client, pc types.ManagedObjectReference) (types.ManagedObjectReference, types.ManagedObjectReference) {
+	t.Helper()
+	ctx := context.Background()
+	v, err := methods.CreateListView(ctx, c, &types.CreateListView{This: *c.ServiceContent.ViewManager})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := methods.CreateFilter(ctx, c, &types.CreateFilter{This: pc, Spec: types.PropertyFilterSpec{
+		PropSet:   []types.PropertySpec{{Type: "ClusterComputeResource", PathSet: []string{"name"}}},
+		ObjectSet: []types.ObjectSpec{{Obj: v.Returnval, Skip: types.NewBool(true), SelectSet: []types.BaseSelectionSpec{&types.TraversalSpec{Type: "ListView", Path: "view"}}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v.Returnval, f.Returnval
+}
+
+// The review's race reproducer (review of 147cd20): a parked wait while
+// views change, incremental waits run and filters come and go. Without
+// -race it checks that the parked wait still answers. Under -race it
+// reports a race inside vendored vcsim: an empty-version snapshot writes
+// PropertyCollector.pending while a concurrent incremental wait reads it.
+// main's own first-wait path races the same way with no parked wait
+// involved (#58, PR 66), so it is skipped there until that is fixed.
+func TestReviewConcurrentCollectorRace(t *testing.T) {
+	if raceEnabled {
+		t.Skip("pre-existing vcsim race on PropertyCollector.pending, also on main")
+	}
+	t.Cleanup(sim.SetEmptyWaitCap(2 * time.Second))
+	e := start(t, "review-race")
+	ctx := context.Background()
+	pc := e.client.ServiceContent.PropertyCollector
+	view, _ := reviewListFilter(t, e.client, pc)
+	ch := waitEx(ctx, e.client, pc, "", types.NewInt32(2))
+	stillBlocked(t, ch, 100*time.Millisecond)
+
+	starts := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-starts
+		for i := 0; i < 20; i++ {
+			_, _ = methods.ModifyListView(ctx, e.client, &types.ModifyListView{
+				This: view, Add: []types.ManagedObjectReference{e.cl().Hosts[0]},
+			})
+		}
+	})
+	wg.Go(func() {
+		<-starts
+		for i := 0; i < 15; i++ {
+			_, _ = methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{
+				This: pc, Version: "-", Options: &types.WaitOptions{
+					MaxWaitSeconds: types.NewInt32(0),
+				},
+			})
+		}
+	})
+	wg.Go(func() {
+		<-starts
+		for i := 0; i < 20; i++ {
+			f, err := methods.CreateFilter(ctx, e.client, &types.CreateFilter{
+				This: pc,
+				Spec: types.PropertyFilterSpec{
+					PropSet:   []types.PropertySpec{{Type: "VirtualApp", PathSet: []string{"name"}}},
+					ObjectSet: []types.ObjectSpec{{Obj: e.cl().Ref}},
+				},
+			})
+			if err == nil {
+				_, _ = methods.DestroyPropertyFilter(ctx, e.client, &types.DestroyPropertyFilter{This: f.Returnval})
+			}
+		}
+	})
+	close(starts)
+	wg.Wait()
+	_, _ = methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc})
+	receive(t, ch, 3*time.Second)
 }

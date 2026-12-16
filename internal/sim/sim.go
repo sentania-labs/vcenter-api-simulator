@@ -121,6 +121,10 @@ type Simulator struct {
 	tasks    *taskWaiter
 	registry *registry.Registry
 
+	// closed is closed by Close, ending parked collector waits.
+	closed    chan struct{}
+	closeOnce sync.Once
+
 	dcs   map[*topology.Datacenter]*dcRefs
 	hosts map[*topology.Host]*simulator.HostSystem
 
@@ -182,7 +186,7 @@ func New(opts Options) (*Simulator, error) {
 		}
 		return nil, fmt.Errorf("sim: create model: %w", err)
 	}
-	s := &Simulator{Topology: topo, Catalog: cat, model: m, registry: opts.Registry, dcs: map[*topology.Datacenter]*dcRefs{}, hosts: map[*topology.Host]*simulator.HostSystem{}}
+	s := &Simulator{closed: make(chan struct{}), Topology: topo, Catalog: cat, model: m, registry: opts.Registry, dcs: map[*topology.Datacenter]*dcRefs{}, hosts: map[*topology.Host]*simulator.HostSystem{}}
 	s.home, err = os.MkdirTemp("", "vcsimulator-")
 	if err != nil {
 		m.Remove()
@@ -206,7 +210,7 @@ func New(opts Options) (*Simulator, error) {
 			creds[n] = p
 		}
 	}
-	collector := &propertyCollector{}
+	collector := &propertyCollector{closed: s.closed}
 	collector.Self = m.ServiceContent.PropertyCollector
 	m.Service.Context.Map.Put(collector)
 	index := m.Service.Context.Map.Get(*m.ServiceContent.SearchIndex).(*simulator.SearchIndex)
@@ -224,7 +228,7 @@ func New(opts Options) (*Simulator, error) {
 	s.server = m.Service.NewServer()
 	signOnSettings(m, opts.PublicAddress)
 	vsanhealth.Install(m.Service, s.Env)
-	h := &handler{mux: m.Service.ServeMux, cat: cat, env: s.Env, strictLogin: len(creds) > 0 || opts.Authenticate != nil, role: opts.UserRole, registry: m.Service.Context.Map, waits: newWaitHub(), rest: restSessions{tokens: map[string]restSession{}, credentials: creds, check: opts.Authenticate, registry: m.Service.Context.Map, catalog: cat, publicAddress: opts.PublicAddress, network: network}, license: *newLicenseSessions(creds, opts.Authenticate), tls: opts.Certificate}
+	h := &handler{mux: m.Service.ServeMux, cat: cat, env: s.Env, strictLogin: len(creds) > 0 || opts.Authenticate != nil, role: opts.UserRole, registry: m.Service.Context.Map, rest: restSessions{tokens: map[string]restSession{}, credentials: creds, check: opts.Authenticate, registry: m.Service.Context.Map, catalog: cat, publicAddress: opts.PublicAddress, network: network}, license: *newLicenseSessions(creds, opts.Authenticate), tls: opts.Certificate}
 	h.timeout.Store(int64(opts.SessionTimeout))
 	h.rest.timeout = &h.timeout
 	h.rest.access = &h.accessMu
@@ -236,7 +240,6 @@ func New(opts Options) (*Simulator, error) {
 	h.rest.bearer = h.bearerUser
 	h.rest.exchange = h.exchangeToken
 	s.Handler = h
-	waitHubs.Store(h.registry, h.waits)
 	s.SetLicensing(opts.Licensing)
 	return s, nil
 }
@@ -244,12 +247,11 @@ func New(opts Options) (*Simulator, error) {
 // Close ends attached stats streams, stops the internal server, and removes
 // vcsim's temporary files.
 func (s *Simulator) Close() {
+	// Parked collector waits answer first: the server's Close waits for
+	// every request in flight.
+	s.closeOnce.Do(func() { close(s.closed) })
 	if h, ok := s.Handler.(*handler); ok {
 		h.rest.closeStats()
-		// Release long collector waits first: the server's Close waits
-		// for every request in flight.
-		h.waits.close()
-		waitHubs.Delete(h.registry)
 	}
 	if s.server != nil {
 		s.server.Close()
@@ -1002,7 +1004,6 @@ type handler struct {
 	timeout     atomic.Int64
 	role        func(string) string
 	registry    *simulator.Registry
-	waits       *waitHub
 	rest        restSessions
 	license     licenseSessions
 	// signedIn holds the keys of sessions an /sdk answer set as the login
@@ -1201,11 +1202,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case strings.HasPrefix(r.URL.Path, "/sdk"):
 				defer h.noteLogins(w)
-				if bytes.Contains(body, []byte("WaitForUpdates")) {
-					if op := soapOperation(body); op == "WaitForUpdatesEx" || op == "WaitForUpdates" {
-						defer h.waits.track(r, body)()
-					}
-				}
 				if h.strictLogin && otherLogins.Match(body) {
 					invalidLogin(w)
 					return

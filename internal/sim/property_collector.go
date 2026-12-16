@@ -4,9 +4,11 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vmware/govmomi/simulator"
+	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/soap"
@@ -21,22 +23,39 @@ type propertyCollector struct {
 	active  *simulator.PropertyCollector
 	waitMu  sync.Mutex
 	stateMu sync.RWMutex
-	// empty holds the empty-version waits now blocked on this collector.
-	emptyMu sync.Mutex
-	empty   map[*emptyWait]struct{}
+	// Wake-ups for parked empty-version waits. vcsim gives every session
+	// its own instance of the default collector, so this state is per
+	// session and collector. Each channel is closed to wake every wait
+	// parked on it, then replaced.
+	wakeMu   sync.Mutex
+	filtered chan struct{}
+	canceled chan struct{}
+	// closed is set on the default collector New registers; Close closes
+	// it so parked waits answer before the server stops.
+	closed chan struct{}
 }
 
-// emptyWait is an empty-version wait whose snapshot held nothing. It ends
-// early when the client cancels or creates a filter on the collector.
-type emptyWait struct {
-	cancel chan struct{}
-	filter chan struct{}
+type wakeups struct{ filtered, canceled <-chan struct{} }
+
+func (p *propertyCollector) wakeups() wakeups {
+	p.wakeMu.Lock()
+	defer p.wakeMu.Unlock()
+	if p.filtered == nil {
+		p.filtered = make(chan struct{})
+	}
+	if p.canceled == nil {
+		p.canceled = make(chan struct{})
+	}
+	return wakeups{p.filtered, p.canceled}
 }
 
-func signal(ch chan struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
+// wake wakes every wait parked on *ch.
+func (p *propertyCollector) wake(ch *chan struct{}) {
+	p.wakeMu.Lock()
+	defer p.wakeMu.Unlock()
+	if *ch != nil {
+		close(*ch)
+		*ch = nil
 	}
 }
 
@@ -85,11 +104,7 @@ func (p *propertyCollector) Get() mo.Reference {
 // Cancellation can arrive while a wait is in progress. Keep the delegate
 // alive through the call instead of overwriting a mutex used by its handlers.
 func (p *propertyCollector) CancelWaitForUpdates(req *types.CancelWaitForUpdates) soap.HasFault {
-	p.emptyMu.Lock()
-	for w := range p.empty {
-		signal(w.cancel)
-	}
-	p.emptyMu.Unlock()
+	p.wake(&p.canceled)
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
 	return p.delegate().CancelWaitForUpdates(req)
@@ -100,11 +115,7 @@ func (p *propertyCollector) CreateFilter(ctx *simulator.Context, req *types.Crea
 	response := p.delegate().CreateFilter(ctx, req)
 	p.stateMu.Unlock()
 	if response.Fault() == nil {
-		p.emptyMu.Lock()
-		for w := range p.empty {
-			signal(w.filter)
-		}
-		p.emptyMu.Unlock()
+		p.wake(&p.filtered)
 	}
 	return response
 }
@@ -218,55 +229,37 @@ func (p *propertyCollector) WaitForUpdates(ctx *simulator.Context, req *types.Wa
 	if body.Res != nil && body.Res.Returnval != nil {
 		result.Res = &types.WaitForUpdatesResponse{Returnval: *body.Res.Returnval}
 	} else if result.Fault_ == nil {
-		// WaitForUpdates has no empty answer: it only ends without
-		// updates when the wait is cut off.
-		result.Fault_ = simulator.Fault("", new(types.RequestCanceled))
+		// WaitForUpdates has no empty answer. A parked wait that runs out
+		// its cap answers the bare version vcsim gave before.
+		result.Res = &types.WaitForUpdatesResponse{Returnval: types.UpdateSet{Version: "-"}}
 	}
 	return result
 }
 
 func (p *propertyCollector) WaitForUpdatesEx(ctx *simulator.Context, req *types.WaitForUpdatesEx) soap.HasFault {
-	if req.Version != "" {
-		p.stateMu.RLock()
-		delegate := p.delegate()
-		p.stateMu.RUnlock()
-		return shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, req))
+	var wake wakeups
+	if req.Version == "" {
+		// A resync must not queue behind an orphaned incremental long poll.
+		// Serialize delegate replacement, cancel its old wait, and retain the
+		// selected delegate without holding this lock across a blocking call.
+		// Take the wake-ups after that cancel and before the snapshot, so a
+		// filter created meanwhile still wakes a parked wait.
+		p.waitMu.Lock()
+		p.CancelWaitForUpdates(&types.CancelWaitForUpdates{This: req.This})
+		wake = p.wakeups()
+		p.restartSnapshot(ctx)
 	}
-	// A resync must not queue behind an orphaned incremental long poll, so
-	// it cancels the old wait first. It registers before taking the
-	// snapshot, so a filter created meanwhile is not missed.
-	p.waitMu.Lock()
-	p.CancelWaitForUpdates(&types.CancelWaitForUpdates{This: req.This})
-	w := &emptyWait{cancel: make(chan struct{}, 1), filter: make(chan struct{}, 1)}
-	p.emptyMu.Lock()
-	if p.empty == nil {
-		p.empty = map[*emptyWait]struct{}{}
-	}
-	p.empty[w] = struct{}{}
-	p.emptyMu.Unlock()
-	p.waitMu.Unlock()
-	defer func() {
-		p.emptyMu.Lock()
-		delete(p.empty, w)
-		p.emptyMu.Unlock()
-	}()
-	response := p.snapshot(ctx, req)
-	if !emptySnapshot(response) {
-		return response
-	}
-	return p.waitEmpty(ctx, req, w, response.(*methods.WaitForUpdatesExBody).Res.Returnval.Version)
-}
-
-// snapshot restarts the collector's filters and collects their full state,
-// without blocking.
-func (p *propertyCollector) snapshot(ctx *simulator.Context, req *types.WaitForUpdatesEx) soap.HasFault {
-	p.waitMu.Lock()
-	p.restartSnapshot(ctx)
 	p.stateMu.RLock()
 	delegate := p.delegate()
 	p.stateMu.RUnlock()
-	p.waitMu.Unlock()
-	return shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, req))
+	if req.Version == "" {
+		p.waitMu.Unlock()
+	}
+	response := shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, req))
+	if req.Version == "" && emptySnapshot(response) {
+		return p.park(ctx, req, wake)
+	}
+	return response
 }
 
 func shapeResponse(ctx *simulator.Context, response soap.HasFault) soap.HasFault {
@@ -287,75 +280,81 @@ func emptySnapshot(response soap.HasFault) bool {
 	return len(set.FilterSet) == 0 && (set.Truncated == nil || !*set.Truncated)
 }
 
-// emptyWaitPoll is how often a blocked empty-version wait looks for objects
-// entering its filters and for its session ending.
-const emptyWaitPoll = 50 * time.Millisecond
+// emptyWaitCap bounds a parked wait. Answering empty before the client's
+// maxWaitSeconds is valid: the client asks again.
+var emptyWaitCap atomic.Int64
 
-// waitEmpty blocks an empty-version wait whose snapshot held nothing, as a
-// real vCenter does: up to maxWaitSeconds (none: no limit, as vcsim's
-// incremental wait), then a response without returnval. vcsim instead
-// answered at once with a bare version, which VMware's Java client re-asks
-// in a tight loop. It answers early with the update when an object enters a
-// filter or a filter is created, with RequestCanceled on
-// CancelWaitForUpdates, with NotAuthenticated when the session ends, and
-// without returnval when the client goes away or the simulator closes.
-func (p *propertyCollector) waitEmpty(ctx *simulator.Context, req *types.WaitForUpdatesEx, w *emptyWait, version string) soap.HasFault {
+func init() { emptyWaitCap.Store(int64(30 * time.Second)) }
+
+// park holds an empty-version wait whose snapshot held nothing, as a real
+// vCenter does, instead of answering at once with a bare version, which
+// VMware's Java client re-asks in a tight loop. It answers without
+// returnval after min(maxWaitSeconds, cap) (no maxWaitSeconds: the cap; 0:
+// at once) or when the simulator closes; with RequestCanceled on
+// CancelWaitForUpdates; and when a filter is created on this collector it
+// takes the snapshot again and answers it if it has data. It does not call
+// into vcsim otherwise, so an object entering an existing filter is only
+// seen on the client's next call.
+func (p *propertyCollector) park(ctx *simulator.Context, req *types.WaitForUpdatesEx, wake wakeups) soap.HasFault {
 	empty := &methods.WaitForUpdatesExBody{Res: &types.WaitForUpdatesExResponse{}}
-	var timeout <-chan time.Time
+	limit := time.Duration(emptyWaitCap.Load())
 	if req.Options != nil && req.Options.MaxWaitSeconds != nil {
 		switch max := *req.Options.MaxWaitSeconds; {
 		case max == 0:
 			return empty
-		case max > 0:
-			timer := time.NewTimer(time.Duration(max) * time.Second)
-			defer timer.Stop()
-			timeout = timer.C
+		case max > 0 && time.Duration(max)*time.Second < limit:
+			limit = time.Duration(max) * time.Second
 		}
 	}
-	var gone, closed <-chan struct{}
-	if hub := hubFor(ctx.Map); hub != nil {
-		closed = hub.closed
-		if ctx.Session != nil {
-			gone = hub.requestDone(ctx.Session.Key, req.This.Value)
-		}
-	}
-	poll := time.NewTicker(emptyWaitPoll)
-	defer poll.Stop()
-	var maxObjects int32
-	if req.Options != nil {
-		maxObjects = req.Options.MaxObjectUpdates
-	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	closed := closedChannel(ctx)
 	for {
 		select {
-		case <-timeout:
-			return empty
-		case <-gone:
+		case <-timer.C:
+			if !sessionActive(ctx) {
+				return notAuthenticated()
+			}
 			return empty
 		case <-closed:
 			return empty
-		case <-w.cancel:
+		case <-wake.canceled:
 			return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.RequestCanceled))}
-		case <-w.filter:
-			response := p.snapshot(ctx, req)
-			if !emptySnapshot(response) {
-				return response
-			}
-			version = response.(*methods.WaitForUpdatesExBody).Res.Returnval.Version
-		case <-poll.C:
+		case <-wake.filtered:
 			if !sessionActive(ctx) {
-				return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.NotAuthenticated))}
+				return notAuthenticated()
 			}
-			// One non-blocking incremental pass: objects that entered a
-			// filter since the snapshot.
+			// The same steps as a first wait, without cancelling this one.
+			p.waitMu.Lock()
+			wake.filtered = p.wakeups().filtered
+			p.restartSnapshot(ctx)
 			p.stateMu.RLock()
 			delegate := p.delegate()
 			p.stateMu.RUnlock()
-			response := shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, &types.WaitForUpdatesEx{This: req.This, Version: version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(0), MaxObjectUpdates: maxObjects}}))
-			if body := response.(*methods.WaitForUpdatesExBody); body.Fault_ != nil || (body.Res != nil && body.Res.Returnval != nil) {
+			p.waitMu.Unlock()
+			response := shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, req))
+			if !emptySnapshot(response) {
 				return response
 			}
 		}
 	}
+}
+
+func notAuthenticated() soap.HasFault {
+	return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.NotAuthenticated))}
+}
+
+// closedChannel is the simulator's close signal, held by the default
+// collector New registered. Every session's collector finds it there.
+func closedChannel(ctx *simulator.Context) <-chan struct{} {
+	si, ok := ctx.Map.Get(vim25.ServiceInstance).(*simulator.ServiceInstance)
+	if !ok {
+		return nil
+	}
+	if root, ok := ctx.Map.Get(si.Content.PropertyCollector).(*propertyCollector); ok {
+		return root.closed
+	}
+	return nil
 }
 
 func sessionActive(ctx *simulator.Context) bool {
