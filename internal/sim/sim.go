@@ -1203,6 +1203,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					invalidTicket(w)
 					return
 				}
+				if bytes.Contains(body, []byte("Fetch")) && soapOperation(body) == "Fetch" {
+					cookie, err := r.Cookie(soap.SessionCookieName)
+					shape := &fetchShape{ResponseWriter: w, typ: decodeSOAPRequest(body).targetType, signed: err == nil && h.liveSession(cookie.Value)}
+					defer shape.finish()
+					w = shape
+				}
 				if bytes.Contains(body, []byte("Extension")) {
 					switch op := soapOperation(body); {
 					case extensionWrites[op]:

@@ -132,8 +132,13 @@ type noted struct {
 // Note tells the capture wrapped around a handler whether the request it is
 // serving went unanswered (the simulator has no answer for it) and which
 // tool sent it. Without a note the capture judges by status and fault alone.
+// A handler that noted its own answer as answered keeps that verdict when a
+// layer around it, which reads only status and fault, notes the request again.
 func Note(r *http.Request, unanswered bool, client, agent string) {
 	if v, ok := r.Context().Value(notedKey{}).(*noted); ok {
+		if v.set && !v.unanswered {
+			unanswered = false
+		}
 		v.set, v.unanswered, v.client, v.agent = true, unanswered, client, agent
 	}
 }
