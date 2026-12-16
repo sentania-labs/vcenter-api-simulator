@@ -83,7 +83,7 @@ func (p *propertyCollector) restartSnapshot(ctx *simulator.Context) {
 		ctx.Session.Remove(ctx, freshRef)
 		fresh.Self = ref
 		ctx.Session.Put(fresh)
-		ctx.Map.AddHandler(fresh)
+		addFilterListener(ctx, fresh)
 		p.active.Filter[len(p.active.Filter)-1] = ref
 	}
 }
@@ -115,11 +115,40 @@ func (p *propertyCollector) CancelWaitForUpdates(req *types.CancelWaitForUpdates
 func (p *propertyCollector) CreateFilter(ctx *simulator.Context, req *types.CreateFilter) soap.HasFault {
 	p.stateMu.Lock()
 	response := p.delegate().CreateFilter(ctx, req)
+	if body, ok := response.(*methods.CreateFilterBody); ok && body.Res != nil {
+		if f, ok := ctx.Session.Get(body.Res.Returnval).(*simulator.PropertyFilter); ok {
+			addFilterListener(ctx, f)
+		}
+	}
 	p.stateMu.Unlock()
 	if response.Fault() == nil {
 		p.wake(&p.filtered)
 	}
 	return response
+}
+
+// listViewFilter is the registry listener of a filter that traverses a
+// ListView. vcsim's own listener makes the filter forget every object it
+// has sent whenever that view changes, so each ModifyListView re-entered
+// the whole view; a real vCenter enters only the added objects. The
+// collector still sees the view change and enters what is new. An object
+// removed from the view gets no leave, as in vcsim.
+type listViewFilter struct{ *simulator.PropertyFilter }
+
+func (listViewFilter) UpdateObject(*simulator.Context, mo.Reference, []types.PropertyChange) {}
+
+// addFilterListener registers f's listener: vcsim's own, or listViewFilter
+// for a filter that traverses a ListView. The registry keys listeners by
+// reference, so this replaces any earlier one and DestroyPropertyFilter
+// still removes it.
+func addFilterListener(ctx *simulator.Context, f *simulator.PropertyFilter) {
+	for _, set := range f.Spec.ObjectSet {
+		if set.Obj.Type == "ListView" && len(set.SelectSet) != 0 {
+			ctx.Map.AddHandler(listViewFilter{f})
+			return
+		}
+	}
+	ctx.Map.AddHandler(f)
 }
 
 func (p *propertyCollector) DestroyPropertyCollector(ctx *simulator.Context, req *types.DestroyPropertyCollector) soap.HasFault {
