@@ -1189,9 +1189,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if h.datastoreFetch(w, r, body) {
 				return
 			}
-			if h.unsetFetch(w, r, body) {
-				return
-			}
 			if h.currentSessionNull(w, r, body) {
 				return
 			}
@@ -1207,7 +1204,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if bytes.Contains(body, []byte("Fetch")) && soapOperation(body) == "Fetch" {
-					shape := &fetchShape{ResponseWriter: w}
+					cookie, err := r.Cookie(soap.SessionCookieName)
+					shape := &fetchShape{ResponseWriter: w, typ: decodeSOAPRequest(body).targetType, signed: err == nil && h.liveSession(cookie.Value)}
 					defer shape.finish()
 					w = shape
 				}

@@ -4,16 +4,15 @@ import (
 	"bytes"
 	"encoding/xml"
 	"net/http"
-	"strings"
-
-	"github.com/vmware/govmomi/vim25/soap"
-	"github.com/vmware/govmomi/vim25/types"
+	"regexp"
 )
 
 // A Fetch of a property that the vSphere API defines for the type but the
 // object has not set is answered by a real vCenter with HTTP 200 and an empty
 // FetchResponse: no returnval and no fault. The vendored simulator answers two
-// such reads wrongly. A property its object model does not carry at all
+// such reads wrongly. The normal /sdk handling runs in full (session, activity,
+// path, superclass references, decoding) and only these two answers are
+// rewritten afterwards. A property its object model does not carry at all
 // (networkBootMode on a compute resource) is an InvalidProperty fault. A
 // property the model carries but the object leaves unset (hciConfig on a
 // cluster) comes back as a RetrievePropertiesExResponse, which is not a
@@ -30,29 +29,17 @@ type emptyFetchResponse struct {
 	XMLName xml.Name `xml:"urn:vim25 FetchResponse"`
 }
 
-// unsetFetch answers a Fetch of an unmodelled API property for an object of
-// that type, for a signed-in session. Anything else is left to the mux.
-func (h *handler) unsetFetch(w http.ResponseWriter, r *http.Request, body []byte) bool {
-	req := decodeSOAPRequest(body)
-	if req.operation != "Fetch" || len(req.texts) != 1 || !unmodelledProperties[req.targetType][strings.TrimSpace(req.texts[0])] {
-		return false
-	}
-	cookie, err := r.Cookie(soap.SessionCookieName)
-	if err != nil || !h.liveSOAPSession(cookie.Value) {
-		return false
-	}
-	if h.registry.Get(types.ManagedObjectReference{Type: req.targetType, Value: req.this}) == nil {
-		return false
-	}
-	encodeSOAP(w, http.StatusOK, &emptyFetchResponse{})
-	return true
-}
+// invalidProperty reads the property name out of an InvalidProperty fault.
+var invalidProperty = regexp.MustCompile(`<InvalidPropertyFault[^>]*><name>([^<]*)</name>`)
 
 // fetchShape holds a Fetch answer back so that a property read the collector
-// answered as a RetrievePropertiesExResponse (the object has it unset) goes
-// out as the empty FetchResponse a real vCenter gives.
+// answered as a RetrievePropertiesExResponse (the object has it unset), or as
+// InvalidProperty for a listed API property the model lacks, goes out as the
+// empty FetchResponse a real vCenter gives.
 type fetchShape struct {
 	http.ResponseWriter
+	typ    string
+	signed bool // the request carries a session this server signed in
 	status int
 	body   bytes.Buffer
 }
@@ -72,6 +59,12 @@ func (f *fetchShape) finish() {
 	if f.status == http.StatusOK && bytes.Contains(f.body.Bytes(), []byte("<RetrievePropertiesExResponse")) {
 		encodeSOAP(f.ResponseWriter, http.StatusOK, &emptyFetchResponse{})
 		return
+	}
+	if f.signed && f.status == http.StatusInternalServerError {
+		if m := invalidProperty.FindSubmatch(f.body.Bytes()); m != nil && unmodelledProperties[f.typ][string(m[1])] {
+			encodeSOAP(f.ResponseWriter, http.StatusOK, &emptyFetchResponse{})
+			return
+		}
 	}
 	f.Header().Del("Content-Length")
 	f.ResponseWriter.WriteHeader(f.status)
