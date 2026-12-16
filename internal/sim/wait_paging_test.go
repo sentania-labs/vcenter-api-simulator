@@ -201,3 +201,89 @@ func TestListViewFilterListener(t *testing.T) {
 		t.Fatal("a listener is left for the destroyed filter")
 	}
 }
+
+// waitOnce answers one wait from version (no returnval is no update) and
+// lists each object's update kinds.
+func waitOnce(t *testing.T, c *vim25.Client, pc types.ManagedObjectReference, version string) (string, map[types.ManagedObjectReference][]types.ObjectUpdateKind) {
+	t.Helper()
+	got := map[types.ManagedObjectReference][]types.ObjectUpdateKind{}
+	r, err := methods.WaitForUpdatesEx(context.Background(), c, &types.WaitForUpdatesEx{This: pc, Version: version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(2)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Returnval == nil {
+		return version, got
+	}
+	for _, f := range r.Returnval.FilterSet {
+		for _, o := range f.ObjectSet {
+			got[o.Obj] = append(got[o.Obj], o.Kind)
+		}
+	}
+	return r.Returnval.Version, got
+}
+
+func rename(t *testing.T, c *vim25.Client, ref types.ManagedObjectReference, name string) {
+	t.Helper()
+	if _, err := methods.Rename_Task(context.Background(), c, &types.Rename_Task{This: ref, NewName: name}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A VM removed from the view gets no more updates, as when vcsim's own
+// listener reset the filter; an add after that enters only the added VM.
+func TestListViewRemovedMemberSilent(t *testing.T) {
+	p := startPaging(t)
+	a, b, c := p.vms[0], p.vms[1], p.vms[2]
+	view := p.listView(t, []types.ManagedObjectReference{a, b})
+	p.viewFilter(t, view, "ListView")
+	version, enters := drain(t, p.client, p.pc, "")
+	wantEnters(t, "first wait", enters, []types.ManagedObjectReference{a, b})
+	if _, err := methods.ModifyListView(context.Background(), p.client, &types.ModifyListView{This: view, Remove: []types.ManagedObjectReference{a}}); err != nil {
+		t.Fatal(err)
+	}
+	version, _ = waitOnce(t, p.client, p.pc, version)
+	rename(t, p.client, a, "removed-vm")
+	version, got := waitOnce(t, p.client, p.pc, version)
+	if kinds, ok := got[a]; ok {
+		t.Fatalf("removed VM %s still updated: %v", a, kinds)
+	}
+	p.modify(t, view, []types.ManagedObjectReference{c})
+	_, enters = drain(t, p.client, p.pc, version)
+	wantEnters(t, "add after remove", enters, []types.ManagedObjectReference{c})
+}
+
+// In a filter with a ListView root and a host root, a change to the host
+// re-enters the filter's objects as vcsim does, and an add to the view
+// still enters only the added VMs.
+func TestListViewMixedFilter(t *testing.T) {
+	p := startPaging(t)
+	host := p.cl().Hosts[0]
+	view := p.listView(t, p.vms[300:310])
+	f, err := methods.CreateFilter(context.Background(), p.client, &types.CreateFilter{This: p.pc, PartialUpdates: true, Spec: types.PropertyFilterSpec{
+		PropSet: []types.PropertySpec{{Type: "VirtualMachine", PathSet: []string{"name"}}},
+		ObjectSet: []types.ObjectSpec{
+			{Obj: view, Skip: types.NewBool(true), SelectSet: []types.BaseSelectionSpec{&types.TraversalSpec{Type: "ListView", Path: "view"}}},
+			{Obj: host, Skip: types.NewBool(true), SelectSet: []types.BaseSelectionSpec{&types.TraversalSpec{Type: "HostSystem", Path: "vm"}}},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f
+	version, first := drain(t, p.client, p.pc, "")
+	if len(first) <= 10 {
+		t.Fatalf("first wait entered %d VMs, want the view's 10 and the host's", len(first))
+	}
+	all := make([]types.ManagedObjectReference, 0, len(first))
+	for ref := range first {
+		all = append(all, ref)
+	}
+	if _, err := methods.EnterMaintenanceMode_Task(context.Background(), p.client, &types.EnterMaintenanceMode_Task{This: host}); err != nil {
+		t.Fatal(err)
+	}
+	version, enters := drain(t, p.client, p.pc, version)
+	wantEnters(t, "host change", enters, all)
+	p.modify(t, view, p.vms[310:320])
+	_, enters = drain(t, p.client, p.pc, version)
+	wantEnters(t, "add to view", enters, p.vms[310:320])
+}
