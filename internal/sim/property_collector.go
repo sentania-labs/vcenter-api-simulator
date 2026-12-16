@@ -2,6 +2,7 @@ package sim
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,8 @@ type propertyCollector struct {
 	stateMu sync.RWMutex
 	// destroyed is set, under waitMu, by DestroyPropertyCollector.
 	destroyed bool
+	// versions numbers the update sets clients see.
+	versions versionState
 	// Wake-ups for parked empty-version waits. vcsim gives every session
 	// its own instance of the default collector, so this state is per
 	// session and collector. Each channel is closed to wake every wait
@@ -315,13 +318,33 @@ func (p *propertyCollector) WaitForUpdates(ctx *simulator.Context, req *types.Wa
 		result.Res = &types.WaitForUpdatesResponse{Returnval: *body.Res.Returnval}
 	} else if result.Fault_ == nil {
 		// WaitForUpdates has no empty answer. A parked wait that runs out
-		// its cap answers the bare version vcsim gave before.
-		result.Res = &types.WaitForUpdatesResponse{Returnval: types.UpdateSet{Version: "-"}}
+		// its cap answers a bare version: the one sent, else the current.
+		version := req.Version
+		if version == "" {
+			version = p.versions.current()
+		}
+		result.Res = &types.WaitForUpdatesResponse{Returnval: types.UpdateSet{Version: version}}
 	}
 	return result
 }
 
+// WaitForUpdatesEx numbers what the client sees as vCenter does (capture
+// in #58). vcsim only tells an empty version from any other and answers
+// '-' and then 'P' on every page; versionState translates both ways.
 func (p *propertyCollector) WaitForUpdatesEx(ctx *simulator.Context, req *types.WaitForUpdatesEx) soap.HasFault {
+	inner := *req
+	if inner.Version != "" {
+		inner.Version = "-"
+	}
+	response := p.waitForUpdatesEx(ctx, &inner)
+	if body, ok := response.(*methods.WaitForUpdatesExBody); ok && body.Fault_ == nil && body.Res != nil && body.Res.Returnval != nil {
+		set := body.Res.Returnval
+		set.Version = p.versions.next(req.Version == "", set.Truncated != nil && *set.Truncated)
+	}
+	return response
+}
+
+func (p *propertyCollector) waitForUpdatesEx(ctx *simulator.Context, req *types.WaitForUpdatesEx) soap.HasFault {
 	var wake wakeups
 	if req.Version == "" {
 		// A resync must not queue behind an orphaned incremental long poll.
@@ -521,3 +544,51 @@ func shapeUpdates(ctx *simulator.Context, update *types.UpdateSet) {
 // filterWakeHook, set only by tests, runs after a parked wait chose a
 // filter wake and before it takes the snapshot again.
 var filterWakeHook atomic.Pointer[func()]
+
+// versionState numbers the update sets one collector delivers, as vCenter
+// does: the truncated pages of a set started with an empty version carry
+// 0_1, 0_2, ...; the pages of a later set carry <version>_1, ... (not
+// captured; the same form); a completed set carries an integer that rises
+// by one per delivered set, except that a resync ends at the current one.
+// A version the collector did not issue gets what it got before: vcsim
+// treats any non-empty version as current. The state lives in the
+// collector, so it goes with the collector and its session.
+type versionState struct {
+	mu    sync.Mutex
+	n     int    // the last completed set's version
+	first bool   // the open set began with an empty version
+	base  string // the open set's page prefix
+	pages int    // pages of the open set delivered; 0: no open set
+}
+
+// next returns the version of a delivered set and records it. first is a
+// set the client asked for with an empty version.
+func (v *versionState) next(first, truncated bool) string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if first {
+		v.pages = 0 // an empty version restarts the snapshot
+	}
+	if v.pages == 0 {
+		v.first = first
+		v.base = strconv.Itoa(v.n)
+		if first {
+			v.base = "0"
+		}
+	}
+	if truncated {
+		v.pages++
+		return v.base + "_" + strconv.Itoa(v.pages)
+	}
+	v.pages = 0
+	if !v.first || v.n == 0 {
+		v.n++
+	}
+	return strconv.Itoa(v.n)
+}
+
+func (v *versionState) current() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return strconv.Itoa(v.n)
+}
