@@ -999,7 +999,12 @@ type handler struct {
 	registry    *simulator.Registry
 	rest        restSessions
 	license     licenseSessions
-	tls         *serve.Certificate
+	// signedIn holds the keys of sessions an /sdk answer set as the login
+	// cookie: Login, LoginByToken and CloneSession. A clone ticket is never
+	// one of them, though govmomi keeps it in the same session list.
+	signedMu sync.Mutex
+	signedIn map[string]struct{}
+	tls      *serve.Certificate
 
 	sim       *Simulator
 	issuer    *signon.Issuer
@@ -1189,6 +1194,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			switch {
 			case strings.HasPrefix(r.URL.Path, "/sdk"):
+				defer h.noteLogins(w)
 				if h.strictLogin && otherLogins.Match(body) {
 					invalidLogin(w)
 					return
@@ -1223,6 +1229,40 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.mux.ServeHTTP(w, r)
+	}
+}
+
+// noteLogins records the session cookies an /sdk answer set.
+func (h *handler) noteLogins(w http.ResponseWriter) {
+	res := http.Response{Header: w.Header()}
+	for _, c := range res.Cookies() {
+		if c.Name == soap.SessionCookieName && c.Value != "" {
+			h.signedMu.Lock()
+			if h.signedIn == nil {
+				h.signedIn = map[string]struct{}{}
+			}
+			h.signedIn[c.Value] = struct{}{}
+			if len(h.signedIn) > 4096 {
+				h.pruneSignedIn()
+			}
+			h.signedMu.Unlock()
+		}
+	}
+}
+
+// pruneSignedIn forgets keys of sessions that no longer exist. The caller
+// holds signedMu.
+func (h *handler) pruneSignedIn() {
+	probe := &simulator.Session{Map: h.registry, Registry: simulator.NewRegistry()}
+	view := probe.Get(h.registry.SessionManager().Reference()).(*simulator.SessionManager)
+	live := make(map[string]struct{}, len(view.SessionList))
+	for _, s := range view.SessionList {
+		live[s.Key] = struct{}{}
+	}
+	for k := range h.signedIn {
+		if _, ok := live[k]; !ok {
+			delete(h.signedIn, k)
+		}
 	}
 }
 

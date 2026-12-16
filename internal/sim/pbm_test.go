@@ -1,7 +1,6 @@
 package sim_test
 
 import (
-	"encoding/xml"
 	"net/http"
 	"strings"
 	"testing"
@@ -17,85 +16,44 @@ func pbmEnvelope(op string) []byte {
 const pbmFetchContent = `<Fetch xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop></Fetch>`
 
 // The first request a Java client sends to the storage policy service is
-// answered anonymously with the service content, in schema order.
+// answered anonymously with the service content, exactly as a real vCenter
+// 9.1.1 answers it: the type with the pbm prefix and the replication manager
+// last.
 func TestPbmFetchContent(t *testing.T) {
 	e := startServices(t)
 	res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, pbmEnvelope(pbmFetchContent))
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status %d: %s", res.StatusCode, out)
 	}
-	var env struct {
-		Body struct {
-			Response struct {
-				XMLName   xml.Name
-				Returnval struct {
-					Attrs    []xml.Attr `xml:",any,attr"`
-					Children []struct {
-						XMLName xml.Name
-						Type    string `xml:"type,attr"`
-						Text    string `xml:",chardata"`
-						Inner   []struct {
-							XMLName xml.Name
-							Text    string `xml:",chardata"`
-						} `xml:",any"`
-					} `xml:",any"`
-				} `xml:"returnval"`
-			} `xml:"FetchResponse"`
-		} `xml:"Body"`
+	sameAsVCenter(t, out, "vcenter_pbm_fetch.xml", e.sim.Topology.InstanceUUID)
+	if !strings.Contains(string(out), `<returnval xsi:type="pbm:PbmServiceInstanceContent">`) {
+		t.Errorf("raw answer lacks the pbm-prefixed xsi:type: %s", out)
 	}
-	if err := xml.Unmarshal(out, &env); err != nil {
-		t.Fatalf("not XML: %v: %s", err, out)
+}
+
+const pbmRetrieveContent = `<PbmRetrieveServiceContent xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this></PbmRetrieveServiceContent>`
+
+// PbmRetrieveServiceContent is answered anonymously with the same content and
+// no xsi:type, as a real vCenter 9.1.1 answers it.
+func TestPbmRetrieveServiceContent(t *testing.T) {
+	e := startServices(t)
+	res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, pbmEnvelope(pbmRetrieveContent))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", res.StatusCode, out)
 	}
-	resp := env.Body.Response
-	if resp.XMLName.Space != "urn:pbm" {
-		t.Errorf("FetchResponse namespace %q, want urn:pbm", resp.XMLName.Space)
+	sameAsVCenter(t, out, "vcenter_pbm_retrieve.xml", e.sim.Topology.InstanceUUID)
+	if strings.Contains(string(out), "xsi:type") {
+		t.Errorf("answer carries an xsi:type: %s", out)
 	}
-	// a Java client reads the type from xsi:type: the xsi prefix must be
-	// bound to the XMLSchema-instance namespace (the decoder resolves it) and
-	// the value, unprefixed, resolves in the default namespace urn:pbm
-	var xsiType string
-	for _, a := range resp.Returnval.Attrs {
-		if a.Name.Local == "type" {
-			if a.Name.Space != "http://www.w3.org/2001/XMLSchema-instance" {
-				t.Errorf("returnval type attribute in namespace %q, want XMLSchema-instance", a.Name.Space)
-			}
-			xsiType = a.Value
-		}
+	if res.Header.Get("Content-Type") != "text/xml;charset=utf-8" {
+		t.Errorf("Content-Type %q", res.Header.Get("Content-Type"))
 	}
-	if xsiType != "PbmServiceInstanceContent" {
-		t.Errorf("returnval xsi:type %q, want PbmServiceInstanceContent", xsiType)
+	var cookie bool
+	for _, ck := range res.Cookies() {
+		cookie = cookie || ck.Name == "vmware_soap_session"
 	}
-	for _, raw := range []string{`xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"`, `<FetchResponse xmlns="urn:pbm"><returnval xsi:type="PbmServiceInstanceContent">`} {
-		if !strings.Contains(string(out), raw) {
-			t.Errorf("raw answer lacks %s: %s", raw, out)
-		}
-	}
-	want := []struct{ name, typ, value string }{
-		{"aboutInfo", "", ""},
-		{"sessionManager", "PbmSessionManager", "SessionManager"},
-		{"capabilityMetadataManager", "PbmCapabilityMetadataManager", "CapabilityMetadataManager"},
-		{"profileManager", "PbmProfileProfileManager", "ProfileManager"},
-		{"complianceManager", "PbmComplianceManager", "complianceManager"},
-		{"placementSolver", "PbmPlacementSolver", "placementSolver"},
-	}
-	got := resp.Returnval.Children
-	if len(got) != len(want) {
-		t.Fatalf("%d children, want %d: %s", len(got), len(want), out)
-	}
-	for i, w := range want {
-		if got[i].XMLName.Local != w.name || got[i].Type != w.typ || got[i].Text != w.value {
-			t.Errorf("child %d = %s type=%q %q, want %s type=%q %q", i, got[i].XMLName.Local, got[i].Type, got[i].Text, w.name, w.typ, w.value)
-		}
-	}
-	about := got[0].Inner
-	names := []string{"name", "version", "instanceUuid"}
-	if len(about) != len(names) {
-		t.Fatalf("aboutInfo has %d children, want %d", len(about), len(names))
-	}
-	for i, n := range names {
-		if about[i].XMLName.Local != n || about[i].Text == "" {
-			t.Errorf("aboutInfo child %d = %s %q, want non-empty %s", i, about[i].XMLName.Local, about[i].Text, n)
-		}
+	if !cookie {
+		t.Error("no session cookie")
 	}
 }
 
@@ -111,7 +69,10 @@ func TestPbmOtherRequestsUnanswered(t *testing.T) {
 		`<Fetch xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this><prop>other</prop></Fetch>`,
 		`<Fetch xmlns="urn:pbm"><_this type="PbmProfileProfileManager">ProfileManager</_this><prop>content</prop></Fetch>`,
 		`<Fetch xmlns="urn:vim25"><_this type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop></Fetch>`,
-		`<PbmRetrieveServiceContent xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this></PbmRetrieveServiceContent>`,
+		`<PbmRetrieveServiceContent xmlns="urn:vim25"><_this type="PbmServiceInstance">ServiceInstance</_this></PbmRetrieveServiceContent>`,
+		`<PbmRetrieveServiceContent xmlns="urn:pbm"><_this type="PbmProfileProfileManager">ProfileManager</_this></PbmRetrieveServiceContent>`,
+		`<PbmRetrieveServiceContent xmlns="urn:pbm"><_this type="PbmServiceInstance">Other</_this></PbmRetrieveServiceContent>`,
+		`<PbmRetrieveServiceContent xmlns="urn:pbm"><_this xmlns:o="urn:other" o:type="PbmServiceInstance">ServiceInstance</_this></PbmRetrieveServiceContent>`,
 		`<Fetch xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop><prop>x</prop></Fetch>`,
 		`<Fetch xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this><prop xmlns="urn:vim25">content</prop></Fetch>`,
 		`<Fetch xmlns="urn:pbm"><_this xmlns:o="urn:other" o:type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop></Fetch>`,
@@ -126,9 +87,11 @@ func TestPbmOtherRequestsUnanswered(t *testing.T) {
 	if n := len(capture.Records(true)); n != len(others) {
 		t.Errorf("%d unanswered records, want %d", n, len(others))
 	}
-	// the answered request is not in the unanswered capture
-	if res, _ := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, pbmEnvelope(pbmFetchContent)); res.StatusCode != http.StatusOK {
-		t.Errorf("content status %d", res.StatusCode)
+	// the answered requests are not in the unanswered capture
+	for _, op := range []string{pbmFetchContent, pbmRetrieveContent} {
+		if res, _ := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, pbmEnvelope(op)); res.StatusCode != http.StatusOK {
+			t.Errorf("content status %d", res.StatusCode)
+		}
 	}
 	if n := len(capture.Records(true)); n != len(others) {
 		t.Errorf("answered request was captured as unanswered: %d records", n)

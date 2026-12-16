@@ -9,8 +9,9 @@ import (
 
 // The storage policy service is where a tool asks for storage policies. Only
 // the request a Java client sends first is answered here: Fetch of the
-// content property of the PbmServiceInstance, without a sign-in. Nothing else
-// on /pbm is answered, and the rest stays in the unanswered capture.
+// content property of the PbmServiceInstance, and PbmRetrieveServiceContent,
+// both without a sign-in. Nothing else on /pbm is answered, and the rest stays
+// in the unanswered capture.
 //
 // Upstream govmomi's pbm simulator is not used: ServeSDK sends every Fetch
 // through a registry that needs a VIM ServiceInstance, which the PBM registry
@@ -56,17 +57,32 @@ type pbmAboutInfo struct {
 // pbmContent has its elements in the order of the PbmServiceInstanceContent
 // schema.
 type pbmContent struct {
-	Type                      string       `xml:"xsi:type,attr"`
+	Type                      string       `xml:"xsi:type,attr,omitempty"`
 	AboutInfo                 pbmAboutInfo `xml:"aboutInfo"`
 	SessionManager            pbmRef       `xml:"sessionManager"`
 	CapabilityMetadataManager pbmRef       `xml:"capabilityMetadataManager"`
 	ProfileManager            pbmRef       `xml:"profileManager"`
 	ComplianceManager         pbmRef       `xml:"complianceManager"`
 	PlacementSolver           pbmRef       `xml:"placementSolver"`
+	ReplicationManager        pbmRef       `xml:"replicationManager"`
+}
+
+type pbmRetrieveRequest struct {
+	XMLName xml.Name `xml:"urn:pbm PbmRetrieveServiceContent"`
+	This    pbmThis  `xml:"urn:pbm _this"`
+}
+
+// pbmRetrieveResponse carries the content without an xsi:type, as the real
+// server sends it: the declared type of returnval is the content itself.
+type pbmRetrieveResponse struct {
+	XMLName   xml.Name   `xml:"urn:pbm PbmRetrieveServiceContentResponse"`
+	PBM       string     `xml:"xmlns:pbm,attr"`
+	Returnval pbmContent `xml:"returnval"`
 }
 
 type pbmFetchResponse struct {
 	XMLName   xml.Name   `xml:"urn:pbm FetchResponse"`
+	PBM       string     `xml:"xmlns:pbm,attr"`
 	Returnval pbmContent `xml:"returnval"`
 }
 
@@ -81,6 +97,18 @@ func (h *handler) servePbm(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return true
 	}
+	var retrieve pbmRetrieveRequest
+	if decodeOperation(body, &retrieve) == nil {
+		if retrieve.This.typ() != "PbmServiceInstance" || strings.TrimSpace(retrieve.This.Value) != "ServiceInstance" {
+			rewind(r, body)
+			return false
+		}
+		content := h.pbmContent()
+		content.Type = ""
+		anonymousCookieAt(w, pbmPath)
+		encodeSOAP(w, http.StatusOK, &pbmRetrieveResponse{PBM: "urn:pbm", Returnval: content})
+		return true
+	}
 	var req pbmFetchRequest
 	if err := decodeOperation(body, &req); err != nil ||
 		req.This.typ() != "PbmServiceInstance" || strings.TrimSpace(req.This.Value) != "ServiceInstance" ||
@@ -88,7 +116,8 @@ func (h *handler) servePbm(w http.ResponseWriter, r *http.Request) bool {
 		rewind(r, body)
 		return false
 	}
-	encodeSOAP(w, http.StatusOK, &pbmFetchResponse{Returnval: h.pbmContent()})
+	anonymousCookieAt(w, pbmPath)
+	encodeSOAP(w, http.StatusOK, &pbmFetchResponse{PBM: "urn:pbm", Returnval: h.pbmContent()})
 	return true
 }
 
@@ -98,12 +127,13 @@ func (h *handler) pbmContent() pbmContent {
 		about.InstanceUUID = h.sim.Topology.InstanceUUID
 	}
 	return pbmContent{
-		Type:                      "PbmServiceInstanceContent",
+		Type:                      "pbm:PbmServiceInstanceContent",
 		AboutInfo:                 about,
 		SessionManager:            pbmRef{"PbmSessionManager", "SessionManager"},
 		CapabilityMetadataManager: pbmRef{"PbmCapabilityMetadataManager", "CapabilityMetadataManager"},
 		ProfileManager:            pbmRef{"PbmProfileProfileManager", "ProfileManager"},
 		ComplianceManager:         pbmRef{"PbmComplianceManager", "complianceManager"},
 		PlacementSolver:           pbmRef{"PbmPlacementSolver", "placementSolver"},
+		ReplicationManager:        pbmRef{"PbmReplicationManager", "ReplicationManager"},
 	}
 }
