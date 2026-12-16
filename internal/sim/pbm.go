@@ -67,6 +67,7 @@ type pbmContent struct {
 
 type pbmFetchResponse struct {
 	XMLName   xml.Name   `xml:"urn:pbm FetchResponse"`
+	PBM       string     `xml:"xmlns:pbm,attr"`
 	Returnval pbmContent `xml:"returnval"`
 }
 
@@ -88,7 +89,8 @@ func (h *handler) servePbm(w http.ResponseWriter, r *http.Request) bool {
 		rewind(r, body)
 		return false
 	}
-	encodeSOAP(w, http.StatusOK, &pbmFetchResponse{Returnval: h.pbmContent()})
+	anonymousCookie(w)
+	encodeSOAP(w, http.StatusOK, &pbmFetchResponse{PBM: "urn:pbm", Returnval: h.pbmContent()})
 	return true
 }
 

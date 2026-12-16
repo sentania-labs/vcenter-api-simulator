@@ -163,7 +163,7 @@ func TestSmsQueryAboutInfoWithSession(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status %d: %s", res.StatusCode, out)
 	}
-	sameAsVCenter(t, out, "vcenter_sms_about.xml", e.sim.Topology.InstanceUUID, ` xmlns:sms="urn:sms"`)
+	sameAsVCenter(t, out, "vcenter_sms_about.xml", e.sim.Topology.InstanceUUID)
 }
 
 // A session that has timed out gets the same fault as an unknown one.
@@ -177,4 +177,46 @@ func TestSmsQueryAboutInfoExpiredSession(t *testing.T) {
 		t.Fatalf("status %d, want 500: %s", res.StatusCode, out)
 	}
 	sameAsVCenter(t, out, "vcenter_sms_fault.xml", e.sim.Topology.InstanceUUID)
+}
+
+// Each answer of the storage services carries the Content-Type and the
+// anonymous session cookie a real vCenter sets. The cookie signs nothing in.
+func TestStorageServicesAnswerHeaders(t *testing.T) {
+	e := startServices(t)
+	live := sdkLogin(t, e.srv)
+	calls := []struct {
+		name, path string
+		body       []byte
+		status     int
+	}{
+		{"sms fault", "/sms/sdk", smsEnvelope("", smsAbout), http.StatusInternalServerError},
+		{"sms answer", "/sms/sdk", smsEnvelope(live, smsAbout), http.StatusOK},
+		{"pbm answer", "/pbm", pbmEnvelope(pbmFetchContent), http.StatusOK},
+	}
+	for _, c := range calls {
+		res, out := postTo(t, e.srv, c.path, `"urn:x/version1"`, c.body)
+		if res.StatusCode != c.status {
+			t.Errorf("%s: status %d, want %d: %s", c.name, res.StatusCode, c.status, out)
+		}
+		if ct := res.Header.Get("Content-Type"); ct != "text/xml;charset=utf-8" {
+			t.Errorf("%s: Content-Type %q", c.name, ct)
+		}
+		var cookie *http.Cookie
+		for _, ck := range res.Cookies() {
+			if ck.Name == "vmware_soap_session" {
+				cookie = ck
+			}
+		}
+		if cookie == nil || len(cookie.Value) != 36 || !cookie.Secure || !cookie.HttpOnly {
+			t.Errorf("%s: session cookie %+v, want 36 characters, Secure and HttpOnly", c.name, cookie)
+			continue
+		}
+		// neither as an HTTP cookie nor as the session id does it sign in
+		for _, body := range [][]byte{smsEnvelope(cookie.Value, smsAbout)} {
+			res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, body, cookie)
+			if res.StatusCode != http.StatusInternalServerError {
+				t.Errorf("%s: the issued cookie signed in: status %d: %s", c.name, res.StatusCode, out)
+			}
+		}
+	}
 }

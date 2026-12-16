@@ -46,6 +46,7 @@ type smsAboutInfo struct {
 
 type smsAboutResponse struct {
 	XMLName   xml.Name     `xml:"urn:sms QueryAboutInfoResponse"`
+	SMS       string       `xml:"xmlns:sms,attr"`
 	Returnval smsAboutInfo `xml:"returnval"`
 }
 
@@ -158,10 +159,12 @@ func (h *handler) serveSms(w http.ResponseWriter, r *http.Request) bool {
 	if !h.liveSession(smsSessionKey(body)) {
 		// the fault is the real server's answer, not a request left unanswered
 		querylog.Note(r, false, "", "")
+		anonymousCookie(w)
 		encodeSOAP(w, http.StatusInternalServerError, smsNotAuthenticated())
 		return true
 	}
-	encodeSOAP(w, http.StatusOK, &smsAboutResponse{Returnval: h.smsAbout()})
+	anonymousCookie(w)
+	encodeSOAP(w, http.StatusOK, &smsAboutResponse{SMS: "urn:sms", Returnval: h.smsAbout()})
 	return true
 }
 

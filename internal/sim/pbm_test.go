@@ -65,7 +65,7 @@ func TestPbmFetchContent(t *testing.T) {
 	if xsiType != "PbmServiceInstanceContent" {
 		t.Errorf("returnval xsi:type %q, want PbmServiceInstanceContent", xsiType)
 	}
-	for _, raw := range []string{`xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"`, `<FetchResponse xmlns="urn:pbm"><returnval xsi:type="PbmServiceInstanceContent">`} {
+	for _, raw := range []string{`xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"`, `<FetchResponse xmlns="urn:pbm" xmlns:pbm="urn:pbm"><returnval xsi:type="PbmServiceInstanceContent">`} {
 		if !strings.Contains(string(out), raw) {
 			t.Errorf("raw answer lacks %s: %s", raw, out)
 		}
