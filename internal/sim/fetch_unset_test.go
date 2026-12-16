@@ -31,11 +31,6 @@ func TestFetchOfUnsetPropertyIsEmptyResponse(t *testing.T) {
 			t.Errorf("%s: %d %s", prop, code, out)
 		}
 	}
-	// a name that is not in the API for the type still faults
-	code, out := fetchOn(t, e.srv, session, "ClusterComputeResource", cluster, "noSuchProperty")
-	if code != http.StatusInternalServerError || !strings.Contains(out, "InvalidProperty") {
-		t.Errorf("unknown property: %d %s", code, out)
-	}
 	// a property the model has and has set still answers with its value
 	if code, out := fetchOn(t, e.srv, session, "ClusterComputeResource", cluster, "name"); code != http.StatusOK || !strings.Contains(out, "<returnval") {
 		t.Errorf("name: %d %s", code, out)
@@ -289,5 +284,50 @@ func TestCollectorEveryClusterProperty(t *testing.T) {
 	// a name the API does not have is still reported missing
 	if _, missing := propSetOf(t, retrieveCluster(t, e, session, "<pathSet>noSuchProperty</pathSet>")); len(missing) != 1 || missing[0] != "noSuchProperty" {
 		t.Errorf("unknown name: missing %v", missing)
+	}
+}
+
+// A name the API does not have for the type is refused as a real vCenter
+// refuses it: HTTP 500 with an InvalidRequest fault whose text locates the
+// property and the parts of the request around it by line and column.
+func TestFetchOfUnknownPropertyIsInvalidRequest(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	cluster := e.sim.Clusters[0].Ref.Value
+	body := []byte(`<?xml version='1.0' encoding='UTF-8'?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><Fetch xmlns="urn:vim25"><_this type="ClusterComputeResource">` + cluster + `</_this><prop>noSuchProperty</prop></Fetch></soapenv:Body></soapenv:Envelope>`)
+	res, out := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, body, withSession(session))
+	if res.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status %d: %s", res.StatusCode, out)
+	}
+	if ct := res.Header.Get("Content-Type"); ct != "text/xml; charset=utf-8" && ct != "text/xml;charset=utf-8" {
+		t.Errorf("Content-Type %q", ct)
+	}
+	// the position of each element is where it starts in the request: the
+	// envelope after the declaration (column 38), the body, and the Fetch
+	want := `<faultcode>ServerFaultCode</faultcode><faultstring>
+Unable to locate property &quot;noSuchProperty&quot;
+
+while parsing call information for managed property fetch
+at line 1, column 128
+
+while parsing SOAP body
+at line 1, column 114
+
+while parsing SOAP envelope
+at line 1, column 38
+
+while parsing HTTP request before method was determined
+at line 1, column 0</faultstring><detail><InvalidRequestFault xmlns="urn:vim25" xsi:type="InvalidRequest"></InvalidRequestFault></detail>`
+	if !strings.Contains(string(out), want) {
+		t.Errorf("fault differs from the real one:\n%s\nwant to contain:\n%s", out, want)
+	}
+	// the same name on a type without that property, in a collector read,
+	// stays what it is: a missing property of the object
+	if _, missing := propSetOf(t, retrieveCluster(t, e, session, "<pathSet>noSuchProperty</pathSet>")); len(missing) != 1 {
+		t.Errorf("collector: missing %v", missing)
+	}
+	// not signed in, the fault of the normal handling stays
+	if res, out := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, body); strings.Contains(string(out), "InvalidRequest") {
+		t.Errorf("anonymous: %d %s", res.StatusCode, out)
 	}
 }

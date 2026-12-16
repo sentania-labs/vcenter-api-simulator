@@ -1218,7 +1218,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						body = aliasFetch(body, typ)
 						r.Body = io.NopCloser(bytes.NewReader(body))
 					}
-					shape := &fetchShape{ResponseWriter: w, typ: typ, prop: fetchProperty(body), signed: signed}
+					shape := &fetchShape{ResponseWriter: w, typ: typ, prop: fetchProperty(body), request: body, signed: signed}
 					defer shape.finish()
 					w = shape
 				}
