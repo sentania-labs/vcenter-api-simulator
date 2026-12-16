@@ -22,7 +22,7 @@ const (
 	secretBinary    = "bWFkZS11cC1iaW5hcnktdG9rZW4="
 )
 
-var allSecrets = []string{secretUser, secretPassword, secretTicket, secretClone, secretAssertion, secretTrust, secretSession, secretBinary}
+var allSecrets = []string{secretHeaderValue, secretUser, secretPassword, secretTicket, secretClone, secretAssertion, secretTrust, secretSession, secretBinary}
 
 func sdkBody(op, inner string) string {
 	return `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body>` +
@@ -49,6 +49,7 @@ const tokenBody = `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope
 // secretRequests is one request of each kind the capture logs, each
 // carrying secrets.
 var secretRequests = []struct{ method, path, body string }{
+	{"POST", "/sdk", `<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header><vcSessionCookie xmlns="urn:vim25">` + secretHeaderValue + `</vcSessionCookie><x:note xmlns:x="urn:made-up" id="` + secretHeaderValue + `">` + secretHeaderValue + `</x:note></soapenv:Header><soapenv:Body><Login xmlns="urn:vim25"><_this type="SessionManager">SessionManager</_this><userName>` + secretUser + `</userName></Login></soapenv:Body></soapenv:Envelope>`},
 	{"POST", "/sts/STSService/vsphere.local", tokenBody},
 	{"POST", "/sdk", sdkBody("LoginBySessionTicket", `<ticketData>`+secretTicket+`</ticketData>`)},
 	{"POST", "/sdk", sdkBody("CloneSession", `<cloneTicket>`+secretClone+`</cloneTicket>`)},
@@ -115,8 +116,8 @@ func TestNothingSecretIsLogged(t *testing.T) {
 		}
 	}
 	// and the log is not empty of meaning: every request is in it
-	if n := strings.Count(stdout.String(), `"event":"request-capture"`); n != 3*(len(secretRequests)-1) {
-		t.Errorf("%d requests logged on stdout, want %d (every request but the /sdk Login, three times)", n, 3*(len(secretRequests)-1))
+	if n := strings.Count(stdout.String(), `"event":"request-capture"`); n != 3*(len(secretRequests)-2) {
+		t.Errorf("%d requests logged on stdout, want %d (every request but the two /sdk Logins, three times)", n, 3*(len(secretRequests)-2))
 	}
 }
 

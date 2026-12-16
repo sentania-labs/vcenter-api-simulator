@@ -158,6 +158,8 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 	if len(data) == 0 {
 		return
 	}
+	// the Header keeps its structure and loses its values
+	data = maskHeader(data)
 	d := xml.NewDecoder(bytes.NewReader(data))
 	var spans [][2]int64
 	var depth int
@@ -168,6 +170,7 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 	isSOAP := false
 	sessionOp := false
 	sessionTarget := false
+	headerDepth := 0 // the SOAP Header, already masked, is kept as it is
 	for {
 		before := d.InputOffset()
 		tok, err := d.Token()
@@ -186,6 +189,9 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 			if t.Name.Local == "Body" {
 				inBody = true
 				continue
+			}
+			if headerDepth == 0 && depth == 2 && t.Name.Local == "Header" && !inBody {
+				headerDepth = depth
 			}
 			isOp := false
 			if inBody && op == "" {
@@ -215,6 +221,9 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 					redact = true
 				}
 			}
+			if headerDepth > 0 {
+				redact = false
+			}
 			if redact {
 				if err := d.Skip(); err != nil {
 					return op, target, props, ""
@@ -237,6 +246,9 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 				}
 			}
 		case xml.EndElement:
+			if depth == headerDepth {
+				headerDepth = 0
+			}
 			if depth == propDepth {
 				propDepth = 0
 			}

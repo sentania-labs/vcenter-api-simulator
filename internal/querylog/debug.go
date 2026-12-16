@@ -63,7 +63,7 @@ func ScrubBody(data []byte) string {
 	}
 	switch trimmed[0] {
 	case '<':
-		return scrubRuns(scrubXML(data))
+		return scrubRuns(scrubXML(maskHeader(data)))
 	case '{', '[':
 		// A JSON-looking body that does not parse cannot be scrubbed
 		// structurally, so none of it is logged.
