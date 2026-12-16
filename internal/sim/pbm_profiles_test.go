@@ -1,6 +1,7 @@
 package sim_test
 
 import (
+	"encoding/xml"
 	"net/http"
 	"os"
 	"strings"
@@ -115,7 +116,7 @@ func TestPbmRetrieveContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sameAsVCenterBody(t, out, strings.ReplaceAll(string(want), "PROFILE-ID", id))
+	sameAsVCenterBody(t, out, strings.ReplaceAll(strings.ReplaceAll(string(want), "PROFILE-ID", id), "ID8", id[:8]))
 	for _, ck := range res.Cookies() {
 		if ck.Path != "/pbm" {
 			t.Errorf("cookie %+v not scoped to /pbm", ck)
@@ -123,8 +124,10 @@ func TestPbmRetrieveContent(t *testing.T) {
 	}
 }
 
-// Without a session the call is refused like the listing; an id the simulator
-// does not have, or no id, is left unanswered.
+// The session is checked before the ids: without one every id, known or not,
+// gets the same NotAuthenticated fault. Signed in, an id the simulator does not
+// have gets the InvalidArgument fault the PBM API reference documents (not a
+// capture); no id at all is left unanswered.
 func TestPbmRetrieveContentSessionAndUnknown(t *testing.T) {
 	capture, err := querylog.NewCapture(t.TempDir(), "", querylog.Settings{Full: true, Unanswered: true}, nil, 0, querylog.Limits{})
 	if err != nil {
@@ -133,19 +136,60 @@ func TestPbmRetrieveContentSessionAndUnknown(t *testing.T) {
 	e := startServicesLogged(t, capture)
 	session := sdkLogin(t, e.srv)
 	id := e.sim.Topology.Clusters()[0].PolicyUUID
-	res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope("", pbmRetrieveProfiles(id)))
-	if res.StatusCode != http.StatusInternalServerError {
-		t.Errorf("no session: status %d: %s", res.StatusCode, out)
-	}
-	sameAsVCenter(t, out, "vcenter_pbm_fault.xml", e.sim.Topology.InstanceUUID)
-	for name, ids := range map[string][]string{"unknown": {"11111111-2222-3333-4444-555555555555"}, "one unknown": {id, "11111111-2222-3333-4444-555555555555"}, "none": nil} {
-		res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, pbmRetrieveProfiles(ids...)))
-		if res.StatusCode != http.StatusNotFound {
-			t.Errorf("%s: status %d, want 404: %s", name, res.StatusCode, out)
+	const other = "11111111-2222-3333-4444-555555555555"
+	for name, ids := range map[string][]string{"known": {id}, "unknown": {other}, "one unknown": {id, other}} {
+		for _, s := range []string{"", "no-such-session"} {
+			res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(s, pbmRetrieveProfiles(ids...)))
+			if res.StatusCode != http.StatusInternalServerError {
+				t.Errorf("%s without a session: status %d: %s", name, res.StatusCode, out)
+			}
+			sameAsVCenter(t, out, "vcenter_pbm_fault.xml", e.sim.Topology.InstanceUUID)
 		}
 	}
-	if n := len(capture.Records(true)); n != 3 {
-		t.Errorf("%d unanswered records, want 3", n)
+	for name, ids := range map[string][]string{"unknown": {other}, "one unknown": {id, other}} {
+		res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, pbmRetrieveProfiles(ids...)))
+		if res.StatusCode != http.StatusInternalServerError {
+			t.Errorf("%s: status %d, want 500: %s", name, res.StatusCode, out)
+		}
+		sameAsVCenter(t, out, "vcenter_pbm_invalid_argument.xml", e.sim.Topology.InstanceUUID)
+	}
+	if res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, pbmRetrieveProfiles())); res.StatusCode != http.StatusNotFound {
+		t.Errorf("no ids: status %d, want 404: %s", res.StatusCode, out)
+	}
+	if n := len(capture.Records(true)); n != 1 {
+		t.Errorf("%d unanswered records, want 1 (the request without ids)", n)
+	}
+}
+
+// Kubernetes names are reserved across the vCenter, so two policies never share
+// one, even when their cluster names differ only in repeated hyphens.
+func TestPbmKubernetesNamesAreUnique(t *testing.T) {
+	e := startServices(t)
+	dc := e.sim.Topology.Datacenters[0]
+	first := dc.Clusters[0]
+	second := *first
+	first.Name, second.Name = "dc-a", "dc--a"
+	second.PolicyUUID = "99999999-8888-7777-6666-555555555555"
+	dc.Clusters = append(dc.Clusters, &second)
+	session := sdkLogin(t, e.srv)
+	_, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, pbmRetrieveProfiles(first.PolicyUUID, second.PolicyUUID)))
+	var got struct {
+		Body struct {
+			R struct {
+				P []struct {
+					Name  string `xml:"name"`
+					K8s   string `xml:"k8sCompliantName"`
+					Other string `xml:"otherK8sCompliantNames"`
+				} `xml:"returnval"`
+			} `xml:"PbmRetrieveContentResponse"`
+		} `xml:"Body"`
+	}
+	if err := xml.Unmarshal(out, &got); err != nil || len(got.Body.R.P) != 2 {
+		t.Fatalf("answer %v: %s", err, out)
+	}
+	p := got.Body.R.P
+	if p[0].Name == p[1].Name || p[0].K8s == p[1].K8s || p[0].Other == p[1].Other {
+		t.Errorf("policies share a name: %+v", p)
 	}
 }
 

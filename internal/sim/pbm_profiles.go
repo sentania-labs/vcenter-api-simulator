@@ -39,12 +39,12 @@ type pbmFaultDetail struct {
 }
 
 type pbmRuntimeFault struct {
-	XSIType     string      `xml:"xsi:type,attr"`
-	Namespace   string      `xml:"xmlns,attr"`
-	PBM         string      `xml:"xmlns:pbm,attr"`
-	VIM25       string      `xml:"xmlns:vim25,attr"`
-	Object      smsFaultRef `xml:"vim25:object"`
-	PrivilegeID string      `xml:"vim25:privilegeId"`
+	XSIType     string       `xml:"xsi:type,attr"`
+	Namespace   string       `xml:"xmlns,attr"`
+	PBM         string       `xml:"xmlns:pbm,attr"`
+	VIM25       string       `xml:"xmlns:vim25,attr"`
+	Object      *smsFaultRef `xml:"vim25:object,omitempty"`
+	PrivilegeID string       `xml:"vim25:privilegeId,omitempty"`
 }
 
 func pbmNotAuthenticated() *pbmFault {
@@ -55,10 +55,21 @@ func pbmNotAuthenticated() *pbmFault {
 			Namespace:   "urn:pbm",
 			PBM:         "urn:pbm",
 			VIM25:       "urn:vim25",
-			Object:      smsFaultRef{Type: "PbmProfileProfileManager", Value: "ProfileManager"},
+			Object:      &smsFaultRef{Type: "PbmProfileProfileManager", Value: "ProfileManager"},
 			PrivilegeID: "StorageProfile.View",
 		}},
 	}
+}
+
+// pbmInvalidArgument is the fault the PBM API reference documents for
+// PbmRetrieveContent with a profile id that does not exist. It is shaped like
+// the captured NotAuthenticated fault with the type changed; no capture of it
+// was made.
+func pbmInvalidArgument() *pbmFault {
+	f := pbmNotAuthenticated()
+	f.Detail.Fault.XSIType = "vim25:InvalidArgument"
+	f.Detail.Fault.Object, f.Detail.Fault.PrivilegeID = nil, ""
+	return f
 }
 
 // servePbmProfiles answers the policy calls above, and reports false for any
@@ -231,18 +242,28 @@ func pbmProfile(p pbmPolicy) pbmCapabilityProfile {
 	pi.ID = "hostFailuresToTolerate"
 	pi.Value.Type, pi.Value.Text = "xsd:int", "1"
 	c.GenerationID = "0"
-	c.K8sCompliantName = k8sName(p.Name)
+	// Kubernetes names are reserved across the vCenter and the name alone can
+	// repeat, so the id's first characters keep each one unique
+	c.K8sCompliantName = k8sName(p.Name) + "-" + p.ID[:min(8, len(p.ID))]
 	c.OtherK8sCompliantNames = c.K8sCompliantName + "-latebinding"
 	return c
 }
 
 // servePbmRetrieveContent answers PbmRetrieveContent for ids of the
-// simulator's own policies. A request naming an id it does not have, or none,
-// stays unanswered: what a real vCenter answers for them is not known.
+// simulator's own policies. An id it does not have gets the InvalidArgument
+// fault of the API reference; a request with no id stays unanswered.
 func (h *handler) servePbmRetrieveContent(w http.ResponseWriter, r *http.Request, body []byte, req *pbmRetrieveContentRequest) bool {
 	if req.This.typ() != "PbmProfileProfileManager" || strings.TrimSpace(req.This.Value) != "ProfileManager" || len(req.ProfileIDs) == 0 {
 		rewind(r, body)
 		return false
+	}
+	// the session comes before the ids: nothing about the policies is
+	// told to a caller that is not signed in
+	anonymousCookieAt(w, pbmPath)
+	if !h.liveSession(storageSessionKey(body)) {
+		querylog.Note(r, false, "", "")
+		encodeSOAP(w, http.StatusInternalServerError, pbmNotAuthenticated())
+		return true
 	}
 	have := map[string]pbmPolicy{}
 	for _, p := range h.pbmPolicies() {
@@ -252,16 +273,11 @@ func (h *handler) servePbmRetrieveContent(w http.ResponseWriter, r *http.Request
 	for _, id := range req.ProfileIDs {
 		p, ok := have[strings.TrimSpace(id.UniqueID)]
 		if !ok {
-			rewind(r, body)
-			return false
+			querylog.Note(r, false, "", "")
+			encodeSOAP(w, http.StatusInternalServerError, pbmInvalidArgument())
+			return true
 		}
 		resp.Returnval = append(resp.Returnval, pbmProfile(p))
-	}
-	anonymousCookieAt(w, pbmPath)
-	if !h.liveSession(storageSessionKey(body)) {
-		querylog.Note(r, false, "", "")
-		encodeSOAP(w, http.StatusInternalServerError, pbmNotAuthenticated())
-		return true
 	}
 	encodeSOAP(w, http.StatusOK, resp)
 	return true
