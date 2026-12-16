@@ -83,7 +83,7 @@ func (p *propertyCollector) restartSnapshot(ctx *simulator.Context) {
 		ctx.Session.Remove(ctx, freshRef)
 		fresh.Self = ref
 		ctx.Session.Put(fresh)
-		ctx.Map.AddHandler(fresh)
+		addFilterListener(ctx, fresh)
 		p.active.Filter[len(p.active.Filter)-1] = ref
 	}
 }
@@ -115,11 +115,91 @@ func (p *propertyCollector) CancelWaitForUpdates(req *types.CancelWaitForUpdates
 func (p *propertyCollector) CreateFilter(ctx *simulator.Context, req *types.CreateFilter) soap.HasFault {
 	p.stateMu.Lock()
 	response := p.delegate().CreateFilter(ctx, req)
+	if body, ok := response.(*methods.CreateFilterBody); ok && body.Res != nil {
+		if f, ok := ctx.Session.Get(body.Res.Returnval).(*simulator.PropertyFilter); ok {
+			addFilterListener(ctx, f)
+		}
+	}
 	p.stateMu.Unlock()
 	if response.Fault() == nil {
 		p.wake(&p.filtered)
 	}
 	return response
+}
+
+// listViewFilter is the registry listener of a filter that traverses a
+// ListView. vcsim's own listener makes the filter forget every object it
+// has sent whenever a traversal root changes, so each ModifyListView
+// re-entered the whole view; a real vCenter enters only the added objects.
+// This listener stays silent only when a ListView root gained members and
+// lost none: the collector still sees the view change and enters what is
+// new. Every other change (members removed, or a root that is not a view)
+// goes to vcsim's listener, which re-enters the filter's objects as before.
+type listViewFilter struct {
+	*simulator.PropertyFilter
+
+	mu      sync.Mutex
+	members map[types.ManagedObjectReference]map[types.ManagedObjectReference]bool
+}
+
+func (l *listViewFilter) UpdateObject(ctx *simulator.Context, o mo.Reference, changes []types.PropertyChange) {
+	if view, ok := o.(*mo.ListView); ok && l.grew(view) {
+		return
+	}
+	l.PropertyFilter.UpdateObject(ctx, o, changes)
+}
+
+// grew records view's members if it is one of the filter's ListView roots
+// and reports whether every member it had before is still there.
+func (l *listViewFilter) grew(view *mo.ListView) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	old, ok := l.members[view.Self]
+	if !ok {
+		return false
+	}
+	now := memberSet(view.View)
+	l.members[view.Self] = now
+	for ref := range old {
+		if !now[ref] {
+			return false
+		}
+	}
+	return true
+}
+
+func memberSet(refs []types.ManagedObjectReference) map[types.ManagedObjectReference]bool {
+	set := make(map[types.ManagedObjectReference]bool, len(refs))
+	for _, ref := range refs {
+		set[ref] = true
+	}
+	return set
+}
+
+// addFilterListener registers f's listener: vcsim's own, or listViewFilter
+// for a filter that traverses a ListView, which starts from the views'
+// current members. The registry keys listeners by reference, so this
+// replaces any earlier one and DestroyPropertyFilter still removes it.
+func addFilterListener(ctx *simulator.Context, f *simulator.PropertyFilter) {
+	var l *listViewFilter
+	for _, set := range f.Spec.ObjectSet {
+		if set.Obj.Type != "ListView" || len(set.SelectSet) == 0 {
+			continue
+		}
+		view, ok := ctx.Session.Get(set.Obj).(*simulator.ListView)
+		if !ok {
+			continue
+		}
+		if l == nil {
+			l = &listViewFilter{PropertyFilter: f, members: map[types.ManagedObjectReference]map[types.ManagedObjectReference]bool{}}
+		}
+		ctx.WithLock(view, func() { l.members[set.Obj] = memberSet(view.View) })
+	}
+	if l == nil {
+		ctx.Map.AddHandler(f)
+		return
+	}
+	ctx.Map.AddHandler(l)
 }
 
 func (p *propertyCollector) DestroyPropertyCollector(ctx *simulator.Context, req *types.DestroyPropertyCollector) soap.HasFault {
