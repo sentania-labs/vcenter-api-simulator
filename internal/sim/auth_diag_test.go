@@ -126,3 +126,51 @@ func TestStorageAuthAcceptedPrintsNothing(t *testing.T) {
 		t.Errorf("printed %q", out.String())
 	}
 }
+
+// A client may copy the session id as the vmware_soap_session cookie carries
+// it, in double quotes, or with white space around it. A live session is
+// accepted either way; nothing else is.
+func TestStorageSessionQuotedAndSpaced(t *testing.T) {
+	e := startServices(t)
+	live := sdkLogin(t, e.srv)
+	res, body := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, soapEnvelope(`<AcquireCloneTicket xmlns="urn:vim25"><_this type="SessionManager">SessionManager</_this></AcquireCloneTicket>`), &http.Cookie{Name: "vmware_soap_session", Value: live})
+	m := regexp.MustCompile(`<returnval>([^<]+)</returnval>`).FindSubmatch(body)
+	if res.StatusCode != http.StatusOK || m == nil {
+		t.Fatalf("clone ticket %d: %s", res.StatusCode, body)
+	}
+	ticket := string(m[1])
+	cases := []struct {
+		name, session string
+		want          int
+	}{
+		{"plain", live, http.StatusOK},
+		{"quoted", `"` + live + `"`, http.StatusOK},
+		{"quoted and spaced", "\n  \"" + live + "\"  \n", http.StatusOK},
+		{"spaced", "  " + live + "\t", http.StatusOK},
+		{"quoted clone ticket", `"` + ticket + `"`, http.StatusInternalServerError},
+		{"quoted unknown", `"no-such-session"`, http.StatusInternalServerError},
+		{"empty quotes", `""`, http.StatusInternalServerError},
+		{"one quote at the start", `"` + live, http.StatusInternalServerError},
+		{"one quote at the end", live + `"`, http.StatusInternalServerError},
+		{"single quotes", `'` + live + `'`, http.StatusInternalServerError},
+		{"space inside the quotes", `" ` + live + ` "`, http.StatusInternalServerError},
+		{"doubled quotes", `""` + live + `""`, http.StatusInternalServerError},
+	}
+	for _, c := range cases {
+		res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(c.session, smsAbout))
+		if res.StatusCode != c.want {
+			t.Errorf("sms, %s: status %d, want %d: %s", c.name, res.StatusCode, c.want, out)
+		}
+		res, out = postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(c.session, pbmQueryRequirement))
+		if res.StatusCode != c.want {
+			t.Errorf("pbm, %s: status %d, want %d: %s", c.name, res.StatusCode, c.want, out)
+		}
+	}
+	// a session that was logged out stays refused, quoted or not
+	postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, soapEnvelope(`<Logout xmlns="urn:vim25"><_this type="SessionManager">SessionManager</_this></Logout>`), &http.Cookie{Name: "vmware_soap_session", Value: live})
+	for _, s := range []string{live, `"` + live + `"`} {
+		if res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(s, smsAbout)); res.StatusCode != http.StatusInternalServerError {
+			t.Errorf("logged out %q: status %d: %s", s, res.StatusCode, out)
+		}
+	}
+}

@@ -54,10 +54,10 @@ func (h *handler) logStorageRefusal(path, op string, body []byte) {
 		line.Reason = "no-header"
 	case !hdr.hasSession:
 		line.Reason = "no-session-element"
-	case hdr.value == "":
+	case hdr.key == "":
 		line.Reason = "empty-value"
 	default:
-		line.Reason = h.sessionState(hdr.value)
+		line.Reason = h.sessionState(hdr.key)
 		if line.Reason == "" {
 			// the session was live a moment ago and is gone now
 			line.Reason = "unknown-session"

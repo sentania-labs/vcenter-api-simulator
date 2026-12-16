@@ -103,11 +103,16 @@ type storageHeader struct {
 	elements   []string
 	hasSession bool
 	value      string // the text of the session element, as sent, trimmed
+	key        string // value with one pair of double quotes taken off
 }
 
 // storageSessionKey reads the session id from the vcSessionCookie element, which
 // counts only as a direct child of the SOAP Header.
-func storageSessionKey(body []byte) string { return readStorageHeader(body).value }
+//
+// A client may copy the id as the vmware_soap_session cookie carries it, in
+// double quotes; one surrounding pair of them is not part of the id, and
+// neither is white space around the element's text.
+func storageSessionKey(body []byte) string { return readStorageHeader(body).key }
 
 func readStorageHeader(body []byte) storageHeader {
 	const envNS = "http://schemas.xmlsoap.org/soap/envelope/"
@@ -133,6 +138,10 @@ func readStorageHeader(body []byte) storageHeader {
 						return h
 					}
 					h.hasSession, h.value = true, strings.TrimSpace(v.Value)
+					h.key = h.value
+					if n := len(h.key); n >= 2 && h.key[0] == '"' && h.key[n-1] == '"' {
+						h.key = h.key[1 : n-1]
+					}
 					continue
 				}
 			}
