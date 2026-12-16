@@ -95,9 +95,9 @@ func smsNotAuthenticated() *smsFault {
 	}
 }
 
-// smsSessionKey reads the session id from the vcSessionCookie element, which
+// storageSessionKey reads the session id from the vcSessionCookie element, which
 // counts only as a direct child of the SOAP Header.
-func smsSessionKey(body []byte) string {
+func storageSessionKey(body []byte) string {
 	const envNS = "http://schemas.xmlsoap.org/soap/envelope/"
 	d := xml.NewDecoder(bytes.NewReader(body))
 	var path []string
@@ -173,7 +173,7 @@ func (h *handler) serveSms(w http.ResponseWriter, r *http.Request) bool {
 		rewind(r, body)
 		return false
 	}
-	if !h.liveSession(smsSessionKey(body)) {
+	if !h.liveSession(storageSessionKey(body)) {
 		// the fault is the real server's answer, not a request left unanswered
 		querylog.Note(r, false, "", "")
 		anonymousCookieAt(w, smsCookiePath)
