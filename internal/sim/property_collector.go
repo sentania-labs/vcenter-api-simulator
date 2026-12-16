@@ -2,6 +2,8 @@ package sim
 
 import (
 	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -134,6 +136,7 @@ func (p *propertyCollector) DestroyPropertyCollector(ctx *simulator.Context, req
 func (p *propertyCollector) ContinueRetrievePropertiesEx(ctx *simulator.Context, req *types.ContinueRetrievePropertiesEx) soap.HasFault {
 	response := p.PropertyCollector.ContinueRetrievePropertiesEx(ctx, req)
 	if body, ok := response.(*methods.ContinueRetrievePropertiesExBody); ok && body.Res != nil {
+		addClusterProperties(ctx, nil, body.Res.Returnval.Objects)
 		shapeProperties(ctx, body.Res.Returnval.Objects)
 	}
 	return response
@@ -141,6 +144,7 @@ func (p *propertyCollector) ContinueRetrievePropertiesEx(ctx *simulator.Context,
 func (p *propertyCollector) RetrievePropertiesEx(ctx *simulator.Context, req *types.RetrievePropertiesEx) soap.HasFault {
 	response := p.PropertyCollector.RetrievePropertiesEx(ctx, req)
 	if body, ok := response.(*methods.RetrievePropertiesExBody); ok && body.Res != nil && body.Res.Returnval != nil {
+		addClusterProperties(ctx, req.SpecSet, body.Res.Returnval.Objects)
 		shapeProperties(ctx, body.Res.Returnval.Objects)
 	}
 	return response
@@ -148,6 +152,7 @@ func (p *propertyCollector) RetrievePropertiesEx(ctx *simulator.Context, req *ty
 func (p *propertyCollector) RetrieveProperties(ctx *simulator.Context, req *types.RetrieveProperties) soap.HasFault {
 	response := p.PropertyCollector.RetrieveProperties(ctx, req)
 	if body, ok := response.(*methods.RetrievePropertiesBody); ok && body.Res != nil {
+		addClusterProperties(ctx, req.SpecSet, body.Res.Returnval)
 		shapeProperties(ctx, body.Res.Returnval)
 	}
 	return response
@@ -158,6 +163,105 @@ func (p *propertyCollector) CreatePropertyCollector(ctx *simulator.Context, _ *t
 	ref := ctx.Session.Put(collector).Reference()
 	return &methods.CreatePropertyCollectorBody{Res: &types.CreatePropertyCollectorResponse{Returnval: ref}}
 }
+
+// addClusterProperties gives a cluster the properties a real vCenter has and
+// the vendored model lacks or leaves unset, with the values the Fetch answer
+// gives: named in a pathSet or listed by all=true they are present, not
+// missing. A page that continues an earlier retrieval has no spec to read, so
+// there only a name reported as missing is answered.
+func addClusterProperties(ctx *simulator.Context, specs []types.PropertyFilterSpec, objects []types.ObjectContent) {
+	const typ = "ClusterComputeResource"
+	named := func(name string) bool {
+		for _, spec := range specs {
+			for _, ps := range spec.PropSet {
+				if ps.Type != typ {
+					continue
+				}
+				if ps.All != nil && *ps.All {
+					return true
+				}
+				for _, path := range ps.PathSet {
+					if path == name {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	names := []string{}
+	for name := range fixedProperties[typ] {
+		names = append(names, name)
+	}
+	for name := range propertyAliases[typ] {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for i := range objects {
+		o := &objects[i]
+		if o.Obj.Type != typ {
+			continue
+		}
+		for _, name := range names {
+			wanted := named(name)
+			missing := o.MissingSet[:0:0]
+			for _, m := range o.MissingSet {
+				if m.Path == name {
+					wanted = true
+					continue
+				}
+				missing = append(missing, m)
+			}
+			if !wanted {
+				continue
+			}
+			o.MissingSet = missing
+			var val any
+			if fixed, ok := fixedProperties[typ][name]; ok {
+				val, _ = strconv.ParseBool(fixed.text)
+			} else {
+				val = clusterPropertyValue(ctx, o, propertyAliases[typ][name])
+			}
+			if val == nil {
+				continue
+			}
+			prop := types.DynamicProperty{Name: name, Val: val}
+			replaced := false
+			for k := range o.PropSet {
+				if o.PropSet[k].Name == name {
+					o.PropSet[k], replaced = prop, true
+				}
+			}
+			if !replaced {
+				o.PropSet = append(o.PropSet, prop)
+			}
+		}
+	}
+}
+
+// clusterPropertyValue is the value of another property of the same cluster:
+// the one already in the answer, or else the object's own.
+func clusterPropertyValue(ctx *simulator.Context, o *types.ObjectContent, name string) any {
+	for _, prop := range o.PropSet {
+		if prop.Name == name && !absentProperty(prop.Val) {
+			return prop.Val
+		}
+	}
+	if name != "summary" {
+		return nil
+	}
+	var val any
+	if cluster, ok := ctx.Map.Get(o.Obj).(*simulator.ClusterComputeResource); ok {
+		ctx.Map.WithLock(ctx, cluster, func() {
+			if sum, ok := cluster.Summary.(*types.ClusterComputeResourceSummary); ok && sum != nil {
+				c := *sum
+				val = &c
+			}
+		})
+	}
+	return val
+}
+
 func shapeProperties(ctx *simulator.Context, objects []types.ObjectContent) {
 	var state *performanceState
 	var frame map[perfRef]workload
@@ -167,7 +271,7 @@ func shapeProperties(ctx *simulator.Context, objects []types.ObjectContent) {
 			continue
 		}
 		for _, prop := range obj.PropSet {
-			if prop.Name == "summary" || strings.HasPrefix(prop.Name, "summary.quickStats") || strings.HasPrefix(prop.Name, "summary.usageSummary") {
+			if prop.Name == "summary" || prop.Name == "summaryEx" || strings.HasPrefix(prop.Name, "summary.quickStats") || strings.HasPrefix(prop.Name, "summary.usageSummary") {
 				perf, _ = ctx.Map.Get(types.ManagedObjectReference{Type: "PerformanceManager", Value: "PerfMgr"}).(*storagePerformance)
 				if perf != nil {
 					state = readPerformanceState(ctx)

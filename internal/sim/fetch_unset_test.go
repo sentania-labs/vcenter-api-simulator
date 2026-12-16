@@ -211,3 +211,83 @@ func TestFetchEveryClusterProperty(t *testing.T) {
 		}
 	}
 }
+
+// propSetOf decodes the properties of one RetrievePropertiesEx answer: name to
+// xsi:type, and the names listed as missing.
+func propSetOf(t *testing.T, out string) (props map[string]string, missing []string) {
+	t.Helper()
+	props = map[string]string{}
+	d := xml.NewDecoder(strings.NewReader(out))
+	var stack []string
+	var name string
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return
+		}
+		switch v := tok.(type) {
+		case xml.StartElement:
+			stack = append(stack, v.Name.Local)
+			parent := ""
+			if len(stack) > 1 {
+				parent = stack[len(stack)-2]
+			}
+			switch {
+			case v.Name.Local == "name" && parent == "propSet":
+				var s string
+				_ = d.DecodeElement(&s, &v)
+				name = s
+				stack = stack[:len(stack)-1]
+			case v.Name.Local == "val" && parent == "propSet":
+				for _, a := range v.Attr {
+					if a.Name.Local == "type" && a.Name.Space == "http://www.w3.org/2001/XMLSchema-instance" {
+						props[name] = a.Value
+					}
+				}
+			case v.Name.Local == "path" && parent == "missingSet":
+				var s string
+				_ = d.DecodeElement(&s, &v)
+				missing = append(missing, s)
+				stack = stack[:len(stack)-1]
+			}
+		case xml.EndElement:
+			stack = stack[:len(stack)-1]
+		}
+	}
+}
+
+func retrieveCluster(t *testing.T, e serviceSim, session, propSet string) string {
+	t.Helper()
+	res, out := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, soapEnvelope(`<RetrievePropertiesEx xmlns="urn:vim25"><_this type="PropertyCollector">propertyCollector</_this><specSet><propSet><type>ClusterComputeResource</type>`+propSet+`</propSet><objectSet><obj type="ClusterComputeResource">`+e.sim.Clusters[0].Ref.Value+`</obj></objectSet></specSet><options/></RetrievePropertiesEx>`), withSession(session))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("RetrievePropertiesEx %d: %.300s", res.StatusCode, out)
+	}
+	return string(out)
+}
+
+// The collector answers the properties a real cluster has: named in a pathSet
+// or listed by all=true, they are present with the value of the Fetch answer
+// and are not reported as missing.
+func TestCollectorEveryClusterProperty(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	var paths strings.Builder
+	for _, p := range clusterProperties {
+		paths.WriteString("<pathSet>" + p.name + "</pathSet>")
+	}
+	for name, spec := range map[string]string{"pathSet": paths.String(), "all": "<all>true</all>"} {
+		props, missing := propSetOf(t, retrieveCluster(t, e, session, spec))
+		if len(missing) != 0 {
+			t.Errorf("%s: missing %v", name, missing)
+		}
+		for prop, want := range map[string]string{"configManagerEnabled": "xsd:boolean", "lifecycleManaged": "xsd:boolean", "summaryEx": "ClusterComputeResourceSummary"} {
+			if props[prop] != want {
+				t.Errorf("%s: %s has xsi:type %q, want %q", name, prop, props[prop], want)
+			}
+		}
+	}
+	// a name the API does not have is still reported missing
+	if _, missing := propSetOf(t, retrieveCluster(t, e, session, "<pathSet>noSuchProperty</pathSet>")); len(missing) != 1 || missing[0] != "noSuchProperty" {
+		t.Errorf("unknown name: missing %v", missing)
+	}
+}
