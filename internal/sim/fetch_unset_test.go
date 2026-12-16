@@ -1,6 +1,7 @@
 package sim_test
 
 import (
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -116,5 +117,97 @@ func TestFetchUnsetDecodesTheFetchArgument(t *testing.T) {
 	// not signed in: the fault of the normal handling stays
 	if code, out := fetchOn(t, e.srv, "no-such-session", "ClusterComputeResource", id, "networkBootMode"); code == http.StatusOK {
 		t.Errorf("anonymous: %d %s", code, out)
+	}
+}
+
+// clusterProperties are the names, with the xsi:type of the value, that a real
+// vCenter 9.1.1 returns for a ClusterComputeResource with all=true.
+var clusterProperties = []struct{ name, typ string }{
+	{"actionHistory", "ArrayOfClusterActionHistory"},
+	{"alarmActionsEnabled", "xsd:boolean"},
+	{"availableField", "ArrayOfCustomFieldDef"},
+	{"configIssue", "ArrayOfEvent"},
+	{"configManagerEnabled", "xsd:boolean"},
+	{"configStatus", "ManagedEntityStatus"},
+	{"configuration", "ClusterConfigInfo"},
+	{"configurationEx", "ClusterConfigInfoEx"},
+	{"customValue", "ArrayOfCustomFieldValue"},
+	{"datastore", "ArrayOfManagedObjectReference"},
+	{"declaredAlarmState", "ArrayOfAlarmState"},
+	{"disabledMethod", "ArrayOfString"},
+	{"drsFault", "ArrayOfClusterDrsFaults"},
+	{"drsRecommendation", "ArrayOfClusterDrsRecommendation"},
+	{"effectiveRole", "ArrayOfInt"},
+	{"environmentBrowser", "ManagedObjectReference"},
+	{"host", "ArrayOfManagedObjectReference"},
+	{"lifecycleManaged", "xsd:boolean"},
+	{"migrationHistory", "ArrayOfClusterDrsMigration"},
+	{"name", "xsd:string"},
+	{"network", "ArrayOfManagedObjectReference"},
+	{"overallStatus", "ManagedEntityStatus"},
+	{"parent", "ManagedObjectReference"},
+	{"permission", "ArrayOfPermission"},
+	{"recentTask", "ArrayOfManagedObjectReference"},
+	{"recommendation", "ArrayOfClusterRecommendation"},
+	{"resourcePool", "ManagedObjectReference"},
+	{"summary", "ClusterComputeResourceSummary"},
+	{"summaryEx", "ClusterComputeResourceSummary"},
+	{"tag", "ArrayOfTag"},
+	{"triggeredAlarmState", "ArrayOfAlarmState"},
+	{"value", "ArrayOfCustomFieldValue"},
+}
+
+// fetchAnswer tells a FetchResponse with a value (and its xsi:type, resolved
+// by namespace), an empty FetchResponse and a fault apart.
+func fetchAnswer(t *testing.T, out string) (kind, typ string) {
+	t.Helper()
+	d := xml.NewDecoder(strings.NewReader(out))
+	kind = "empty"
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return kind, typ
+		}
+		if se, ok := tok.(xml.StartElement); ok {
+			switch se.Name.Local {
+			case "Fault":
+				return "fault", ""
+			case "returnval":
+				kind = "value"
+				for _, a := range se.Attr {
+					if a.Name.Space == "http://www.w3.org/2001/XMLSchema-instance" && a.Name.Local == "type" {
+						typ = a.Value
+					}
+				}
+			}
+		}
+	}
+}
+
+// Every property a real ClusterComputeResource has is answered by a Fetch on a
+// simulator cluster with a value of the right xsi:type or the empty
+// FetchResponse, never a fault. Two are fixed booleans on a real vCenter.
+func TestFetchEveryClusterProperty(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	cluster := e.sim.Clusters[0].Ref.Value
+	if len(clusterProperties) != 32 {
+		t.Fatalf("%d properties, want 32", len(clusterProperties))
+	}
+	for _, p := range clusterProperties {
+		code, out := fetchOn(t, e.srv, session, "ClusterComputeResource", cluster, p.name)
+		kind, typ := fetchAnswer(t, out)
+		switch {
+		case code != http.StatusOK || kind == "fault":
+			t.Errorf("%s: %d %.300s", p.name, code, out)
+		case kind == "value" && typ != p.typ:
+			t.Errorf("%s: xsi:type %q, want %q", p.name, typ, p.typ)
+		}
+	}
+	for name, want := range map[string]string{"configManagerEnabled": "false", "lifecycleManaged": "true"} {
+		_, out := fetchOn(t, e.srv, session, "ClusterComputeResource", cluster, name)
+		if kind, typ := fetchAnswer(t, out); kind != "value" || typ != "xsd:boolean" || !strings.Contains(out, `>`+want+`</returnval>`) {
+			t.Errorf("%s: want xsd:boolean %s: %s", name, want, out)
+		}
 	}
 }
