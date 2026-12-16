@@ -25,6 +25,9 @@ import (
 // Upstream govmomi's sms and pbm simulators are not used, as for /pbm.
 const (
 	smsPath = "/sms/sdk"
+	// smsCookiePath scopes the anonymous cookie to the service, so that it
+	// does not replace the /sdk login cookie in a shared cookie jar.
+	smsCookiePath = "/sms"
 )
 
 type smsAboutRequest struct {
@@ -92,32 +95,38 @@ func smsNotAuthenticated() *smsFault {
 	}
 }
 
-// smsSessionKey reads the session id from the vcSessionCookie SOAP header.
+// smsSessionKey reads the session id from the vcSessionCookie element, which
+// counts only as a direct child of the SOAP Header.
 func smsSessionKey(body []byte) string {
+	const envNS = "http://schemas.xmlsoap.org/soap/envelope/"
 	d := xml.NewDecoder(bytes.NewReader(body))
+	var path []string
 	for {
 		tok, err := d.Token()
 		if err != nil {
 			return ""
 		}
-		start, ok := tok.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		switch start.Name.Local {
-		case "Body":
-			return ""
-		case "vcSessionCookie":
-			if start.Name.Space != "urn:vim25" {
-				continue
+		switch t := tok.(type) {
+		case xml.EndElement:
+			path = path[:len(path)-1]
+		case xml.StartElement:
+			if len(path) == 2 && path[0] == "Envelope" && path[1] == "Header" &&
+				t.Name.Local == "vcSessionCookie" && t.Name.Space == "urn:vim25" {
+				var v struct {
+					Value string `xml:",chardata"`
+				}
+				if d.DecodeElement(&v, &t) != nil {
+					return ""
+				}
+				return strings.TrimSpace(v.Value)
 			}
-			var v struct {
-				Value string `xml:",chardata"`
-			}
-			if d.DecodeElement(&v, &start) != nil {
+			if len(path) < 2 && t.Name.Space != envNS {
 				return ""
 			}
-			return strings.TrimSpace(v.Value)
+			if len(path) == 1 && t.Name.Local == "Body" {
+				return ""
+			}
+			path = append(path, t.Name.Local)
 		}
 	}
 }
@@ -131,6 +140,14 @@ func (h *handler) liveSession(key string) bool {
 	timeout := time.Duration(h.timeout.Load())
 	probe := &simulator.Session{Map: h.registry, Registry: simulator.NewRegistry()}
 	view := probe.Get(h.registry.SessionManager().Reference()).(*simulator.SessionManager)
+	h.signedMu.Lock()
+	_, signed := h.signedIn[key]
+	h.signedMu.Unlock()
+	if !signed {
+		// AcquireCloneTicket files a one-use ticket in the same list; only a
+		// key a sign-in answered with is a session
+		return false
+	}
 	for _, session := range view.SessionList {
 		if session.Key == key {
 			return timeout <= 0 || time.Since(session.LastActiveTime) < timeout
@@ -159,11 +176,11 @@ func (h *handler) serveSms(w http.ResponseWriter, r *http.Request) bool {
 	if !h.liveSession(smsSessionKey(body)) {
 		// the fault is the real server's answer, not a request left unanswered
 		querylog.Note(r, false, "", "")
-		anonymousCookie(w)
+		anonymousCookieAt(w, smsCookiePath)
 		encodeSOAP(w, http.StatusInternalServerError, smsNotAuthenticated())
 		return true
 	}
-	anonymousCookie(w)
+	anonymousCookieAt(w, smsCookiePath)
 	encodeSOAP(w, http.StatusOK, &smsAboutResponse{SMS: "urn:sms", Returnval: h.smsAbout()})
 	return true
 }

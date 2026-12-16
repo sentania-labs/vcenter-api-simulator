@@ -105,7 +105,7 @@ func (h *handler) servePbm(w http.ResponseWriter, r *http.Request) bool {
 		}
 		content := h.pbmContent()
 		content.Type = ""
-		anonymousCookie(w)
+		anonymousCookieAt(w, pbmPath)
 		encodeSOAP(w, http.StatusOK, &pbmRetrieveResponse{PBM: "urn:pbm", Returnval: content})
 		return true
 	}
@@ -116,7 +116,7 @@ func (h *handler) servePbm(w http.ResponseWriter, r *http.Request) bool {
 		rewind(r, body)
 		return false
 	}
-	anonymousCookie(w)
+	anonymousCookieAt(w, pbmPath)
 	encodeSOAP(w, http.StatusOK, &pbmFetchResponse{PBM: "urn:pbm", Returnval: h.pbmContent()})
 	return true
 }

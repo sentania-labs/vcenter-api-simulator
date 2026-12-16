@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -217,6 +220,101 @@ func TestStorageServicesAnswerHeaders(t *testing.T) {
 			if res.StatusCode != http.StatusInternalServerError {
 				t.Errorf("%s: the issued cookie signed in: status %d: %s", c.name, res.StatusCode, out)
 			}
+		}
+	}
+}
+
+// The cookie of the storage services must not replace the /sdk login cookie
+// in a client's jar: it is scoped to its own service path.
+func TestStorageServicesCookieKeepsSdkLogin(t *testing.T) {
+	e := startServices(t)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, _ := url.Parse("https://vc.example.test")
+	at := func(path string) *url.URL { u := *base; u.Path = path; return &u }
+	// the login cookie as the /sdk answer sets it
+	res, _ := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, soapEnvelope(`<Login xmlns="urn:vim25"><_this type="SessionManager">SessionManager</_this><userName>operator</userName><password>s3cret</password></Login>`))
+	jar.SetCookies(at("/sdk"), res.Cookies())
+	login := jar.Cookies(at("/sdk"))
+	if len(login) != 1 {
+		t.Fatalf("login cookies %v", login)
+	}
+	calls := []struct {
+		path string
+		body []byte
+	}{
+		{"/pbm", pbmEnvelope(pbmFetchContent)},
+		{"/pbm", pbmEnvelope(pbmRetrieveContent)},
+		{"/sms/sdk", smsEnvelope("", smsAbout)},
+		{"/sms/sdk", smsEnvelope(login[0].Value, smsAbout)},
+	}
+	for _, c := range calls {
+		res, _ := postTo(t, e.srv, c.path, `"urn:x/version1"`, c.body)
+		jar.SetCookies(at(c.path), res.Cookies())
+		got := jar.Cookies(at("/sdk"))
+		if len(got) != 1 || got[0].Value != login[0].Value {
+			t.Errorf("after %s the /sdk request carries %v, want the login cookie", c.path, got)
+		}
+	}
+}
+
+// A one-use clone ticket is not a signed-in session.
+func TestSmsCloneTicketIsNotASession(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	res, out := postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, soapEnvelope(`<AcquireCloneTicket xmlns="urn:vim25"><_this type="SessionManager">SessionManager</_this></AcquireCloneTicket>`), &http.Cookie{Name: "vmware_soap_session", Value: session})
+	m := regexp.MustCompile(`<returnval>([^<]+)</returnval>`).FindSubmatch(out)
+	if res.StatusCode != http.StatusOK || m == nil {
+		t.Fatalf("clone ticket %d: %s", res.StatusCode, out)
+	}
+	res, out = postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(string(m[1]), smsAbout))
+	if res.StatusCode != http.StatusInternalServerError {
+		t.Errorf("clone ticket as session: status %d, want 500: %s", res.StatusCode, out)
+	}
+	// the session it was cloned from still works
+	if res, out = postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(session, smsAbout)); res.StatusCode != http.StatusOK {
+		t.Errorf("signed-in session: status %d: %s", res.StatusCode, out)
+	}
+	// and so does the session a redeemed ticket makes
+	res, out = postTo(t, e.srv, "/sdk", `"urn:vim25/8.0"`, soapEnvelope(`<CloneSession xmlns="urn:vim25"><_this type="SessionManager">SessionManager</_this><cloneTicket>`+string(m[1])+`</cloneTicket></CloneSession>`))
+	var cloned string
+	for _, ck := range res.Cookies() {
+		if ck.Name == "vmware_soap_session" {
+			cloned = ck.Value
+		}
+	}
+	if cloned == "" {
+		t.Fatalf("CloneSession %d: %s", res.StatusCode, out)
+	}
+	if res, out = postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(cloned, smsAbout)); res.StatusCode != http.StatusOK {
+		t.Errorf("cloned session: status %d: %s", res.StatusCode, out)
+	}
+}
+
+// The session element counts only as a direct child of the SOAP Header.
+func TestSmsSessionElementPlace(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	el := `<vcSessionCookie xmlns="urn:vim25">` + session + `</vcSessionCookie>`
+	const open = `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">`
+	const close = `</soapenv:Envelope>`
+	body := `<soapenv:Body>` + smsAbout + `</soapenv:Body>`
+	cases := map[string]struct {
+		doc  string
+		want int
+	}{
+		"in the header":        {open + `<soapenv:Header>` + el + `</soapenv:Header>` + body + close, http.StatusOK},
+		"beside other headers": {open + `<soapenv:Header><other xmlns="urn:x">1</other>` + el + `</soapenv:Header>` + body + close, http.StatusOK},
+		"under the envelope":   {open + el + body + close, http.StatusInternalServerError},
+		"in another block":     {open + `<soapenv:Header><other xmlns="urn:x">` + el + `</other></soapenv:Header>` + body + close, http.StatusInternalServerError},
+		"in the body":          {open + `<soapenv:Body>` + el + smsAbout + `</soapenv:Body>` + close, http.StatusNotFound},
+	}
+	for name, c := range cases {
+		res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, []byte(c.doc))
+		if res.StatusCode != c.want {
+			t.Errorf("%s: status %d, want %d: %s", name, res.StatusCode, c.want, out)
 		}
 	}
 }
