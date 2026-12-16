@@ -1,8 +1,14 @@
 package sim_test
 
 import (
+	"bytes"
 	"encoding/xml"
+	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -11,56 +17,95 @@ import (
 
 const smsAbout = `<QueryAboutInfo xmlns="urn:sms"><_this type="SmsServiceInstance">ServiceInstance</_this></QueryAboutInfo>`
 
-// A Java client asks the storage monitoring service for its about info. It is
-// answered without a session, with the SmsAboutInfo fields in schema order.
-func TestSmsQueryAboutInfo(t *testing.T) {
-	e := startServices(t)
-	res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, pbmEnvelope(smsAbout))
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("status %d: %s", res.StatusCode, out)
+// smsEnvelope is a request with the session in the SOAP header the way a
+// Java client sends it, or without one when session is empty.
+func smsEnvelope(session, op string) []byte {
+	header := ""
+	if session != "" {
+		header = `<soapenv:Header><vcSessionCookie xmlns="urn:vim25">` + session + `</vcSessionCookie></soapenv:Header>`
 	}
-	var env struct {
-		Body struct {
-			Response struct {
-				XMLName   xml.Name
-				Returnval struct {
-					Attrs    []xml.Attr `xml:",any,attr"`
-					Children []struct {
-						XMLName xml.Name
-						Text    string `xml:",chardata"`
-					} `xml:",any"`
-				} `xml:"returnval"`
-			} `xml:"QueryAboutInfoResponse"`
-		} `xml:"Body"`
-	}
-	if err := xml.Unmarshal(out, &env); err != nil {
-		t.Fatalf("not XML: %v: %s", err, out)
-	}
-	resp := env.Body.Response
-	if resp.XMLName.Space != "urn:sms" {
-		t.Errorf("QueryAboutInfoResponse namespace %q, want urn:sms", resp.XMLName.Space)
-	}
-	// the declared return type is SmsAboutInfo, so no xsi:type is sent
-	if len(resp.Returnval.Attrs) != 0 {
-		t.Errorf("returnval has attributes %v, want none", resp.Returnval.Attrs)
-	}
-	if !strings.Contains(string(out), `<QueryAboutInfoResponse xmlns="urn:sms"><returnval>`) {
-		t.Errorf("raw answer lacks the urn:sms default namespace on the response: %s", out)
-	}
-	names := []string{"name", "fullName", "vendor", "apiVersion", "instanceUuid"}
-	got := resp.Returnval.Children
-	if len(got) != len(names) {
-		t.Fatalf("%d children, want %d: %s", len(got), len(names), out)
-	}
-	for i, n := range names {
-		if got[i].XMLName.Local != n || got[i].XMLName.Space != "urn:sms" || got[i].Text == "" {
-			t.Errorf("child %d = {%s}%s %q, want non-empty urn:sms %s", i, got[i].XMLName.Space, got[i].XMLName.Local, got[i].Text, n)
+	return []byte(`<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">` +
+		header + `<soapenv:Body>` + op + `</soapenv:Body></soapenv:Envelope>`)
+}
+
+// rawTokens lists the tokens of an XML document with their prefixes as
+// written, attributes sorted and the declaration left out, so that two
+// documents compare equal when they differ only in how an empty element is
+// written.
+func rawTokens(t *testing.T, doc []byte) []string {
+	t.Helper()
+	d := xml.NewDecoder(bytes.NewReader(doc))
+	var out []string
+	for {
+		tok, err := d.RawToken()
+		if err == io.EOF {
+			return out
+		}
+		if err != nil {
+			t.Fatalf("not XML: %v: %s", err, doc)
+		}
+		switch v := tok.(type) {
+		case xml.StartElement:
+			// attribute order carries no meaning, and the shared encoder
+			// declares the envelope namespaces in another order
+			attrs := make([]string, 0, len(v.Attr))
+			for _, a := range v.Attr {
+				attrs = append(attrs, fmt.Sprintf("%s:%s=%q", a.Name.Space, a.Name.Local, a.Value))
+			}
+			sort.Strings(attrs)
+			out = append(out, "<"+v.Name.Space+":"+v.Name.Local+" "+strings.Join(attrs, " ")+">")
+		case xml.EndElement:
+			out = append(out, "</"+v.Name.Space+":"+v.Name.Local+">")
+		case xml.CharData:
+			if s := strings.TrimSpace(string(v)); s != "" {
+				out = append(out, "text:"+s)
+			}
 		}
 	}
 }
 
+// sameAsVCenter compares an answer with a body a real vCenter 9.1.1 sent,
+// kept in testdata with the instance UUID replaced by INSTANCE-UUID.
+func sameAsVCenter(t *testing.T, got []byte, file, uuid string) {
+	t.Helper()
+	want, err := os.ReadFile(filepath.Join("testdata", file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = bytes.ReplaceAll(want, []byte("INSTANCE-UUID"), []byte(uuid))
+	g, w := rawTokens(t, got), rawTokens(t, want)
+	if strings.Join(g, "\n") != strings.Join(w, "\n") {
+		t.Errorf("answer differs from the real vCenter body %s\ngot:  %s\nwant: %s", file, got, want)
+	}
+}
+
+// Without a session in the vcSessionCookie SOAP header the real server
+// answers 500 with a NotAuthenticated fault. The HTTP session cookie alone
+// does not sign the call in.
+func TestSmsQueryAboutInfoNeedsSession(t *testing.T) {
+	e := startServices(t)
+	live := sdkLogin(t, e.srv)
+	cases := map[string][]byte{
+		"no session":       smsEnvelope("", smsAbout),
+		"unknown session":  smsEnvelope("no-such-session", smsAbout),
+		"http cookie only": smsEnvelope("", smsAbout),
+	}
+	for name, body := range cases {
+		var cookies []*http.Cookie
+		if name == "http cookie only" {
+			cookies = append(cookies, &http.Cookie{Name: "vmware_soap_session", Value: live})
+		}
+		res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, body, cookies...)
+		if res.StatusCode != http.StatusInternalServerError {
+			t.Errorf("%s: status %d, want 500: %s", name, res.StatusCode, out)
+			continue
+		}
+		sameAsVCenter(t, out, "vcenter_sms_fault.xml", e.sim.Topology.InstanceUUID)
+	}
+}
+
 // Every other operation, target or namespace on /sms/sdk stays unanswered and
-// shows in the unanswered capture.
+// shows in the unanswered capture. The not-authenticated fault is an answer.
 func TestSmsOtherRequestsUnanswered(t *testing.T) {
 	capture, err := querylog.NewCapture(t.TempDir(), "", querylog.Settings{Full: true, Unanswered: true}, nil, 0, querylog.Limits{})
 	if err != nil {
@@ -77,22 +122,27 @@ func TestSmsOtherRequestsUnanswered(t *testing.T) {
 		`<QueryAboutInfo xmlns="urn:sms"><_this xmlns="urn:vim25" type="SmsServiceInstance">ServiceInstance</_this></QueryAboutInfo>`,
 		`<Fetch xmlns="urn:sms"><_this type="SmsServiceInstance">ServiceInstance</_this><prop>content</prop></Fetch>`,
 	}
+	session := sdkLogin(t, e.srv)
 	for _, op := range others {
-		res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, pbmEnvelope(op))
-		if res.StatusCode != http.StatusNotFound {
-			t.Errorf("%s: status %d, want 404: %s", op, res.StatusCode, out)
+		for _, s := range []string{"", session} {
+			res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(s, op))
+			if res.StatusCode != http.StatusNotFound {
+				t.Errorf("%s: status %d, want 404: %s", op, res.StatusCode, out)
+			}
 		}
 	}
-	// the same call on /pbm or /sdk is not the sms service
-	if res, _ := postTo(t, e.srv, "/pbm", `"urn:sms/version1"`, pbmEnvelope(smsAbout)); res.StatusCode != http.StatusNotFound {
+	// the same call on /pbm is not the sms service
+	if res, _ := postTo(t, e.srv, "/pbm", `"urn:sms/version1"`, smsEnvelope("", smsAbout)); res.StatusCode != http.StatusNotFound {
 		t.Errorf("/pbm status %d, want 404", res.StatusCode)
 	}
-	want := len(others) + 1
+	want := 2*len(others) + 1
 	if n := len(capture.Records(true)); n != want {
 		t.Errorf("%d unanswered records, want %d", n, want)
 	}
-	if res, _ := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, pbmEnvelope(smsAbout)); res.StatusCode != http.StatusOK {
-		t.Errorf("about status %d", res.StatusCode)
+	for _, s := range []string{"", session} {
+		if res, _ := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(s, smsAbout)); res.StatusCode == http.StatusNotFound {
+			t.Errorf("about status %d", res.StatusCode)
+		}
 	}
 	if n := len(capture.Records(true)); n != want {
 		t.Errorf("answered request was captured as unanswered: %d records", n)

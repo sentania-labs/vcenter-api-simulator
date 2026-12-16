@@ -1,9 +1,13 @@
 package sim
 
 import (
+	"bytes"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/sentania/vcenter-api-simulator/internal/querylog"
+	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25/xml"
 )
 
@@ -12,9 +16,11 @@ import (
 // on the SmsServiceInstance. Nothing else on /sms/sdk is answered, and the rest
 // stays in the unanswered capture.
 //
-// The Storage Monitoring API reference says QueryAboutInfo requires the
-// StorageViews.View privilege. It is answered without a session for now, as the
-// lab client's cookie for this call is not known.
+// QueryAboutInfo requires the StorageViews.View privilege, as on a real
+// vCenter: the session is the id of a live /sdk session in the vcSessionCookie
+// SOAP header. The vmware_soap_session HTTP cookie does not count. Without one
+// the call is answered with the same NotAuthenticated fault the real server
+// sends.
 //
 // Upstream govmomi's sms and pbm simulators are not used, as for /pbm.
 const (
@@ -42,6 +48,95 @@ type smsAboutResponse struct {
 	Returnval smsAboutInfo `xml:"returnval"`
 }
 
+// smsFault is the SOAP fault a real vCenter answers with when the session is
+// missing: faultcode ServerFaultCode, an empty faultstring, and a
+// NotAuthenticated detail naming the privilege.
+type smsFault struct {
+	XMLName xml.Name       `xml:"soapenv:Fault"`
+	Code    string         `xml:"faultcode"`
+	String  string         `xml:"faultstring"`
+	Detail  smsFaultDetail `xml:"detail"`
+}
+
+type smsFaultDetail struct {
+	Fault smsRuntimeFault `xml:"RuntimeFaultFault"`
+}
+
+type smsRuntimeFault struct {
+	XSIType     string      `xml:"xsi:type,attr"`
+	Namespace   string      `xml:"xmlns,attr"`
+	SMS         string      `xml:"xmlns:sms,attr"`
+	VIM25       string      `xml:"xmlns:vim25,attr"`
+	Object      smsFaultRef `xml:"vim25:object"`
+	PrivilegeID string      `xml:"vim25:privilegeId"`
+}
+
+type smsFaultRef struct {
+	Type  string `xml:"type,attr"`
+	Value string `xml:",chardata"`
+}
+
+func smsNotAuthenticated() *smsFault {
+	return &smsFault{
+		Code: "ServerFaultCode",
+		Detail: smsFaultDetail{Fault: smsRuntimeFault{
+			XSIType:     "vim25:NotAuthenticated",
+			Namespace:   "urn:sms",
+			SMS:         "urn:sms",
+			VIM25:       "urn:vim25",
+			Object:      smsFaultRef{Type: "ServiceInstance", Value: "ServiceInstance"},
+			PrivilegeID: "StorageViews.View",
+		}},
+	}
+}
+
+// smsSessionKey reads the session id from the vcSessionCookie SOAP header.
+func smsSessionKey(body []byte) string {
+	d := xml.NewDecoder(bytes.NewReader(body))
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return ""
+		}
+		start, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		switch start.Name.Local {
+		case "Body":
+			return ""
+		case "vcSessionCookie":
+			if start.Name.Space != "urn:vim25" {
+				continue
+			}
+			var v struct {
+				Value string `xml:",chardata"`
+			}
+			if d.DecodeElement(&v, &start) != nil {
+				return ""
+			}
+			return strings.TrimSpace(v.Value)
+		}
+	}
+}
+
+// liveSession reports whether key is the id of a signed-in /sdk session that
+// has not timed out.
+func (h *handler) liveSession(key string) bool {
+	if key == "" {
+		return false
+	}
+	timeout := time.Duration(h.timeout.Load())
+	probe := &simulator.Session{Map: h.registry, Registry: simulator.NewRegistry()}
+	view := probe.Get(h.registry.SessionManager().Reference()).(*simulator.SessionManager)
+	for _, session := range view.SessionList {
+		if session.Key == key {
+			return timeout <= 0 || time.Since(session.LastActiveTime) < timeout
+		}
+	}
+	return false
+}
+
 // serveSms answers the one request above and leaves every other request on
 // /sms/sdk to the mux, which has no handler for it.
 func (h *handler) serveSms(w http.ResponseWriter, r *http.Request) bool {
@@ -58,6 +153,12 @@ func (h *handler) serveSms(w http.ResponseWriter, r *http.Request) bool {
 		req.This.typ() != "SmsServiceInstance" || strings.TrimSpace(req.This.Value) != "ServiceInstance" {
 		rewind(r, body)
 		return false
+	}
+	if !h.liveSession(smsSessionKey(body)) {
+		// the fault is the real server's answer, not a request left unanswered
+		querylog.Note(r, false, "", "")
+		encodeSOAP(w, http.StatusInternalServerError, smsNotAuthenticated())
+		return true
 	}
 	encodeSOAP(w, http.StatusOK, &smsAboutResponse{Returnval: h.smsAbout()})
 	return true
