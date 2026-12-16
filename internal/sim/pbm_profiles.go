@@ -91,6 +91,11 @@ func (h *handler) servePbmProfiles(w http.ResponseWriter, r *http.Request, body 
 		}
 		encodeSOAP(w, http.StatusOK, resp)
 		return true
+	case "DATA_SERVICE_POLICY":
+		// the simulator models no storage policy components
+		anonymousCookieAt(w, pbmPath)
+		encodeSOAP(w, http.StatusOK, &pbmQueryProfileResponse{PBM: "urn:pbm"})
+		return true
 	}
 	rewind(r, body)
 	return false

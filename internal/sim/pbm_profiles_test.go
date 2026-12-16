@@ -148,3 +148,30 @@ func TestPbmRetrieveContentSessionAndUnknown(t *testing.T) {
 		t.Errorf("%d unanswered records, want 3", n)
 	}
 }
+
+// The simulator models no storage policy components, so listing the data
+// service policies answers an empty list. Other categories stay unanswered.
+func TestPbmQueryProfileDataServiceEmpty(t *testing.T) {
+	capture, err := querylog.NewCapture(t.TempDir(), "", querylog.Settings{Full: true, Unanswered: true}, nil, 0, querylog.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := startServicesLogged(t, capture)
+	session := sdkLogin(t, e.srv)
+	query := func(category string) string {
+		return strings.Replace(pbmQueryRequirement, "REQUIREMENT", category, 1)
+	}
+	res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, query("DATA_SERVICE_POLICY")))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", res.StatusCode, out)
+	}
+	sameAsVCenterBody(t, out, strings.ReplaceAll(pbmQueryResponse, "RETURNVALS", ""))
+	for _, other := range []string{"RESOURCE", "", "requirement"} {
+		if res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, query(other))); res.StatusCode != http.StatusNotFound {
+			t.Errorf("category %q: status %d, want 404: %s", other, res.StatusCode, out)
+		}
+	}
+	if n := len(capture.Records(true)); n != 3 {
+		t.Errorf("%d unanswered records, want 3", n)
+	}
+}
