@@ -5,6 +5,8 @@ import (
 	"encoding/xml"
 	"net/http"
 	"regexp"
+	"slices"
+	"strings"
 )
 
 // A Fetch of a property that the vSphere API defines for the type but the
@@ -25,6 +27,84 @@ var unmodelledProperties = map[string]map[string]bool{
 	"ClusterComputeResource": {"networkBootMode": true},
 }
 
+// clusterTypes are the types a request may name a cluster by: its own and its
+// superclass.
+var clusterTypes = []string{"ComputeResource", "ClusterComputeResource"}
+
+// fixedProperties are properties a real vCenter answers with one value on
+// every cluster, which the vendored model lacks (configManagerEnabled) or
+// leaves unset (lifecycleManaged). Both values are those of a real vCenter
+// 9.1.1 capture. A value the model has set is not replaced: only a read that
+// found none is answered from here.
+var fixedProperties = map[string]map[string]fixedValue{}
+
+func init() {
+	for _, typ := range clusterTypes {
+		fixedProperties[typ] = map[string]fixedValue{
+			"configManagerEnabled": {"xsd:boolean", "false"},
+			"lifecycleManaged":     {"xsd:boolean", "true"},
+		}
+	}
+}
+
+type fixedValue struct{ typ, text string }
+
+type typedFetchResponse struct {
+	XMLName   xml.Name `xml:"urn:vim25 FetchResponse"`
+	Returnval struct {
+		Type string `xml:"xsi:type,attr"`
+		Text string `xml:",chardata"`
+	} `xml:"returnval"`
+}
+
+func typedFetch(v fixedValue) *typedFetchResponse {
+	var r typedFetchResponse
+	r.Returnval.Type, r.Returnval.Text = v.typ, v.text
+	return &r
+}
+
+// fetchProperty reads the property name of a Fetch request: the prop element
+// directly inside the Fetch operation in the SOAP body, and no other element
+// of that name.
+func fetchProperty(body []byte) string {
+	d := xml.NewDecoder(bytes.NewReader(body))
+	var path []string
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return ""
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if t.Name.Local == "prop" && strings.Join(path, "/") == "Envelope/Body/Fetch" {
+				var v struct {
+					Text string `xml:",chardata"`
+				}
+				if d.DecodeElement(&v, &t) != nil {
+					return ""
+				}
+				return strings.TrimSpace(v.Text)
+			}
+			path = append(path, t.Name.Local)
+		case xml.EndElement:
+			path = path[:len(path)-1]
+		}
+	}
+}
+
+// summaryExFetch is the request that reads the summary of the cluster a Fetch
+// of summaryEx named, for an answer after the fact: a real vCenter lists
+// summaryEx with the type of summary, and its value is assumed to be the same.
+func summaryExFetch(request []byte) []byte {
+	req := decodeSOAPRequest(request)
+	var esc bytes.Buffer
+	_ = xml.EscapeText(&esc, []byte(req.this))
+	var typ bytes.Buffer
+	_ = xml.EscapeText(&typ, []byte(req.targetType))
+	return []byte(`<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><Fetch xmlns="urn:vim25"><_this type="` +
+		typ.String() + `">` + esc.String() + `</_this><prop>summary</prop></Fetch></soapenv:Body></soapenv:Envelope>`)
+}
+
 type emptyFetchResponse struct {
 	XMLName xml.Name `xml:"urn:vim25 FetchResponse"`
 }
@@ -39,9 +119,13 @@ var invalidProperty = regexp.MustCompile(`<InvalidPropertyFault[^>]*><name>([^<]
 type fetchShape struct {
 	http.ResponseWriter
 	typ    string
+	prop   string
 	signed bool // the request carries a session this server signed in
 	status int
 	body   bytes.Buffer
+	// summary reads the summary of the cluster the request named, as the
+	// normal /sdk handling would answer a Fetch of summary
+	summary func() (int, []byte)
 }
 
 func (f *fetchShape) WriteHeader(status int) {
@@ -52,9 +136,22 @@ func (f *fetchShape) WriteHeader(status int) {
 
 func (f *fetchShape) Write(b []byte) (int, error) { return f.body.Write(b) }
 
+// answeredWithoutValue is true when the handling found no value: the property
+// is not in the model (InvalidProperty) or the object leaves it unset.
+func (f *fetchShape) answeredWithoutValue() bool {
+	if f.status == 0 || f.status == http.StatusOK {
+		return bytes.Contains(f.body.Bytes(), []byte("<RetrievePropertiesExResponse"))
+	}
+	return f.status == http.StatusInternalServerError && invalidProperty.Match(f.body.Bytes())
+}
+
 func (f *fetchShape) finish() {
 	if f.status == 0 {
 		f.status = http.StatusOK
+	}
+	if v, ok := fixedProperties[f.typ][f.prop]; ok && f.signed && f.answeredWithoutValue() {
+		encodeSOAP(f.ResponseWriter, http.StatusOK, typedFetch(v))
+		return
 	}
 	if f.status == http.StatusOK && bytes.Contains(f.body.Bytes(), []byte("<RetrievePropertiesExResponse")) {
 		encodeSOAP(f.ResponseWriter, http.StatusOK, &emptyFetchResponse{})
@@ -62,6 +159,16 @@ func (f *fetchShape) finish() {
 	}
 	if f.signed && f.status == http.StatusInternalServerError {
 		if m := invalidProperty.FindSubmatch(f.body.Bytes()); m != nil && unmodelledProperties[f.typ][string(m[1])] {
+			encodeSOAP(f.ResponseWriter, http.StatusOK, &emptyFetchResponse{})
+			return
+		}
+		if m := invalidProperty.FindSubmatch(f.body.Bytes()); m != nil && string(m[1]) == "summaryEx" && f.summary != nil && slices.Contains(clusterTypes, f.typ) {
+			if status, answer := f.summary(); status == http.StatusOK && bytes.Contains(answer, []byte("<FetchResponse")) {
+				f.ResponseWriter.Header().Set("Content-Type", "text/xml;charset=utf-8")
+				f.ResponseWriter.WriteHeader(http.StatusOK)
+				_, _ = f.ResponseWriter.Write(answer)
+				return
+			}
 			encodeSOAP(f.ResponseWriter, http.StatusOK, &emptyFetchResponse{})
 			return
 		}

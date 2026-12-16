@@ -1212,7 +1212,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				if bytes.Contains(body, []byte("Fetch")) && soapOperation(body) == "Fetch" {
 					cookie, err := r.Cookie(soap.SessionCookieName)
-					shape := &fetchShape{ResponseWriter: w, typ: decodeSOAPRequest(body).targetType, signed: err == nil && h.liveSession(cookie.Value)}
+					shape := &fetchShape{ResponseWriter: w, typ: decodeSOAPRequest(body).targetType, prop: fetchProperty(body), signed: err == nil && h.liveSession(cookie.Value)}
+					original := body
+					shape.summary = func() (int, []byte) {
+						inner := r.Clone(r.Context())
+						request := summaryExFetch(original)
+						inner.Body, inner.ContentLength = io.NopCloser(bytes.NewReader(request)), int64(len(request))
+						read := &fetchShape{ResponseWriter: w}
+						h.mux.ServeHTTP(read, inner)
+						if read.status == 0 {
+							read.status = http.StatusOK
+						}
+						return read.status, read.body.Bytes()
+					}
 					defer shape.finish()
 					w = shape
 				}
