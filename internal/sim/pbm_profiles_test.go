@@ -2,9 +2,16 @@ package sim_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/sentania/vcenter-api-simulator/internal/querylog"
+)
+
+// the shape of a real vCenter 9.1.1 answer to PbmQueryProfile, with made-up ids
+const (
+	pbmQueryResponse  = `<?xml version='1.0' encoding='UTF-8'?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:soapenc="http://schemas.xmlsoap.org/soap/encoding/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><PbmQueryProfileResponse xmlns="urn:pbm" xmlns:pbm="urn:pbm">RETURNVALS</PbmQueryProfileResponse></soapenv:Body></soapenv:Envelope>`
+	pbmQueryReturnval = `<returnval><uniqueId>PROFILE-ID</uniqueId></returnval>`
 )
 
 const pbmQueryRequirement = `<PbmQueryProfile xmlns="urn:pbm"><_this type="PbmProfileProfileManager">ProfileManager</_this><resourceType><resourceType>STORAGE</resourceType></resourceType><profileCategory>REQUIREMENT</profileCategory></PbmQueryProfile>`
@@ -44,4 +51,43 @@ func TestPbmQueryProfileNeedsSession(t *testing.T) {
 	if n := len(capture.Records(true)); n != 0 {
 		t.Errorf("%d unanswered records, want 0: the fault is an answer", n)
 	}
+}
+
+// With a signed-in session the storage requirement policies are listed: the
+// default vSAN policy of each vSAN cluster, and nothing else.
+func TestPbmQueryProfileRequirement(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, pbmQueryRequirement))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", res.StatusCode, out)
+	}
+	var want []byte
+	for _, cl := range e.sim.Topology.Clusters() {
+		if cl.PolicyUUID != "" {
+			want = append(want, strings.ReplaceAll(pbmQueryReturnval, "PROFILE-ID", cl.PolicyUUID)...)
+		}
+	}
+	if len(want) == 0 {
+		t.Fatal("the scenario has no vSAN cluster")
+	}
+	sameAsVCenterBody(t, out, strings.ReplaceAll(pbmQueryResponse, "RETURNVALS", string(want)))
+	// the same ids on every request: they come from the topology
+	_, again := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, pbmQueryRequirement))
+	sameAsVCenterBody(t, again, strings.ReplaceAll(pbmQueryResponse, "RETURNVALS", string(want)))
+}
+
+// A scenario without a vSAN cluster has no policy to list, and the answer is
+// an empty list.
+func TestPbmQueryProfileRequirementEmpty(t *testing.T) {
+	e := startServices(t)
+	for _, cl := range e.sim.Topology.Clusters() {
+		cl.PolicyUUID = ""
+	}
+	session := sdkLogin(t, e.srv)
+	res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, smsEnvelope(session, pbmQueryRequirement))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", res.StatusCode, out)
+	}
+	sameAsVCenterBody(t, out, strings.ReplaceAll(pbmQueryResponse, "RETURNVALS", ""))
 }
