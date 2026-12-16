@@ -449,3 +449,91 @@ func TestReviewConcurrentCollectorRace(t *testing.T) {
 	_, _ = methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc})
 	receive(t, ch, 3*time.Second)
 }
+
+// holdFilterWake parks the next filter wake at the hook until release is
+// closed; reached is closed when a wait gets there.
+func holdFilterWake(t *testing.T) (reached, release chan struct{}) {
+	reached, release = make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	t.Cleanup(sim.SetFilterWakeHook(func() {
+		once.Do(func() { close(reached) })
+		<-release
+	}))
+	return reached, release
+}
+
+func waitReached(t *testing.T, reached chan struct{}) {
+	t.Helper()
+	select {
+	case <-reached:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the wait did not take the filter wake")
+	}
+}
+
+// A collector destroyed while its parked wait handles a filter wake must
+// not be brought back: no new delegate, no update listener left behind.
+func TestFilterWakeAfterDestroy(t *testing.T) {
+	t.Cleanup(sim.SetEmptyWaitCap(10 * time.Second))
+	e := start(t, "wake-destroy")
+	ctx := context.Background()
+	created, err := methods.CreatePropertyCollector(ctx, e.client, &types.CreatePropertyCollector{This: e.client.ServiceContent.PropertyCollector})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := created.Returnval
+	reached, release := holdFilterWake(t)
+	ch := waitEx(ctx, e.client, pc, "", types.NewInt32(600))
+	stillBlocked(t, ch, 100*time.Millisecond)
+	clusterFilter(t, e, e.client, pc)
+	waitReached(t, reached)
+	if !sim.HandlerRegistered(e.sim, pc) {
+		t.Fatal("the parked collector should be registered for updates")
+	}
+	if _, err := methods.DestroyPropertyCollector(ctx, e.client, &types.DestroyPropertyCollector{This: pc}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	r := receive(t, ch, 2*time.Second)
+	if !isFault[types.ManagedObjectNotFound](r.err) {
+		t.Fatalf("got %+v, want ManagedObjectNotFound", r)
+	}
+	if sim.HandlerRegistered(e.sim, pc) {
+		t.Fatal("the destroyed collector is registered for updates again")
+	}
+}
+
+// A cancel that lands while a parked wait handles a filter wake still ends
+// it with RequestCanceled, whether from CancelWaitForUpdates or from a
+// second first wait.
+func TestFilterWakeKeepsCancel(t *testing.T) {
+	for _, how := range []string{"CancelWaitForUpdates", "SecondFirstWait"} {
+		t.Run(how, func(t *testing.T) {
+			t.Cleanup(sim.SetEmptyWaitCap(10 * time.Second))
+			e := start(t, "wake-cancel")
+			ctx := context.Background()
+			pc := e.client.ServiceContent.PropertyCollector
+			reached, release := holdFilterWake(t)
+			ch := waitEx(ctx, e.client, pc, "", types.NewInt32(600))
+			stillBlocked(t, ch, 100*time.Millisecond)
+			clusterFilter(t, e, e.client, pc)
+			waitReached(t, reached)
+			var second <-chan waitResult
+			if how == "CancelWaitForUpdates" {
+				if _, err := methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				second = waitEx(ctx, e.client, pc, "", types.NewInt32(600))
+				r := receive(t, second, 2*time.Second)
+				if r.err != nil || r.update == nil || len(r.update.FilterSet) != 1 {
+					t.Fatalf("second first wait: %+v (err %v)", r.update, r.err)
+				}
+			}
+			close(release)
+			if r := receive(t, ch, 2*time.Second); !isFault[types.RequestCanceled](r.err) {
+				t.Fatalf("got %+v, want RequestCanceled", r)
+			}
+		})
+	}
+}

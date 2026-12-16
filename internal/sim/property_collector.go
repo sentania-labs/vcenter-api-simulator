@@ -23,6 +23,8 @@ type propertyCollector struct {
 	active  *simulator.PropertyCollector
 	waitMu  sync.Mutex
 	stateMu sync.RWMutex
+	// destroyed is set, under waitMu, by DestroyPropertyCollector.
+	destroyed bool
 	// Wake-ups for parked empty-version waits. vcsim gives every session
 	// its own instance of the default collector, so this state is per
 	// session and collector. Each channel is closed to wake every wait
@@ -121,6 +123,9 @@ func (p *propertyCollector) CreateFilter(ctx *simulator.Context, req *types.Crea
 }
 
 func (p *propertyCollector) DestroyPropertyCollector(ctx *simulator.Context, req *types.DestroyPropertyCollector) soap.HasFault {
+	p.waitMu.Lock()
+	p.destroyed = true
+	p.waitMu.Unlock()
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
 	return p.delegate().DestroyPropertyCollector(ctx, req)
@@ -321,11 +326,20 @@ func (p *propertyCollector) park(ctx *simulator.Context, req *types.WaitForUpdat
 		case <-wake.canceled:
 			return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.RequestCanceled))}
 		case <-wake.filtered:
+			if hook := filterWakeHook.Load(); hook != nil {
+				(*hook)()
+			}
 			if !sessionActive(ctx) {
 				return notAuthenticated()
 			}
 			// The same steps as a first wait, without cancelling this one.
+			// A destroy or cancel that came meanwhile wins: under waitMu
+			// before the snapshot, and again after it.
 			p.waitMu.Lock()
+			if fault := p.wakeOutcome(req, wake); fault != nil {
+				p.waitMu.Unlock()
+				return fault
+			}
 			wake.filtered = p.wakeups().filtered
 			p.restartSnapshot(ctx)
 			p.stateMu.RLock()
@@ -333,10 +347,36 @@ func (p *propertyCollector) park(ctx *simulator.Context, req *types.WaitForUpdat
 			p.stateMu.RUnlock()
 			p.waitMu.Unlock()
 			response := shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, req))
+			p.waitMu.Lock()
+			if p.destroyed {
+				// Destroy removed the listener before vcsim's snapshot
+				// added it back.
+				ctx.Map.RemoveHandler(delegate)
+			}
+			fault := p.wakeOutcome(req, wake)
+			p.waitMu.Unlock()
+			if fault != nil {
+				return fault
+			}
 			if !emptySnapshot(response) {
 				return response
 			}
 		}
+	}
+}
+
+// wakeOutcome is the answer a filter wake must give instead of a snapshot:
+// the collector was destroyed, or the wait was cancelled. Call it holding
+// waitMu.
+func (p *propertyCollector) wakeOutcome(req *types.WaitForUpdatesEx, wake wakeups) soap.HasFault {
+	if p.destroyed {
+		return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", &types.ManagedObjectNotFound{Obj: req.This})}
+	}
+	select {
+	case <-wake.canceled:
+		return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.RequestCanceled))}
+	default:
+		return nil
 	}
 }
 
@@ -397,3 +437,7 @@ func shapeUpdates(ctx *simulator.Context, update *types.UpdateSet) {
 		}
 	}
 }
+
+// filterWakeHook, set only by tests, runs after a parked wait chose a
+// filter wake and before it takes the snapshot again.
+var filterWakeHook atomic.Pointer[func()]
