@@ -33,14 +33,15 @@ type smsAboutRequest struct {
 }
 
 // smsAboutInfo has its elements in the order of the SmsAboutInfo schema. The
-// optional vasaApiVersion is left out. The declared return type is SmsAboutInfo
+// vasaApiVersion is sent, as the real server does. The declared return type is SmsAboutInfo
 // itself, so the element carries no xsi:type.
 type smsAboutInfo struct {
-	Name         string `xml:"name"`
-	FullName     string `xml:"fullName"`
-	Vendor       string `xml:"vendor"`
-	APIVersion   string `xml:"apiVersion"`
-	InstanceUUID string `xml:"instanceUuid"`
+	Name           string `xml:"name"`
+	FullName       string `xml:"fullName"`
+	Vendor         string `xml:"vendor"`
+	APIVersion     string `xml:"apiVersion"`
+	InstanceUUID   string `xml:"instanceUuid"`
+	VasaAPIVersion string `xml:"vasaApiVersion"`
 }
 
 type smsAboutResponse struct {
@@ -166,10 +167,11 @@ func (h *handler) serveSms(w http.ResponseWriter, r *http.Request) bool {
 
 func (h *handler) smsAbout() smsAboutInfo {
 	about := smsAboutInfo{
-		Name:       "VMware vCenter Storage Monitoring Service",
-		FullName:   "VMware vCenter Storage Monitoring Service",
-		Vendor:     "VMware, Inc.",
-		APIVersion: "5.0",
+		Name:           "VMware vCenter Storage Monitoring Service",
+		FullName:       "VMware vCenter Storage Monitoring Service 5.0.0",
+		Vendor:         "VMware, Inc.",
+		APIVersion:     "5.0.0",
+		VasaAPIVersion: "6.0",
 	}
 	if h.sim != nil && h.sim.Topology != nil {
 		about.InstanceUUID = h.sim.Topology.InstanceUUID

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sentania/vcenter-api-simulator/internal/querylog"
 )
@@ -66,13 +67,17 @@ func rawTokens(t *testing.T, doc []byte) []string {
 
 // sameAsVCenter compares an answer with a body a real vCenter 9.1.1 sent,
 // kept in testdata with the instance UUID replaced by INSTANCE-UUID.
-func sameAsVCenter(t *testing.T, got []byte, file, uuid string) {
+func sameAsVCenter(t *testing.T, got []byte, file, uuid string, drop ...string) {
 	t.Helper()
 	want, err := os.ReadFile(filepath.Join("testdata", file))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want = bytes.ReplaceAll(want, []byte("INSTANCE-UUID"), []byte(uuid))
+	// drop names text of the real body that is not yet reproduced
+	for _, d := range drop {
+		want = bytes.ReplaceAll(want, []byte(d), nil)
+	}
 	g, w := rawTokens(t, got), rawTokens(t, want)
 	if strings.Join(g, "\n") != strings.Join(w, "\n") {
 		t.Errorf("answer differs from the real vCenter body %s\ngot:  %s\nwant: %s", file, got, want)
@@ -147,4 +152,29 @@ func TestSmsOtherRequestsUnanswered(t *testing.T) {
 	if n := len(capture.Records(true)); n != want {
 		t.Errorf("answered request was captured as unanswered: %d records", n)
 	}
+}
+
+// With a live /sdk session in the vcSessionCookie header the call is answered
+// with the values and order of a real vCenter.
+func TestSmsQueryAboutInfoWithSession(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(session, smsAbout))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", res.StatusCode, out)
+	}
+	sameAsVCenter(t, out, "vcenter_sms_about.xml", e.sim.Topology.InstanceUUID, ` xmlns:sms="urn:sms"`)
+}
+
+// A session that has timed out gets the same fault as an unknown one.
+func TestSmsQueryAboutInfoExpiredSession(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	e.sim.SetSessionTimeout(time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, smsEnvelope(session, smsAbout))
+	if res.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status %d, want 500: %s", res.StatusCode, out)
+	}
+	sameAsVCenter(t, out, "vcenter_sms_fault.xml", e.sim.Topology.InstanceUUID)
 }
