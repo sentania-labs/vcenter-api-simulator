@@ -9,8 +9,9 @@ import (
 
 // The storage policy service is where a tool asks for storage policies. Only
 // the request a Java client sends first is answered here: Fetch of the
-// content property of the PbmServiceInstance, without a sign-in. Nothing else
-// on /pbm is answered, and the rest stays in the unanswered capture.
+// content property of the PbmServiceInstance, and PbmRetrieveServiceContent,
+// both without a sign-in. Nothing else on /pbm is answered, and the rest stays
+// in the unanswered capture.
 //
 // Upstream govmomi's pbm simulator is not used: ServeSDK sends every Fetch
 // through a registry that needs a VIM ServiceInstance, which the PBM registry
@@ -66,6 +67,19 @@ type pbmContent struct {
 	ReplicationManager        pbmRef       `xml:"replicationManager"`
 }
 
+type pbmRetrieveRequest struct {
+	XMLName xml.Name `xml:"urn:pbm PbmRetrieveServiceContent"`
+	This    pbmThis  `xml:"urn:pbm _this"`
+}
+
+// pbmRetrieveResponse carries the content without an xsi:type, as the real
+// server sends it: the declared type of returnval is the content itself.
+type pbmRetrieveResponse struct {
+	XMLName   xml.Name   `xml:"urn:pbm PbmRetrieveServiceContentResponse"`
+	PBM       string     `xml:"xmlns:pbm,attr"`
+	Returnval pbmContent `xml:"returnval"`
+}
+
 type pbmFetchResponse struct {
 	XMLName   xml.Name   `xml:"urn:pbm FetchResponse"`
 	PBM       string     `xml:"xmlns:pbm,attr"`
@@ -81,6 +95,18 @@ func (h *handler) servePbm(w http.ResponseWriter, r *http.Request) bool {
 	body, err := readBody(r, maxLocalSOAPBody)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return true
+	}
+	var retrieve pbmRetrieveRequest
+	if decodeOperation(body, &retrieve) == nil {
+		if retrieve.This.typ() != "PbmServiceInstance" || strings.TrimSpace(retrieve.This.Value) != "ServiceInstance" {
+			rewind(r, body)
+			return false
+		}
+		content := h.pbmContent()
+		content.Type = ""
+		anonymousCookie(w)
+		encodeSOAP(w, http.StatusOK, &pbmRetrieveResponse{PBM: "urn:pbm", Returnval: content})
 		return true
 	}
 	var req pbmFetchRequest

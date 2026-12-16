@@ -31,6 +31,32 @@ func TestPbmFetchContent(t *testing.T) {
 	}
 }
 
+const pbmRetrieveContent = `<PbmRetrieveServiceContent xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this></PbmRetrieveServiceContent>`
+
+// PbmRetrieveServiceContent is answered anonymously with the same content and
+// no xsi:type, as a real vCenter 9.1.1 answers it.
+func TestPbmRetrieveServiceContent(t *testing.T) {
+	e := startServices(t)
+	res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, pbmEnvelope(pbmRetrieveContent))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", res.StatusCode, out)
+	}
+	sameAsVCenter(t, out, "vcenter_pbm_retrieve.xml", e.sim.Topology.InstanceUUID)
+	if strings.Contains(string(out), "xsi:type") {
+		t.Errorf("answer carries an xsi:type: %s", out)
+	}
+	if res.Header.Get("Content-Type") != "text/xml;charset=utf-8" {
+		t.Errorf("Content-Type %q", res.Header.Get("Content-Type"))
+	}
+	var cookie bool
+	for _, ck := range res.Cookies() {
+		cookie = cookie || ck.Name == "vmware_soap_session"
+	}
+	if !cookie {
+		t.Error("no session cookie")
+	}
+}
+
 // Any other property, target, namespace or operation on /pbm stays unanswered
 // and shows in the unanswered capture.
 func TestPbmOtherRequestsUnanswered(t *testing.T) {
@@ -43,7 +69,10 @@ func TestPbmOtherRequestsUnanswered(t *testing.T) {
 		`<Fetch xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this><prop>other</prop></Fetch>`,
 		`<Fetch xmlns="urn:pbm"><_this type="PbmProfileProfileManager">ProfileManager</_this><prop>content</prop></Fetch>`,
 		`<Fetch xmlns="urn:vim25"><_this type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop></Fetch>`,
-		`<PbmRetrieveServiceContent xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this></PbmRetrieveServiceContent>`,
+		`<PbmRetrieveServiceContent xmlns="urn:vim25"><_this type="PbmServiceInstance">ServiceInstance</_this></PbmRetrieveServiceContent>`,
+		`<PbmRetrieveServiceContent xmlns="urn:pbm"><_this type="PbmProfileProfileManager">ProfileManager</_this></PbmRetrieveServiceContent>`,
+		`<PbmRetrieveServiceContent xmlns="urn:pbm"><_this type="PbmServiceInstance">Other</_this></PbmRetrieveServiceContent>`,
+		`<PbmRetrieveServiceContent xmlns="urn:pbm"><_this xmlns:o="urn:other" o:type="PbmServiceInstance">ServiceInstance</_this></PbmRetrieveServiceContent>`,
 		`<Fetch xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop><prop>x</prop></Fetch>`,
 		`<Fetch xmlns="urn:pbm"><_this type="PbmServiceInstance">ServiceInstance</_this><prop xmlns="urn:vim25">content</prop></Fetch>`,
 		`<Fetch xmlns="urn:pbm"><_this xmlns:o="urn:other" o:type="PbmServiceInstance">ServiceInstance</_this><prop>content</prop></Fetch>`,
@@ -58,9 +87,11 @@ func TestPbmOtherRequestsUnanswered(t *testing.T) {
 	if n := len(capture.Records(true)); n != len(others) {
 		t.Errorf("%d unanswered records, want %d", n, len(others))
 	}
-	// the answered request is not in the unanswered capture
-	if res, _ := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, pbmEnvelope(pbmFetchContent)); res.StatusCode != http.StatusOK {
-		t.Errorf("content status %d", res.StatusCode)
+	// the answered requests are not in the unanswered capture
+	for _, op := range []string{pbmFetchContent, pbmRetrieveContent} {
+		if res, _ := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, pbmEnvelope(op)); res.StatusCode != http.StatusOK {
+			t.Errorf("content status %d", res.StatusCode)
+		}
 	}
 	if n := len(capture.Records(true)); n != len(others) {
 		t.Errorf("answered request was captured as unanswered: %d records", n)
