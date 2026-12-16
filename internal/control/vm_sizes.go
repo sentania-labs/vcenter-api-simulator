@@ -28,6 +28,20 @@ func (c *Controller) vmResized(from *sim.Simulator) {
 	var told []string
 	for _, cl := range cur.topo.Clusters() {
 		want, had := sizes[cl.Key], next.VMSizes(cl.Key)
+		// vcsim takes any size. One the scenario cannot hold (1000 vCPUs,
+		// 2 MB) is not kept, and the VM's entry stays what it was: it must
+		// not stop the sizes of the other VMs from being kept.
+		for n, size := range want {
+			if size.InRange() {
+				continue
+			}
+			log.Printf("control: %s: %s is not a size a VM can have, and is not kept", vmName(cl, n), vmSizeText(size))
+			if was, ok := had[n]; ok {
+				want[n] = was
+			} else {
+				delete(want, n)
+			}
+		}
 		if maps.Equal(want, had) {
 			continue
 		}

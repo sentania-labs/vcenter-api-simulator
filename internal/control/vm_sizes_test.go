@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"maps"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -103,5 +104,72 @@ func TestResizedVMStaysResized(t *testing.T) {
 	}
 	if left := changed.applied().sc.VMSizes("dc-01/cluster-01"); len(left) != 0 {
 		t.Errorf("the size kept for the VM's old role is still there: %v", left)
+	}
+}
+
+// vcsim takes any size. One the scenario cannot hold is not kept, and does
+// not stop the sizes of the other VMs from being kept.
+func TestSizeNoVMCanHaveIsNotKept(t *testing.T) {
+	sc := lively(t)
+	sc.Auth.AnyLogin = true
+	c := newCtl(t, sc, t.TempDir(), "first")
+	r := c.applied()
+	refs := r.sim.Clusters[0]
+	ref := func(n int) types.ManagedObjectReference {
+		for i, vm := range refs.Cluster.VMs {
+			if vm.Index == n-1 {
+				return refs.VMs[i]
+			}
+		}
+		t.Fatalf("no VM %d", n)
+		return types.ManagedObjectReference{}
+	}
+	srv := httptest.NewServer(r.sim.Handler)
+	defer srv.Close()
+	u, _ := soap.ParseURL(srv.URL + "/sdk")
+	u.User = nil
+	ctx := context.Background()
+	client, err := vim25.NewClient(ctx, soap.NewClient(u, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.NewManager(client).Login(ctx, url.UserPassword("vcf-ops", "any")); err != nil {
+		t.Fatal(err)
+	}
+	resize := func(n int, cpus int32, memoryMB int64) {
+		t.Helper()
+		task, err := object.NewVirtualMachine(client, ref(n)).Reconfigure(ctx, types.VirtualMachineConfigSpec{NumCPUs: cpus, MemoryMB: memoryMB})
+		if err == nil {
+			err = task.Wait(ctx)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	kept := func() map[int]scenario.VMSize { return c.applied().sc.VMSizes("dc-01/cluster-01") }
+	settle := func(want map[int]scenario.VMSize) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); !maps.Equal(kept(), want) && time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := kept(); !maps.Equal(got, want) {
+			t.Fatalf("the controller kept %v, want %v", got, want)
+		}
+	}
+	resize(3, 8, 16384)
+	settle(map[int]scenario.VMSize{3: {CPUs: 8, MemoryMB: 16384}})
+	// VM 3 gets a size no VM can have: what was kept for it stays
+	resize(3, 1000, 2)
+	resize(5, 4, 8192)
+	settle(map[int]scenario.VMSize{3: {CPUs: 8, MemoryMB: 16384}, 5: {CPUs: 4, MemoryMB: 8192}})
+	// and one that never had a size kept gets none
+	resize(7, 1000, 2)
+	resize(9, 4, 8192)
+	settle(map[int]scenario.VMSize{3: {CPUs: 8, MemoryMB: 16384}, 5: {CPUs: 4, MemoryMB: 8192}, 9: {CPUs: 4, MemoryMB: 8192}})
+	if h := history(c); strings.Contains(h, "1000 vCPUs") || strings.Contains(h, "back to the size") {
+		t.Errorf("history tells of a size that was not kept:\n%s", h)
+	}
+	if err := c.applied().sc.Validate(); err != nil {
+		t.Errorf("the scenario with the kept sizes: %v", err)
 	}
 }

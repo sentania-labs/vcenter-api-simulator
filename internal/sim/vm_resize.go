@@ -37,14 +37,23 @@ func (r *vmRoles) UpdateObject(ctx *simulator.Context, o mo.Reference, changes [
 	if o.Reference().Type != "VirtualMachine" {
 		return
 	}
+	// The simulator's own publications (Activity powering a VM off or on,
+	// adding one, and this handler's) say the whole runtime, which
+	// updateLife spells out leaf by leaf, runtime.powerState among them.
+	// vcsim's power tasks and guest shutdown say the leaf alone: only those
+	// are a tool's doing, and only those leave the VM to be shaped here.
+	own := false
+	for _, c := range changes {
+		if c.Name == "runtime" {
+			own = true
+		}
+	}
 	for _, c := range changes {
 		switch c.Name {
 		case "config.changeVersion":
 			r.reconfigured(ctx, o)
 		case "runtime.powerState":
-			// vcsim's power tasks and guest shutdown; Activity sets the
-			// whole runtime and shapes the VM itself
-			if state, ok := c.Val.(types.VirtualMachinePowerState); ok {
+			if state, ok := c.Val.(types.VirtualMachinePowerState); ok && !own {
 				r.powered(ctx, o, state)
 			}
 		}
@@ -71,7 +80,11 @@ func (r *vmRoles) reconfigured(ctx *simulator.Context, o mo.Reference) {
 	vm.Summary.Runtime = vm.Runtime
 	vm.Summary.Config.NumCpu = int32(cpus)
 	vm.Summary.Config.MemorySizeMB = int32(memoryMB)
-	ctx.Update(vm, []types.PropertyChange{
+	// through updateLife, which also tells the subscribers of a single
+	// leaf (summary.config.numCpu, summary.runtime.maxCpuUsage): vcsim
+	// passes a child's change up to its parents, not a parent's down. Not
+	// the whole runtime, which would read as a power change above.
+	updateLife(ctx, vm, []types.PropertyChange{
 		{Name: "config.hardware.numCPU", Val: vm.Config.Hardware.NumCPU},
 		{Name: "config.hardware.memoryMB", Val: vm.Config.Hardware.MemoryMB},
 		{Name: "summary.config", Val: vm.Summary.Config},
@@ -115,7 +128,9 @@ func (r *vmRoles) powered(ctx *simulator.Context, o mo.Reference, state types.Vi
 	default:
 		return
 	}
-	ctx.Update(obj, append([]types.PropertyChange{
+	// as Activity's setPower publishes it: every leaf a tool may be waiting
+	// on (guest.guestState, guest.toolsRunningStatus, runtime.bootTime)
+	updateLife(ctx, obj, append([]types.PropertyChange{
 		{Name: "runtime", Val: obj.Runtime}, {Name: "summary", Val: obj.Summary}, {Name: "guest", Val: obj.Guest}, {Name: "guestHeartbeatStatus", Val: obj.GuestHeartbeatStatus},
 	}, storageChanges(obj)...))
 }

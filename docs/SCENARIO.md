@@ -315,7 +315,9 @@ quieter.
 The simulator keeps the size: `vmSizes` on the cluster's entry, by VM number, the
 size a tool gave the VM when it differs from the size its role builds it with. A
 restart or a rebuild makes the VM that size again, and the history says what the
-tool did. Resizing a VM back to its role's size removes its entry. The entry
+tool did. Resizing a VM back to its role's size removes its entry. A size no vSphere VM
+can have (more than 768 vCPUs, less than 4 MB) is not kept: the VM's entry stays
+what it was, and the log says so. The entry
 records the role the VM had (`role`, left out for none): a VM that gets another
 role since, from shares, pins or the console, is built for its new role, and the
 next rebuild forgets the entry. In VCF

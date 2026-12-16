@@ -10,6 +10,7 @@ import (
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/session"
+	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/soap"
@@ -233,5 +234,105 @@ func TestKeptSizeIsBuilt(t *testing.T) {
 	}
 	if len(s.VMSizes()["dc-01/cluster-01"]) != 1 {
 		t.Errorf("the kept size is not reported to keep: %v", s.VMSizes())
+	}
+}
+
+// waitFor subscribes to single properties of a VM, runs do once the
+// subscription has its first answer, and fails unless every property is
+// then announced again.
+func waitFor(t *testing.T, c *vim25.Client, ref types.ManagedObjectReference, props []string, do func()) map[string]any {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got, first := map[string]any{}, true
+	err := property.Wait(ctx, property.DefaultCollector(c), ref, props, func(changes []types.PropertyChange) bool {
+		if first {
+			first = false
+			go do()
+			return false
+		}
+		for _, change := range changes {
+			got[change.Name] = change.Val
+		}
+		return len(got) == len(props)
+	})
+	if err != nil {
+		t.Fatalf("subscribed to %v, heard of %v: %v", props, got, err)
+	}
+	return got
+}
+
+// A tool that subscribes to single properties (summary.config.numCpu, not
+// summary.config) hears of the resize: vcsim passes a change up to a
+// property's parents, never down to its leaves.
+func TestResizeReachesLeafSubscriptions(t *testing.T) {
+	s, c, _ := resizeSim(t)
+	ref := s.Clusters[0].VMs[1]
+	got := waitFor(t, c, ref, []string{
+		"config.hardware.numCPU", "config.hardware.memoryMB",
+		"summary.config.numCpu", "summary.config.memorySizeMB",
+		"runtime.maxCpuUsage", "runtime.maxMemoryUsage",
+		"summary.runtime.maxCpuUsage", "summary.runtime.maxMemoryUsage",
+	}, func() {
+		waitTask(t, "shrink")(object.NewVirtualMachine(c, ref).Reconfigure(context.Background(), types.VirtualMachineConfigSpec{NumCPUs: 4, MemoryMB: 16384}))
+	})
+	for name, want := range map[string]int32{
+		"config.hardware.numCPU": 4, "summary.config.numCpu": 4,
+		"config.hardware.memoryMB": 16384, "summary.config.memorySizeMB": 16384,
+		"runtime.maxCpuUsage": 4 * cpuMhz, "summary.runtime.maxCpuUsage": 4 * cpuMhz,
+		"runtime.maxMemoryUsage": 16384, "summary.runtime.maxMemoryUsage": 16384,
+	} {
+		if got[name] != want {
+			t.Errorf("%s announced as %v, want %d", name, got[name], want)
+		}
+	}
+	// the resize is not a power change: the VM keeps its boot time
+	var vm mo.VirtualMachine
+	if err := property.DefaultCollector(c).RetrieveOne(context.Background(), ref, []string{"runtime"}, &vm); err != nil {
+		t.Fatal(err)
+	}
+	if vm.Runtime.BootTime == nil || !vm.Runtime.BootTime.Before(s.Env.Now()) {
+		t.Errorf("boot time after a resize: %v", vm.Runtime.BootTime)
+	}
+}
+
+// A tool waiting on the guest of a VM it shuts down and powers on hears of
+// it leaf by leaf, as it does when Activity powers a VM.
+func TestToolPowerReachesLeafSubscriptions(t *testing.T) {
+	s, c, _ := resizeSim(t)
+	ref := s.Clusters[0].VMs[0]
+	vm := object.NewVirtualMachine(c, ref)
+	leaves := []string{"guest.guestState", "guest.toolsRunningStatus", "runtime.bootTime", "summary.quickStats.uptimeSeconds"}
+	off := waitFor(t, c, ref, leaves[:2], func() {
+		if err := vm.ShutdownGuest(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if off["guest.guestState"] != string(types.VirtualMachineGuestStateNotRunning) || off["guest.toolsRunningStatus"] != string(types.VirtualMachineToolsRunningStatusGuestToolsNotRunning) {
+		t.Errorf("shut down by a tool: %v", off)
+	}
+	on := waitFor(t, c, ref, leaves, func() { waitTask(t, "power on")(vm.PowerOn(context.Background())) })
+	if on["guest.guestState"] != "running" || on["summary.quickStats.uptimeSeconds"] != int32(0) {
+		t.Errorf("powered on by a tool: %v", on)
+	}
+	if boot, ok := on["runtime.bootTime"].(time.Time); !ok || !boot.Equal(s.Env.Now()) {
+		t.Errorf("powered on by a tool at %v: boot time announced as %v", s.Env.Now(), on["runtime.bootTime"])
+	}
+}
+
+// Only a tool's power change shapes the VM here. Activity shapes the VMs it
+// powers and adds itself: a VM it adds keeps the boot time it was built
+// with.
+func TestActivityPowerIsNotATools(t *testing.T) {
+	s, _, _ := resizeSim(t)
+	l := s.Life()
+	key := s.Clusters[0].Cluster.Key
+	name, _, err := l.AddVM(key, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := l.reg.Get(l.vms[key][name].ref).(*simulator.VirtualMachine)
+	if boot := obj.Runtime.BootTime; boot == nil || !boot.Before(s.Env.Now()) || obj.Summary.QuickStats.UptimeSeconds == 0 {
+		t.Errorf("a VM Activity added: boot time %v, up %d s", boot, obj.Summary.QuickStats.UptimeSeconds)
 	}
 }

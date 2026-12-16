@@ -396,6 +396,11 @@ const (
 	MaxVMMemoryMB = 24 << 20
 )
 
+// InRange reports whether the size is one a vSphere VM can have.
+func (v VMSize) InRange() bool {
+	return v.CPUs >= 1 && v.CPUs <= MaxVMCPUs && v.MemoryMB >= 4 && v.MemoryMB <= MaxVMMemoryMB
+}
+
 // Auth lists accepted users. AnyLogin explicitly permits arbitrary credentials.
 type Auth struct {
 	AnyLogin bool   `yaml:"anyLogin" json:"anyLogin,omitempty"`
@@ -732,7 +737,7 @@ func (s *Scenario) Validate() error {
 			}
 		}
 		for n, size := range c.VMSizes {
-			if n < 1 || size.CPUs < 1 || size.CPUs > MaxVMCPUs || size.MemoryMB < 4 || size.MemoryMB > MaxVMMemoryMB {
+			if n < 1 || !size.InRange() {
 				return fmt.Errorf("scenario: clusters[%s]: vmSizes: %d: %d vCPUs and %d MB is not a VM number and size (1 to %d vCPUs, 4 MB to %d MB)", c.Key, n, size.CPUs, size.MemoryMB, MaxVMCPUs, MaxVMMemoryMB)
 			}
 			if size.Role != "" && (size.Role == RoleNormal || !ValidRole(size.Role)) {

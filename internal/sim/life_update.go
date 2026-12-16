@@ -31,6 +31,10 @@ func updateLife(ctx *simulator.Context, obj mo.Reference, changes []types.Proper
 		add(path+".maxMemoryUsage", r.MaxMemoryUsage)
 		add(path+".bootTime", r.BootTime)
 	}
+	vmSize := func(path string, c types.VirtualMachineConfigSummary) {
+		add(path+".numCpu", c.NumCpu)
+		add(path+".memorySizeMB", c.MemorySizeMB)
+	}
 	vmQuick := func(path string, q types.VirtualMachineQuickStats) {
 		add(path+".overallCpuUsage", q.OverallCpuUsage)
 		add(path+".overallCpuDemand", q.OverallCpuDemand)
@@ -87,6 +91,7 @@ func updateLife(ctx *simulator.Context, obj mo.Reference, changes []types.Proper
 			add(c.Name+".runtime", v.Runtime)
 			vmRuntime(c.Name+".runtime", v.Runtime)
 			add(c.Name+".config", v.Config)
+			vmSize(c.Name+".config", v.Config)
 			add(c.Name+".guest", v.Guest)
 			add(c.Name+".quickStats", v.QuickStats)
 			vmQuick(c.Name+".quickStats", v.QuickStats)
@@ -98,6 +103,8 @@ func updateLife(ctx *simulator.Context, obj mo.Reference, changes []types.Proper
 			add(c.Name+".guest.ipAddress", v.Guest.IpAddress)
 			add(c.Name+".storage", v.Storage)
 			add(c.Name+".overallStatus", v.OverallStatus)
+		case types.VirtualMachineConfigSummary:
+			vmSize(c.Name, v)
 		case *types.VirtualMachineConfigInfo:
 			if v != nil {
 				add(c.Name+".uuid", v.Uuid)
