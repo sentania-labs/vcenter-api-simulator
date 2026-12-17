@@ -230,7 +230,7 @@ Go dependencies are checked into `vendor/` using `go mod vendor`, pinned by
 build use this tree. Do not build with `-mod=mod` or `-mod=readonly`: those modes
 bypass the local fix.
 
-There are two functional local dependency changes in govmomi v0.56.2. The
+There are three functional local dependency changes in govmomi v0.56.2. The
 second is in `simulator/virtual_machine.go`: a `StorageOverridden` field on
 `VirtualMachine` that makes `updateStorage` and `RefreshStorageInfo` return
 early, so a client's refresh leaves the modelled VM storage figures and layout
@@ -250,5 +250,24 @@ on both sides because it records read time) with an independent ContainerView
 for both paged retrieval and
 streamed snapshots; it also passes on unpatched v0.56.2.
 
-Whole-filter rescans for each notification, view re-entry, and XML copy reduction
-remain separate follow-ups.
+The third is in `simulator/property_collector.go` and
+`simulator/property_filter.go`: the wait loop of `WaitForUpdatesEx` re-collected
+every filter of the collector for every update it took, once per filter, and
+looked at its deadline only between rounds, so a `maxWaitSeconds` 3 wait ran for
+minutes while the inventory changed. `apply`'s loop body is now
+`applyFilter`; each round collects a filter at most once, and only when
+`PropertyFilter.mayGain` says the round's updates can have added objects to it
+(a filter whose every root is a ListView followed only through `view` gains
+only when one of those views changes or an object they list is created, or
+when a create or change comes while one of those views no longer exists, so
+that collecting reports `ManagedObjectNotFound` as before; any other filter
+gains from any create or change, as before); `update` reports a resync, and no
+longer collects and discards the filter itself, so that a resynced filter is
+collected once, for its enters; and a round does not start once the deadline
+has passed or the wait was cancelled. On an upgrade, reapply it if
+upstream still needs it and run the `TestWaitCost` tests (the ContainerView and
+folder-traversal sequence in `internal/sim/testdata/wait_cost_sequence.txt` was
+recorded on the unpatched code) and the `TestVersions` and `TestListView` tests.
+
+View re-entry (a ListView filter still collects its whole view when the view
+changes) and XML copy reduction remain separate follow-ups.

@@ -64,14 +64,101 @@ func (f *PropertyFilter) collect(ctx *Context) (*types.RetrieveResult, types.Bas
 	return collect(ctx, req)
 }
 
-func (f *PropertyFilter) update(ctx *Context) {
+// update reports whether it forgot what the filter had sent.
+// Local change: it no longer collects (and discards) the filter itself;
+// the wait collects a resynced filter once, for its enters.
+func (f *PropertyFilter) update(ctx *Context) bool {
+	resynced := false
 	ctx.WithLock(f, func() {
 		if f.sync {
 			f.sync = false
 			clear(f.refs)
-			_, _ = f.collect(ctx)
+			resynced = true
 		}
 	})
+	return resynced
+}
+
+// mayGain reports whether updates can have added objects to the filter.
+// Local change: a filter whose every root is a ListView, followed only
+// through its view, gains objects only when one of those views changes or
+// an object they list is created; any other filter can gain from any
+// create or change. A ListView root that no longer exists also counts, as
+// any create or change did before, so that collecting reports it.
+func (f *PropertyFilter) mayGain(ctx *Context, updates []types.ObjectUpdate) bool {
+	roots := f.listViewRoots()
+	if roots != nil && changesAny(updates) {
+		for root := range roots {
+			if ctx.Session.Get(root) == nil {
+				return true
+			}
+		}
+	}
+	for _, u := range updates {
+		switch u.Kind {
+		case types.ObjectUpdateKindEnter:
+			if roots == nil || listedIn(ctx, roots, u.Obj) {
+				return true
+			}
+		case types.ObjectUpdateKindModify:
+			if roots == nil || roots[u.Obj] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// changesAny reports whether updates hold a create or a change.
+func changesAny(updates []types.ObjectUpdate) bool {
+	for _, u := range updates {
+		if u.Kind == types.ObjectUpdateKindEnter || u.Kind == types.ObjectUpdateKindModify {
+			return true
+		}
+	}
+	return false
+}
+
+// listViewRoots returns the filter's roots if every one is a ListView whose
+// selections only follow its view, else nil.
+func (f *PropertyFilter) listViewRoots() map[types.ManagedObjectReference]bool {
+	roots := map[types.ManagedObjectReference]bool{}
+	for _, set := range f.Spec.ObjectSet {
+		if set.Obj.Type != "ListView" {
+			return nil
+		}
+		for _, sel := range set.SelectSet {
+			ts, ok := sel.(*types.TraversalSpec)
+			if !ok || ts.Type != "ListView" || ts.Path != "view" || len(ts.SelectSet) != 0 {
+				return nil
+			}
+		}
+		roots[set.Obj] = true
+	}
+	return roots
+}
+
+// listedIn reports whether one of the ListViews lists ref.
+func listedIn(ctx *Context, views map[types.ManagedObjectReference]bool, ref types.ManagedObjectReference) bool {
+	for root := range views {
+		v, ok := ctx.Session.Get(root).(*ListView)
+		if !ok {
+			continue
+		}
+		listed := false
+		ctx.WithLock(v, func() {
+			for _, member := range v.View {
+				if member == ref {
+					listed = true
+					return
+				}
+			}
+		})
+		if listed {
+			return true
+		}
+	}
+	return false
 }
 
 // matches returns true if the change matches one of the filter Spec.PropSet

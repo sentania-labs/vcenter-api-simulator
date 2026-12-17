@@ -1,0 +1,50 @@
+== first set
+container: enter vm-65 name=cluster-01-vm-001 parent=group-2 runtime.host=host-28
+container: enter vm-67 name=cluster-01-vm-002 parent=group-2 runtime.host=host-39
+container: enter vm-69 name=cluster-01-vm-003 parent=group-2 runtime.host=host-50
+container: enter vm-71 name=cluster-01-vm-004 parent=group-2 runtime.host=host-61
+folder: enter group-d1 childEntity=[datacenter-1] name=Datacenters
+folder: enter group-2 childEntity=[vm-65,vm-67,vm-69,vm-71] name=vm
+folder: enter vm-65 name=cluster-01-vm-001 parent=group-2 runtime.host=host-28
+folder: enter vm-67 name=cluster-01-vm-002 parent=group-2 runtime.host=host-39
+folder: enter vm-69 name=cluster-01-vm-003 parent=group-2 runtime.host=host-50
+folder: enter vm-71 name=cluster-01-vm-004 parent=group-2 runtime.host=host-61
+== create folder
+folder: enter group-72 childEntity=[] name=wait-cost-folder
+== add VM
+container: enter vm-65 name=cluster-01-vm-001 parent=group-2 runtime.host=host-28
+container: enter vm-67 name=cluster-01-vm-002 parent=group-2 runtime.host=host-39
+container: enter vm-69 name=cluster-01-vm-003 parent=group-2 runtime.host=host-50
+container: enter vm-71 name=cluster-01-vm-004 parent=group-2 runtime.host=host-61
+container: enter vm-76 name=cluster-01-vm-005 parent=group-2 runtime.host=host-28
+container: modify vm-76 name=cluster-01-vm-005
+container: modify vm-76 runtime.host=host-28
+folder: enter vm-76 name=cluster-01-vm-005 parent=group-2 runtime.host=host-28
+folder: modify vm-76 name=cluster-01-vm-005
+folder: modify group-2 childEntity=[vm-65,vm-67,vm-69,vm-71,group-72,vm-76]
+folder: modify vm-76 runtime.host=host-28
+== rename VM
+container: modify vm-65 name=wait-cost-renamed
+folder: modify vm-65 name=wait-cost-renamed
+== move VM into folder
+container: enter vm-65 name=wait-cost-renamed parent=group-72 runtime.host=host-28
+container: enter vm-67 name=cluster-01-vm-002 parent=group-2 runtime.host=host-39
+container: enter vm-69 name=cluster-01-vm-003 parent=group-2 runtime.host=host-50
+container: enter vm-71 name=cluster-01-vm-004 parent=group-2 runtime.host=host-61
+container: enter vm-76 name=cluster-01-vm-005 parent=group-2 runtime.host=host-28
+== balance
+container: modify vm-76 runtime.host=host-39
+container: modify vm-65 runtime.host=host-50
+folder: modify vm-76 runtime.host=host-39
+folder: modify vm-65 runtime.host=host-50
+== remove VM
+container: modify vm-71 runtime.host=host-61
+container: leave vm-71 
+folder: modify vm-71 runtime.host=host-61
+folder: leave vm-71 
+folder: modify group-2 childEntity=[vm-67,vm-69,group-72,vm-76]
+== destroy moved VM
+container: modify vm-65 runtime.host=host-50
+container: leave vm-65 
+folder: modify vm-65 runtime.host=host-50
+folder: leave vm-65 

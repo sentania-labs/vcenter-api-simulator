@@ -63,7 +63,14 @@ func start(t *testing.T, seed string) *env {
 
 func startTopology(t *testing.T, topo *topology.Topology) *env {
 	t.Helper()
-	s, err := sim.New(sim.Options{Topology: topo, Now: func() time.Time { return captureTime }})
+	return startOptions(t, sim.Options{Topology: topo})
+}
+
+// startOptions starts a simulator with opts at the capture time.
+func startOptions(t *testing.T, opts sim.Options) *env {
+	t.Helper()
+	opts.Now = func() time.Time { return captureTime }
+	s, err := sim.New(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
