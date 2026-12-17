@@ -83,7 +83,8 @@ func shapeNetwork(hs *simulator.HostSystem, dvs *simulator.DistributedVirtualSwi
 	vsan.Spec.Mtu = 9000
 	net.Vnic = []types.HostVirtualNic{mgmt, vmotion, vsan}
 
-	net.NetStackInstance = stacks
+	// each host its own: a slice assigned as it is would be one array under every host
+	net.NetStackInstance = append([]types.HostNetStackInstance(nil), stacks...)
 	net.ProxySwitch = []types.HostProxySwitch{{
 		DvsUuid:           dvs.Uuid,
 		DvsName:           dvs.Name,

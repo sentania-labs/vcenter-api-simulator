@@ -1034,8 +1034,9 @@ func (s *Simulator) finishCluster(ctx *simulator.Context, refs *ClusterRefs) {
 	for i, ref := range refs.Hosts {
 		h := cl.Hosts[i]
 		hs := ctx.Map.Get(ref).(*simulator.HostSystem)
+		cfg.VsanHostConfig = append(cfg.VsanHostConfig, vsanHostConfig(ref, cl, h))
+		// the host's own: a copy of the cluster's entry would share what it points to
 		hc := vsanHostConfig(ref, cl, h)
-		cfg.VsanHostConfig = append(cfg.VsanHostConfig, hc)
 		hs.Config.VsanHostConfig = &hc
 		shapeHostProduct(hs, h)
 		shapeHostRuntime(hs, cl, h, s.Env.Now)
