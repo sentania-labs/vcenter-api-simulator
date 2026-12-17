@@ -391,16 +391,10 @@ func reviewListFilter(t *testing.T, c *vim25.Client, pc types.ManagedObjectRefer
 }
 
 // The review's race reproducer (review of 147cd20): a parked wait while
-// views change, incremental waits run and filters come and go. Without
-// -race it checks that the parked wait still answers. Under -race it
-// reports a race inside vendored vcsim: an empty-version snapshot writes
-// PropertyCollector.pending while a concurrent incremental wait reads it.
-// main's own first-wait path races the same way with no parked wait
-// involved (#58, PR 66), so it is skipped there until that is fixed.
+// views change, incremental waits run and filters come and go. Every
+// request must be answered: a handler that panics drops its request, which
+// the client sees as an error. It runs under -race as well (#67, #85).
 func TestReviewConcurrentCollectorRace(t *testing.T) {
-	if raceEnabled {
-		t.Skip("pre-existing vcsim race on PropertyCollector.pending, also on main")
-	}
 	t.Cleanup(sim.SetEmptyWaitCap(2 * time.Second))
 	e := start(t, "review-race")
 	ctx := context.Background()
@@ -414,19 +408,23 @@ func TestReviewConcurrentCollectorRace(t *testing.T) {
 	wg.Go(func() {
 		<-starts
 		for i := 0; i < 20; i++ {
-			_, _ = methods.ModifyListView(ctx, e.client, &types.ModifyListView{
+			if _, err := methods.ModifyListView(ctx, e.client, &types.ModifyListView{
 				This: view, Add: []types.ManagedObjectReference{e.cl().Hosts[0]},
-			})
+			}); err != nil {
+				t.Errorf("ModifyListView %d: %v", i, err)
+			}
 		}
 	})
 	wg.Go(func() {
 		<-starts
 		for i := 0; i < 15; i++ {
-			_, _ = methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{
+			if _, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{
 				This: pc, Version: "-", Options: &types.WaitOptions{
 					MaxWaitSeconds: types.NewInt32(0),
 				},
-			})
+			}); err != nil {
+				t.Errorf("WaitForUpdatesEx %d: %v", i, err)
+			}
 		}
 	})
 	wg.Go(func() {
@@ -439,8 +437,12 @@ func TestReviewConcurrentCollectorRace(t *testing.T) {
 					ObjectSet: []types.ObjectSpec{{Obj: e.cl().Ref}},
 				},
 			})
-			if err == nil {
-				_, _ = methods.DestroyPropertyFilter(ctx, e.client, &types.DestroyPropertyFilter{This: f.Returnval})
+			if err != nil {
+				t.Errorf("CreateFilter %d: %v", i, err)
+				continue
+			}
+			if _, err := methods.DestroyPropertyFilter(ctx, e.client, &types.DestroyPropertyFilter{This: f.Returnval}); err != nil {
+				t.Errorf("DestroyPropertyFilter %d: %v", i, err)
 			}
 		}
 	})

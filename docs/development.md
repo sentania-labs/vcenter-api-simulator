@@ -288,6 +288,19 @@ reapply each if upstream still needs it and run the tests it names:
   default collector also carries the session key. `Logout` and
   `TerminateSession` remove that listener. Test:
   `TestDefaultCollectorsListenPerSession`.
+- **Concurrent waits on one collector**
+  (`simulator/property_collector.go`, `simulator/property_filter.go`). Waits
+  read and wrote `pending`, the filter list and the filters' sent objects
+  without a lock, overwrote one shared cancel func, and panicked on a listed
+  filter that had been destroyed. Now `PropertyCollector.round` serializes
+  the pending pages, the first collection and each round of the wait loop
+  (`takePending`, `waitRound`; never held while a wait sleeps), so a page goes
+  to one wait only. `mu` guards the filter list's writers (`CreateFilter`,
+  `DestroyPropertyFilter`, `Filters`, `RenameFilter`). `ownFilters` skips a
+  listed filter that is gone or belongs to another collector. Every wait
+  registers its own cancel (`addCancel`), and `CancelWaitForUpdates` cancels
+  all of them. Tests, with `-race`: `TestReviewConcurrentCollectorRace`,
+  `TestConcurrentContinuationsShareNoPage`, `TestConcurrentFirstWaits`.
 
 View re-entry (a ListView filter still collects its whole view when the view
 changes) and XML copy reduction remain separate follow-ups.

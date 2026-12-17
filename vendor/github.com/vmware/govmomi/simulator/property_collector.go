@@ -32,7 +32,13 @@ type PropertyCollector struct {
 	pending *types.UpdateSet
 	updates []types.ObjectUpdate
 	mu      sync.Mutex
-	cancel  context.CancelFunc
+	// Local change: mu also guards Filter's writers and cancels, which holds
+	// the cancel of every wait in flight (it was one func, overwritten by
+	// each wait). round serializes the waits' work on pending and on the
+	// filters' sent objects; it is never held while a wait sleeps.
+	cancels map[uint64]func()
+	waits   uint64
+	round   sync.Mutex
 }
 
 func NewPropertyCollector(ref types.ManagedObjectReference) object.Reference {
@@ -604,7 +610,10 @@ func (pc *PropertyCollector) CreateFilter(ctx *Context, c *types.CreateFilter) s
 	filter.Spec = c.Spec
 	filter.uncollected.Store(true)
 
-	pc.Filter = append(pc.Filter, ctx.Session.Put(filter).Reference())
+	ref := ctx.Session.Put(filter).Reference()
+	pc.mu.Lock()
+	pc.Filter = append(pc.Filter, ref)
+	pc.mu.Unlock()
 
 	body.Res = &types.CreateFilterResponse{
 		Returnval: filter.Self,
@@ -632,9 +641,11 @@ func (pc *PropertyCollector) DestroyPropertyCollector(ctx *Context, c *types.Des
 
 	body := &methods.DestroyPropertyCollectorBody{}
 
-	for _, ref := range pc.Filter {
+	for _, ref := range pc.Filters() {
 		// Same as DestroyPropertyFilter
-		ctx.Map.RemoveHandler(ctx.Session.Get(ref).(*PropertyFilter))
+		if filter, ok := ctx.Session.Get(ref).(*PropertyFilter); ok {
+			ctx.Map.RemoveHandler(filter)
+		}
 		ctx.Session.Remove(ctx, ref)
 	}
 
@@ -779,12 +790,62 @@ func (pc *PropertyCollector) RetrieveProperties(ctx *Context, r *types.RetrieveP
 
 func (pc *PropertyCollector) CancelWaitForUpdates(r *types.CancelWaitForUpdates) soap.HasFault {
 	pc.mu.Lock()
-	if pc.cancel != nil {
-		pc.cancel()
+	for _, cancel := range pc.cancels {
+		cancel()
 	}
 	pc.mu.Unlock()
 
 	return &methods.CancelWaitForUpdatesBody{Res: new(types.CancelWaitForUpdatesResponse)}
+}
+
+// addCancel makes cancel one of the funcs CancelWaitForUpdates calls, until
+// the returned func is called. Local change.
+func (pc *PropertyCollector) addCancel(cancel func()) (remove func()) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if pc.cancels == nil {
+		pc.cancels = make(map[uint64]func())
+	}
+	pc.waits++
+	id := pc.waits
+	pc.cancels[id] = cancel
+	return func() {
+		pc.mu.Lock()
+		delete(pc.cancels, id)
+		pc.mu.Unlock()
+	}
+}
+
+// Filters returns a copy of the collector's filter list. Local change.
+func (pc *PropertyCollector) Filters() []types.ManagedObjectReference {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return append([]types.ManagedObjectReference(nil), pc.Filter...)
+}
+
+// RenameFilter replaces old with ref in the collector's filter list.
+// Local change.
+func (pc *PropertyCollector) RenameFilter(old, ref types.ManagedObjectReference) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	for i := range pc.Filter {
+		if pc.Filter[i] == old {
+			pc.Filter[i] = ref
+		}
+	}
+}
+
+// ownFilters returns the collector's filters that still exist. Local
+// change: a listed filter can have been destroyed, or replaced under its
+// reference by a filter of another collector, since the list was read.
+func (pc *PropertyCollector) ownFilters(ctx *Context) []*PropertyFilter {
+	var filters []*PropertyFilter
+	for _, ref := range pc.Filters() {
+		if filter, ok := ctx.Session.Get(ref).(*PropertyFilter); ok && filter.pc == pc {
+			filters = append(filters, filter)
+		}
+	}
+	return filters
 }
 
 func (pc *PropertyCollector) update(u types.ObjectUpdate) {
@@ -818,24 +879,19 @@ func (pc *PropertyCollector) RemoveObject(_ *Context, ref types.ManagedObjectRef
 }
 
 func (pc *PropertyCollector) apply(ctx *Context, update *types.UpdateSet) types.BaseMethodFault {
-	for _, ref := range pc.Filter {
-		filter, ok := ctx.Session.Get(ref).(*PropertyFilter)
-		if !ok {
-			continue
-		}
-
-		if fault := pc.applyFilter(ctx, update, ref, filter); fault != nil {
+	for _, filter := range pc.ownFilters(ctx) {
+		if fault := pc.applyFilter(ctx, update, filter.Self, filter); fault != nil {
 			return fault
 		}
 	}
 	return nil
 }
 
-// hasUncollected reports whether a filter of pc has never been collected.
+// hasUncollected reports whether one of filters has never been collected.
 // Local change.
-func (pc *PropertyCollector) hasUncollected(ctx *Context) bool {
-	for _, ref := range pc.Filter {
-		if filter, ok := ctx.Session.Get(ref).(*PropertyFilter); ok && filter.uncollected.Load() {
+func hasUncollected(filters []*PropertyFilter) bool {
+	for _, filter := range filters {
+		if filter.uncollected.Load() {
 			return true
 		}
 	}
@@ -919,8 +975,14 @@ func pageUpdateSet(update *types.UpdateSet, max int) *types.UpdateSet {
 // Seems to be "may" == "will" and the default max is 100.
 const defaultMaxObjectUpdates = 100 // vCenter's default
 
+// errWaitCanceled is the cause of a wait ended by CancelWaitForUpdates.
+var errWaitCanceled = errors.New("wait canceled")
+
 func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpdatesEx) soap.HasFault {
-	wait, cancel := context.WithCancel(context.Background())
+	// Local change: every wait has its own cancel, registered with the
+	// collector while the wait runs.
+	wait, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 	oneUpdate := false
 	maxObject := defaultMaxObjectUpdates
 	if r.Options != nil {
@@ -928,16 +990,16 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 			// A value of 0 causes WaitForUpdatesEx to do one update calculation and return any results.
 			oneUpdate = (*max == 0)
 			if *max > 0 {
-				wait, cancel = context.WithTimeout(context.Background(), time.Second*time.Duration(*max))
+				var stop context.CancelFunc
+				wait, stop = context.WithTimeout(wait, time.Second*time.Duration(*max))
+				defer stop()
 			}
 		}
 		if max := r.Options.MaxObjectUpdates; max > 0 && max < defaultMaxObjectUpdates {
 			maxObject = int(max)
 		}
 	}
-	pc.mu.Lock()
-	pc.cancel = cancel
-	pc.mu.Unlock()
+	defer pc.addCancel(func() { cancel(errWaitCanceled) })()
 
 	body := &methods.WaitForUpdatesExBody{}
 
@@ -949,30 +1011,29 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 		Returnval: set,
 	}
 
-	if pc.pending != nil {
-		body.Res.Returnval = pc.pending
-		pc.pending = pageUpdateSet(body.Res.Returnval, maxObject)
+	// Local change: pending pages and a first collection are taken under
+	// round, so that concurrent waits do not share them.
+	pc.round.Lock()
+	if pc.takePending(body, maxObject) {
+		pc.round.Unlock()
 		return body
 	}
 
-	apply := func() bool {
+	if r.Version == "" {
+		pc.Listen(ctx) // Listen for create, update, delete of managed objects
+		// Collect current state
 		if fault := pc.apply(ctx, set); fault != nil {
 			body.Fault_ = Fault("", fault)
 			body.Res = nil
-			return false
 		}
-		return true
-	}
-
-	if r.Version == "" {
-		pc.Listen(ctx)    // Listen for create, update, delete of managed objects
-		apply()           // Collect current state
 		set.Version = "-" // Next request with Version set will wait via loop below
 		if body.Res != nil {
 			pc.pending = pageUpdateSet(body.Res.Returnval, maxObject)
 		}
+		pc.round.Unlock()
 		return body
 	}
+	pc.round.Unlock()
 
 	ticker := time.NewTicker(20 * time.Millisecond) // allow for updates to accumulate
 	defer ticker.Stop()
@@ -984,8 +1045,8 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 		select {
 		case <-wait.Done():
 			body.Res.Returnval = nil
-			switch wait.Err() {
-			case context.Canceled:
+			switch context.Cause(wait) {
+			case errWaitCanceled:
 				tracef("%s: WaitForUpdates canceled", pc.Self)
 				body.Fault_ = Fault("", new(types.RequestCanceled)) // CancelWaitForUpdates was called
 				body.Res = nil
@@ -1000,67 +1061,7 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 			if wait.Err() != nil {
 				continue
 			}
-			pc.mu.Lock()
-			updates := pc.updates
-			pc.updates = nil // clear updates collected by the managed object CRUD listeners
-			pc.mu.Unlock()
-			// Local change: a filter created since the last collection is
-			// collected now, whether or not anything else changed.
-			if len(updates) == 0 && !pc.hasUncollected(ctx) {
-				if oneUpdate {
-					body.Res.Returnval = nil
-					return body
-				}
-				continue
-			}
-
-			tracef("%s: applying %d updates to %d filters", pc.Self, len(updates), len(pc.Filter))
-
-			for _, f := range pc.Filter {
-				filter := ctx.Session.Get(f).(*PropertyFilter)
-				resynced := filter.update(ctx)
-				fu := types.PropertyFilterUpdate{Filter: f}
-
-				// Local change: collect this filter once for the round, and
-				// only if the updates can have added objects to it, instead
-				// of collecting every filter for every update.
-				if filter.uncollected.Load() || resynced || filter.mayGain(ctx, updates) {
-					if fault := pc.applyFilter(ctx, set, f, filter); fault != nil {
-						body.Fault_ = Fault("", fault)
-						body.Res = nil
-						return body
-					}
-				}
-
-				for _, update := range updates {
-					switch update.Kind {
-					case types.ObjectUpdateKindEnter: // Create
-						// entered above if the filter matches it
-					case types.ObjectUpdateKindModify: // Update
-						tracef("%s has %d changes", update.Obj, len(update.ChangeSet))
-						if _, ok := filter.refs[update.Obj]; ok {
-							// This object has already been applied by the filter,
-							// now check if the property spec applies for this update.
-							update = filter.apply(ctx, update)
-							if len(update.ChangeSet) != 0 {
-								fu.ObjectSet = append(fu.ObjectSet, update)
-							}
-						}
-					case types.ObjectUpdateKindLeave: // Delete
-						if _, ok := filter.refs[update.Obj]; !ok {
-							continue
-						}
-						delete(filter.refs, update.Obj)
-						fu.ObjectSet = append(fu.ObjectSet, update)
-					}
-				}
-
-				if len(fu.ObjectSet) != 0 {
-					set.FilterSet = append(set.FilterSet, fu)
-				}
-			}
-			if len(set.FilterSet) != 0 {
-				pc.pending = pageUpdateSet(body.Res.Returnval, maxObject)
+			if pc.waitRound(ctx, body, set, maxObject) {
 				return body
 			}
 			if oneUpdate {
@@ -1069,6 +1070,94 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 			}
 		}
 	}
+}
+
+// takePending answers body with the next pending page, if there is one.
+// Call it holding round. Local change: it was inline in WaitForUpdatesEx.
+func (pc *PropertyCollector) takePending(body *methods.WaitForUpdatesExBody, maxObject int) bool {
+	if pc.pending == nil {
+		return false
+	}
+	body.Res.Returnval = pc.pending
+	pc.pending = pageUpdateSet(body.Res.Returnval, maxObject)
+	return true
+}
+
+// waitRound applies the updates the listeners collected to the filters and
+// reports whether body holds the wait's answer: updates, a pending page or
+// a fault. Local change: it was the body of WaitForUpdatesEx's loop; it
+// runs under round, and a wait that finds a page another wait left pending
+// answers that page.
+func (pc *PropertyCollector) waitRound(ctx *Context, body *methods.WaitForUpdatesExBody, set *types.UpdateSet, maxObject int) bool {
+	pc.round.Lock()
+	defer pc.round.Unlock()
+
+	if pc.takePending(body, maxObject) {
+		return true
+	}
+
+	filters := pc.ownFilters(ctx)
+
+	pc.mu.Lock()
+	updates := pc.updates
+	pc.updates = nil // clear updates collected by the managed object CRUD listeners
+	pc.mu.Unlock()
+	// Local change: a filter created since the last collection is
+	// collected now, whether or not anything else changed.
+	if len(updates) == 0 && !hasUncollected(filters) {
+		return false
+	}
+
+	tracef("%s: applying %d updates to %d filters", pc.Self, len(updates), len(filters))
+
+	for _, filter := range filters {
+		f := filter.Self
+		resynced := filter.update(ctx)
+		fu := types.PropertyFilterUpdate{Filter: f}
+
+		// Local change: collect this filter once for the round, and
+		// only if the updates can have added objects to it, instead
+		// of collecting every filter for every update.
+		if filter.uncollected.Load() || resynced || filter.mayGain(ctx, updates) {
+			if fault := pc.applyFilter(ctx, set, f, filter); fault != nil {
+				body.Fault_ = Fault("", fault)
+				body.Res = nil
+				return true
+			}
+		}
+
+		for _, update := range updates {
+			switch update.Kind {
+			case types.ObjectUpdateKindEnter: // Create
+				// entered above if the filter matches it
+			case types.ObjectUpdateKindModify: // Update
+				tracef("%s has %d changes", update.Obj, len(update.ChangeSet))
+				if _, ok := filter.refs[update.Obj]; ok {
+					// This object has already been applied by the filter,
+					// now check if the property spec applies for this update.
+					update = filter.apply(ctx, update)
+					if len(update.ChangeSet) != 0 {
+						fu.ObjectSet = append(fu.ObjectSet, update)
+					}
+				}
+			case types.ObjectUpdateKindLeave: // Delete
+				if _, ok := filter.refs[update.Obj]; !ok {
+					continue
+				}
+				delete(filter.refs, update.Obj)
+				fu.ObjectSet = append(fu.ObjectSet, update)
+			}
+		}
+
+		if len(fu.ObjectSet) != 0 {
+			set.FilterSet = append(set.FilterSet, fu)
+		}
+	}
+	if len(set.FilterSet) != 0 {
+		pc.pending = pageUpdateSet(body.Res.Returnval, maxObject)
+		return true
+	}
+	return false
 }
 
 // WaitForUpdates is deprecated, but pyvmomi is still using it at the moment.

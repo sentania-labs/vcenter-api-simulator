@@ -2,6 +2,7 @@ package sim_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/vmware/govmomi/session"
@@ -128,5 +129,91 @@ func TestDefaultCollectorsListenPerSession(t *testing.T) {
 	}
 	if n := sim.HandlerCount(e.sim); n > listeners {
 		t.Fatalf("%d update listeners after both sessions logged out, want the %d from before", n, listeners)
+	}
+}
+
+// #85: concurrent continuations of one paged snapshot are each answered, and
+// together deliver every object exactly once.
+func TestConcurrentContinuationsShareNoPage(t *testing.T) {
+	e := start(t, "audit-continuations")
+	ctx := context.Background()
+	created, err := methods.CreatePropertyCollector(ctx, e.client, &types.CreatePropertyCollector{This: e.client.ServiceContent.PropertyCollector})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := created.Returnval
+	vms := e.cl().VMs[:4]
+	var objects []types.ObjectSpec
+	for _, vm := range vms {
+		objects = append(objects, types.ObjectSpec{Obj: vm})
+	}
+	createFilter(t, e.client, pc, vmNameSpec(objects...))
+	one := &types.WaitOptions{MaxWaitSeconds: types.NewInt32(0), MaxObjectUpdates: 1}
+	first, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{This: pc, Options: one})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	entered := map[types.ManagedObjectReference]int{}
+	count := func(set *types.UpdateSet) {
+		if set == nil {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, f := range set.FilterSet {
+			for _, o := range f.ObjectSet {
+				if len(f.ObjectSet) != 1 {
+					t.Errorf("a page holds %d objects, want 1", len(f.ObjectSet))
+				}
+				entered[o.Obj]++
+			}
+		}
+	}
+	count(first.Returnval)
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Go(func() {
+			r, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{This: pc, Version: first.Returnval.Version, Options: one})
+			if err != nil {
+				t.Errorf("continuation %d: %v", i, err)
+				return
+			}
+			count(r.Returnval)
+		})
+	}
+	wg.Wait()
+	for _, vm := range vms {
+		if entered[vm] != 1 {
+			t.Errorf("%s entered %d times, want once (all: %v)", vm, entered[vm], entered)
+		}
+	}
+}
+
+// #67: first waits at once on one collector are both answered with the
+// snapshot, and the collector still follows changes afterwards.
+func TestConcurrentFirstWaits(t *testing.T) {
+	e := start(t, "audit-first-waits")
+	pc := e.client.ServiceContent.PropertyCollector
+	vm := e.cl().VMs[0]
+	createFilter(t, e.client, pc, vmNameSpec(types.ObjectSpec{Obj: vm}))
+	for round := 0; round < 10; round++ {
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Go(func() {
+				r, err := methods.WaitForUpdatesEx(context.Background(), e.client, &types.WaitForUpdatesEx{This: pc, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(2)}})
+				if err != nil {
+					t.Errorf("first wait %d: %v", i, err)
+					return
+				}
+				if r.Returnval == nil || len(r.Returnval.FilterSet) != 1 || len(r.Returnval.FilterSet[0].ObjectSet) != 1 || r.Returnval.FilterSet[0].ObjectSet[0].Kind != types.ObjectUpdateKindEnter {
+					t.Errorf("first wait %d: got %+v, want one enter", i, r.Returnval)
+				}
+			})
+		}
+		wg.Wait()
+		rename(t, e.client, vm, "audit-first-"+string(rune('a'+round)))
+		_, got := waitOnce(t, e.client, pc, "1")
+		wantKinds(t, "after concurrent first waits", got, vm, types.ObjectUpdateKindModify)
 	}
 }
