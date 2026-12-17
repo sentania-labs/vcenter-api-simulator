@@ -34,6 +34,11 @@ type record struct {
 	Status              int       `json:"status"`
 	Bytes               int       `json:"bytes"`
 	DurationMS          float64   `json:"durationMs"`
+	// SessionTag names the session of a request on /sdk, /pbm or /sms/sdk
+	// (see sessionTags); it is absent for other paths and empty when the
+	// request carries no session.
+	SessionTag     *string  `json:"sessionTag,omitempty"`
+	TerminatedTags []string `json:"terminatedTags,omitempty"`
 }
 
 type response struct {
@@ -86,6 +91,7 @@ func serve(w http.ResponseWriter, r *http.Request, next http.Handler, enabled fu
 	start := time.Now()
 	rw := &response{ResponseWriter: w}
 	rec := record{Time: start.UTC(), Path: r.URL.Path, Method: r.Method}
+	var body []byte
 	verdict := &noted{}
 	r = r.WithContext(context.WithValue(r.Context(), notedKey{}, verdict))
 	defer func() {
@@ -96,6 +102,9 @@ func serve(w http.ResponseWriter, r *http.Request, next http.Handler, enabled fu
 		rec.Bytes = rw.bytes
 		rec.DurationMS = float64(time.Since(start)) / float64(time.Millisecond)
 		rec.Fault = fault(rw.head)
+		if tag, terminated, ok := sessionTags(r, rec.Operation, body, rw.Header()); ok {
+			rec.SessionTag, rec.TerminatedTags = &tag, terminated
+		}
 		rec.Unanswered = rw.status == 404 || rw.status == 405 || isUnansweredFault(rec.Fault) || (rw.status >= 500 && rec.Fault == "")
 		if verdict.set {
 			// the handler knows why it answered as it did: a refused sign-in,
@@ -115,6 +124,7 @@ func serve(w http.ResponseWriter, r *http.Request, next http.Handler, enabled fu
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(data))
+		body = data
 		rec.Operation, rec.ObjectType, rec.Properties, rec.Request = inspect(data)
 	}
 	next.ServeHTTP(rw, r)

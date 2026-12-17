@@ -409,6 +409,9 @@ type debugRecord struct {
 	BodyBytes     int               `json:"bodyBytes"`
 	BodyTruncated bool              `json:"bodyTruncated,omitempty"`
 	BodyCut       string            `json:"bodyNote,omitempty"`
+	// SessionTag and TerminatedTags are as in the query log.
+	SessionTag     *string  `json:"sessionTag,omitempty"`
+	TerminatedTags []string `json:"terminatedTags,omitempty"`
 }
 
 // debugPrefixes are the services whose every request is logged: the license
@@ -533,6 +536,9 @@ func (c *Capture) debugWrap(next http.Handler) http.Handler {
 			rw.status = http.StatusOK
 		}
 		rec := buildDebug(r, body, cut, rw.status, rw.head, start)
+		if tag, terminated, ok := sessionTags(r, rec.Operation, body, rw.Header()); ok {
+			rec.SessionTag, rec.TerminatedTags = &tag, terminated
+		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		enc := json.NewEncoder(c.stdout)
