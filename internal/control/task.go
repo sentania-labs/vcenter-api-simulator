@@ -1,6 +1,7 @@
 package control
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -276,10 +277,11 @@ const (
 // The answer to a submission that made, scheduled or tried a change is
 // kept, and a later one of the same task with the same name gets that
 // answer again and changes nothing: a retry after a lost answer, or the
-// same request sent twice at once. An answer that changed nothing (values
-// to fix, a question to confirm) is not kept, so the next press goes
-// through. An empty name is a plain TaskRun. Kept answers do not survive a
-// restart.
+// same request sent twice at once. The name belongs to the values and the
+// time it was kept with: other ones under it are refused, not answered as
+// if they had been applied. An answer that changed nothing (values to fix,
+// a question to confirm) is not kept, so the next press goes through. An
+// empty name is a plain TaskRun. Kept answers do not survive a restart.
 func (c *Controller) TaskSubmit(name, kind string, raw json.RawMessage, at *time.Time, confirmed bool, who Caller) (*RunResult, error) {
 	if name == "" {
 		return c.TaskRun(kind, raw, at, confirmed, who)
@@ -288,12 +290,21 @@ func (c *Controller) TaskSubmit(name, kind string, raw json.RawMessage, at *time
 		return nil, invalid("The submission name is too long. Use at most %d characters.", maxSubmissionName)
 	}
 	key := kind + "\x00" + name
+	what := sha256.New()
+	what.Write(raw)
+	if at != nil {
+		fmt.Fprintf(what, "\x00%d", at.UnixNano())
+	}
+	sum := [sha256.Size]byte(what.Sum(nil))
 	// held over the whole change, so that the second of two at once waits
 	// for the first one's answer
 	c.subMu.Lock()
 	defer c.subMu.Unlock()
 	for _, s := range c.submitted {
 		if s.key == key {
+			if s.sum != sum {
+				return nil, invalid("Another change was already sent under this submission name, so this one was not made. Load the page again to see how things stand.")
+			}
 			return s.result, nil
 		}
 	}
@@ -302,7 +313,7 @@ func (c *Controller) TaskSubmit(name, kind string, raw json.RawMessage, at *time
 		if len(c.submitted) >= maxSubmissions {
 			c.submitted = c.submitted[1:]
 		}
-		c.submitted = append(c.submitted, submission{key, r})
+		c.submitted = append(c.submitted, submission{key, sum, r})
 	}
 	return r, err
 }
@@ -310,6 +321,7 @@ func (c *Controller) TaskSubmit(name, kind string, raw json.RawMessage, at *time
 // submission is the answer kept for one named press of a task's button.
 type submission struct {
 	key    string
+	sum    [sha256.Size]byte // of the values and the time
 	result *RunResult
 }
 

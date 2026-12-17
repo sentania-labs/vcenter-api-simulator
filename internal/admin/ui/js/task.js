@@ -6,7 +6,7 @@
 // makes the change (POST /api/task/<kind>), from the same plan, so the box
 // cannot promise one thing while the button does another. This file only
 // draws the questions.
-import { api, html, raw, join, esc, btn, link, lbtn, rich, plural, timeText, ago, laterMarks, endOfToday, newPassword } from './lib.js';
+import { api, named, unanswered, answered, html, raw, join, esc, btn, link, lbtn, rich, plural, timeText, ago, laterMarks, endOfToday, newPassword } from './lib.js';
 import { changeRightsizing, readRightsizing, rightsizingFields } from './rightsizing.js';
 
 const LOCAL = new Set(['when', 'at', 'show', 'copied']);
@@ -331,22 +331,23 @@ export function taskScreen(kind, query, tab, title) {
     }
     let body = sent;
     if (!body) {
-      // one name per press: if the answer is lost and the button is pressed
-      // again, the simulator answers the first press instead of doing it twice
-      F._sub = F._sub || Date.now().toString(36) + Math.random().toString(36).slice(2);
-      body = { params: taskParams(F), submission: F._sub };
+      body = { params: taskParams(F) };
       if (kind === 'fault') body.params.dayEnd = endOfToday().toISOString();
       if (!form.noWhen && F.when === 'later') {
         if (!F.at) { F._err = { at: 'There is no time left today to pick. Choose Right away.' }; ctx.rerender(); return; }
         body.at = F.at;
       }
+      // one name per change: if the answer is lost and the button is pressed
+      // again, the simulator answers the first press instead of doing it
+      // twice. A request sent after its box (sent) keeps the name it had.
+      named(F, body);
     }
     F._busy = true; ctx.rerender();
     let r;
     try { r = await api(`/task/${kind}`, { body }); }
-    catch (e) { F._busy = false; F._err = { _: e.message }; ctx.rerender(); window.scrollTo(0, 0); return; }
+    catch (e) { F._busy = false; F._err = { _: unanswered(F, body, e) }; ctx.rerender(); window.scrollTo(0, 0); return; }
     F._busy = false;
-    delete F._sub;
+    answered(F);
     if (r.errors) {
       F._err = r.errors;
       if (rightsizing && Object.keys(r.errors).some((k) => k !== 'at' && k !== '_')) {

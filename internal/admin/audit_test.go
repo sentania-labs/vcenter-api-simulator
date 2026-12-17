@@ -96,6 +96,40 @@ func TestTaskSubmissionIsMadeOnce(t *testing.T) {
 	}
 }
 
+// A submission's name belongs to the change it was first sent with. Other
+// values under the same name are not answered with the first change's
+// outcome as if they had been applied: they are refused, and nothing changes.
+func TestSubmissionNameBelongsToOneChange(t *testing.T) {
+	srv, c := newAdmin(t)
+	before := c.Clusters().Hosts
+	body := func(n int, extra string) string {
+		return fmt.Sprintf(`{"submission":"press-1","params":{"cluster":"dc-01/cluster-03","n":%d}%s}`, n, extra)
+	}
+	code, first := do(t, "POST", srv.URL+"/api/task/add-hosts", "application/json", body(2, ""), nil)
+	if code != 200 || !strings.Contains(string(first), `"outcome"`) {
+		t.Fatalf("first: %d %s", code, first)
+	}
+	later := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	for _, b := range []string{body(3, ""), body(2, `,"at":"`+later+`"`)} {
+		code, out := do(t, "POST", srv.URL+"/api/task/add-hosts", "application/json", b, nil)
+		if code != http.StatusUnprocessableEntity || strings.Contains(string(out), `"outcome"`) {
+			t.Fatalf("other values under a used name: %d %s", code, out)
+		}
+	}
+	if got := c.Clusters().Hosts - before; got != 2 {
+		t.Fatalf("added %d hosts, want 2", got)
+	}
+	if n := len(c.Home().Scheduled); n != 0 {
+		t.Fatalf("%d changes scheduled", n)
+	}
+	// the same change again, confirmed or not, is still the first answer
+	for _, b := range []string{body(2, ""), body(2, `,"confirmed":true`)} {
+		if code, out := do(t, "POST", srv.URL+"/api/task/add-hosts", "application/json", b, nil); code != 200 || string(out) != string(first) {
+			t.Fatalf("the retry: %d %s", code, out)
+		}
+	}
+}
+
 // authAt is a console's sign-in routes, called from a chosen address.
 func authAt(t *testing.T, a *consoleAuth) func(from, path, password string) int {
 	t.Helper()

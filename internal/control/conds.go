@@ -135,8 +135,23 @@ func (c *Controller) lift(sc *scenario.Scenario) {
 	}
 	for i := range sc.Conditions {
 		if sc.Conditions[i].ID == 0 {
-			c.seq++
-			sc.Conditions[i].ID = c.seq
+			sc.Conditions[i].ID = c.newConditionID(sc.Conditions)
+		}
+	}
+}
+
+// newConditionID moves the counter to the next id none of conds has, and
+// returns it. An id typed above the counter (lift leaves the counter under
+// ones in the top half of the range) is stepped over, not given out again.
+func (c *Controller) newConditionID(conds []scenario.Condition) int {
+	for {
+		c.seq++
+		taken := false
+		for i := range conds {
+			taken = taken || conds[i].ID == c.seq
+		}
+		if !taken {
+			return c.seq
 		}
 	}
 }

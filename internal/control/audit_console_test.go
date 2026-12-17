@@ -121,3 +121,44 @@ func TestScheduledConfigRemovesOnlyWhatWasAgreed(t *testing.T) {
 		t.Fatalf("something was removed\n%s", history(c))
 	}
 }
+
+// An id the simulator gives out is one no condition has. Two ids typed
+// either side of the middle of the range leave the counter just under the
+// second one, and the next id given out steps over it.
+func TestConditionIDsGivenOutAreUnused(t *testing.T) {
+	const low, high = math.MaxInt32 / 2, math.MaxInt32/2 + 1
+	two := fmt.Sprintf("conditions:\n  - id: %d\n    kind: perfdown\n  - id: %d\n    kind: slow\n    which: inv\n    fixedMs: 5\n", low, high)
+	distinct := func(c *Controller, want int) {
+		t.Helper()
+		on := c.Faults().On
+		seen := map[int]bool{}
+		for _, cond := range on {
+			if cond.ID <= 0 || seen[cond.ID] {
+				t.Fatalf("id %d is given twice or not at all: %+v", cond.ID, on)
+			}
+			seen[cond.ID] = true
+		}
+		if len(on) != want {
+			t.Fatalf("%d conditions switched on, want %d: %+v", len(on), want, on)
+		}
+	}
+	// a fault switched on straight after the document
+	c := newCtl(t, small(t), "", "t")
+	doc, _ := configForm(t, c)
+	if r := applyConfig(t, c, doc+two); r.Outcome == nil {
+		t.Fatalf("the two ids were not applied: %+v", r)
+	}
+	must(t, c, "fault", map[string]string{"preset": "error"}, nil)
+	distinct(c, 3)
+	// a condition without an id in the same document
+	c = newCtl(t, small(t), "", "t")
+	doc, _ = configForm(t, c)
+	edited := doc + two + "  - kind: slow\n    which: perf\n    fixedMs: 5\n"
+	if p := configPlan(t, c, edited); p.Extra["valid"] != true {
+		t.Fatalf("the document is refused: %s", problemText(p))
+	}
+	if r := applyConfig(t, c, edited); r.Outcome == nil {
+		t.Fatalf("the document was not applied: %+v", r)
+	}
+	distinct(c, 3)
+}

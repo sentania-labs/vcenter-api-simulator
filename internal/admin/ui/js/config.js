@@ -3,7 +3,7 @@
 // simulator checks the document (POST /api/task/config/preview), says what
 // applying it would do, and applies it like any other change
 // (POST /api/task/config), right away or later today.
-import { api, html, raw, btn, link, lbtn, rich, num, plural, timeText } from './lib.js';
+import { api, named, unanswered, answered, html, raw, btn, link, lbtn, rich, num, plural, timeText } from './lib.js';
 import { whenBox } from './task.js';
 
 const lines = (text) => text.split('\n').length;
@@ -235,12 +235,22 @@ async function apply(ctx, sent) {
       if (!F.at) { F._err = { at: 'There is no time left today to pick. Choose Right away.' }; ctx.rerender(); return; }
       body.at = F.at;
     }
+    // one name per change, kept until its answer arrives: a second press
+    // after a lost answer does not apply or schedule the document twice
+    named(F, body);
   }
   const later = !!body.at;
   F._busy = true; ctx.rerender();
   let r;
-  try { r = await api('/task/config', { body }); } catch (e) { F._busy = false; ctx.say('bad', `**Not applied.** ${e.message}`); ctx.rerender(); return; }
+  try { r = await api('/task/config', { body }); } catch (e) {
+    F._busy = false;
+    const told = unanswered(F, body, e);
+    ctx.say('bad', e.status && e.status < 500 ? `**Not applied.** ${told}` : `**No answer.** ${told}`);
+    ctx.rerender();
+    return;
+  }
   F._busy = false;
+  answered(F);
   if (r.errors) {
     if (r.errors.at) F._err = { at: r.errors.at };
     else if (r.errors._) ctx.say('bad', `**Not applied.** ${r.errors._}`);
