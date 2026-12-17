@@ -317,6 +317,15 @@ reapply each if upstream still needs it and run the tests it names:
   collector keeps `RetrieveTokenLimit` (32) tokens, the oldest ending first,
   and an unused token ends after ten minutes (`SetRetrieveTokenLifetime`
   shortens that for a test). Test: `TestRetrievalTokensAreScoped`.
+- **A wait ends with its request and its session**
+  (`simulator/property_collector.go`, `WaitForUpdatesEx`). The wait loop ran
+  on the background context, so an incremental wait went on, ticking every
+  20 ms, after its client had disconnected and logged out. Its context is now
+  a child of the caller's `Context` and ends with the HTTP request, and the
+  loop answers `NotAuthenticated` once the request's session is gone. A wait
+  ended by its context answers without an update. `internal/sim` passes a
+  context that also ends when the simulator closes (`untilClosed`). Test:
+  `TestIncrementalWaitEndsWithItsOwner`.
 
 View re-entry (a ListView filter still collects its whole view when the view
 changes) and XML copy reduction remain separate follow-ups.

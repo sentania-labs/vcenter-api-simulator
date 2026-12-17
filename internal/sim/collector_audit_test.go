@@ -2,6 +2,8 @@ package sim_test
 
 import (
 	"context"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -406,5 +408,112 @@ func TestRetrievalTokensAreScoped(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantNoPage(t, "after its session logged out", other, token)
+	})
+}
+
+// vendoredWaits counts the goroutines inside vcsim's wait.
+func vendoredWaits() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "simulator.(*PropertyCollector).WaitForUpdatesEx(")
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// #88: an incremental wait ends with its request, its session and the
+// simulator, instead of running on until a change it can never deliver.
+func TestIncrementalWaitEndsWithItsOwner(t *testing.T) {
+	// outstanding starts a legacy wait (no timeout) at the version after a
+	// snapshot and returns once it is inside vcsim's wait.
+	outstanding := func(t *testing.T, ctx context.Context, e *env) <-chan error {
+		t.Helper()
+		pc := e.client.ServiceContent.PropertyCollector
+		createFilter(t, e.client, pc, vmNameSpec(types.ObjectSpec{Obj: e.cl().VMs[0]}))
+		version, _ := waitOnce(t, e.client, pc, "")
+		before := vendoredWaits()
+		done := make(chan error, 1)
+		go func() {
+			_, err := methods.WaitForUpdates(ctx, e.client, &types.WaitForUpdates{This: pc, Version: version})
+			done <- err
+		}()
+		for deadline := time.Now().Add(2 * time.Second); vendoredWaits() <= before; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the wait did not start")
+			}
+		}
+		return done
+	}
+	answer := func(t *testing.T, done <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(2 * time.Second):
+			t.Fatal("the wait is still outstanding after 2 s")
+			return nil
+		}
+	}
+	noWaitLeft := func(t *testing.T, before int) {
+		t.Helper()
+		for deadline := time.Now().Add(2 * time.Second); vendoredWaits() > before; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d waits still run in vcsim, want %d", vendoredWaits(), before)
+			}
+		}
+	}
+
+	t.Run("disconnect", func(t *testing.T) {
+		e := start(t, "audit-wait-disconnect")
+		before := vendoredWaits()
+		ctx, disconnect := context.WithCancel(context.Background())
+		done := outstanding(t, ctx, e)
+		disconnect()
+		if err := answer(t, done); err == nil {
+			t.Fatal("the disconnected client got an answer")
+		}
+		noWaitLeft(t, before)
+	})
+	t.Run("logout", func(t *testing.T) {
+		e := start(t, "audit-wait-logout")
+		before := vendoredWaits()
+		done := outstanding(t, context.Background(), e)
+		if err := session.NewManager(e.client).Logout(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := answer(t, done); !isFault[types.NotAuthenticated](err) {
+			t.Fatalf("the wait of a logged-out session: err %v, want NotAuthenticated", err)
+		}
+		noWaitLeft(t, before)
+	})
+	t.Run("disconnect then logout", func(t *testing.T) {
+		e := start(t, "audit-wait-both")
+		before := vendoredWaits()
+		ctx, disconnect := context.WithCancel(context.Background())
+		done := outstanding(t, ctx, e)
+		disconnect()
+		<-done
+		if err := session.NewManager(e.client).Logout(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		noWaitLeft(t, before)
+	})
+	t.Run("shutdown", func(t *testing.T) {
+		e := start(t, "audit-wait-shutdown")
+		before := vendoredWaits()
+		done := outstanding(t, context.Background(), e)
+		closed := make(chan struct{})
+		go func() { e.sim.Close(); close(closed) }()
+		if err := answer(t, done); err != nil {
+			t.Fatalf("the wait at shutdown: %v, want an answer with no update", err)
+		}
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the simulator did not close")
+		}
+		noWaitLeft(t, before)
 	})
 }

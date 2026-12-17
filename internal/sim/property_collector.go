@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"context"
 	"reflect"
 	"strconv"
 	"strings"
@@ -361,7 +362,9 @@ func (p *propertyCollector) waitForUpdatesEx(ctx *simulator.Context, req *types.
 	delegate := p.delegate()
 	p.stateMu.RUnlock()
 	if req.Version != "" {
-		return shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, req))
+		waitCtx, stop := untilClosed(ctx)
+		defer stop()
+		return shapeResponse(ctx, delegate.WaitForUpdatesEx(waitCtx, req))
 	}
 	// The snapshot does not block. It is taken before another first wait
 	// can restart the collector, so that each first wait collects, and
@@ -495,6 +498,31 @@ func closedChannel(ctx *simulator.Context) <-chan struct{} {
 		return root.closed
 	}
 	return nil
+}
+
+// untilClosed returns ctx with a context that also ends when the simulator
+// closes, for vcsim's wait, which ends with its context and answers without
+// an update. Call stop when the wait has answered.
+func untilClosed(ctx *simulator.Context) (*simulator.Context, func()) {
+	closed := closedChannel(ctx)
+	if closed == nil {
+		return ctx, func() {}
+	}
+	parent := ctx.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	ending, stop := context.WithCancel(parent)
+	go func() {
+		select {
+		case <-closed:
+			stop()
+		case <-ending.Done():
+		}
+	}()
+	clone := *ctx
+	clone.Context = ending
+	return &clone, stop
 }
 
 func sessionActive(ctx *simulator.Context) bool {

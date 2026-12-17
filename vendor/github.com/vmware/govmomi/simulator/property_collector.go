@@ -1060,9 +1060,19 @@ var errWaitCanceled = errors.New("wait canceled")
 
 func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpdatesEx) soap.HasFault {
 	// Local change: every wait has its own cancel, registered with the
-	// collector while the wait runs.
-	wait, cancel := context.WithCancelCause(context.Background())
+	// collector while the wait runs. The wait also ends with the caller's
+	// context and with its HTTP request (it ran on the background context,
+	// so a wait went on after its client had gone), and with its session
+	// (see the loop).
+	parent := ctx.Context
+	if parent == nil {
+		parent = context.Background()
+	}
+	wait, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
+	if ctx.req != nil {
+		defer context.AfterFunc(ctx.req.Context(), func() { cancel(nil) })()
+	}
 	oneUpdate := false
 	maxObject := defaultMaxObjectUpdates
 	if r.Options != nil {
@@ -1140,6 +1150,15 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 			// round ends the wait before another round starts.
 			if wait.Err() != nil {
 				continue
+			}
+			// Local change: a wait whose session logged out, or was
+			// terminated, ends as a request without a session does.
+			if ctx.req != nil && ctx.Session != nil {
+				if _, ok := ctx.Map.SessionManager().getSession(ctx.Session.Key); !ok {
+					body.Fault_ = Fault("", new(types.NotAuthenticated))
+					body.Res = nil
+					return body
+				}
 			}
 			if pc.waitRound(ctx, body, set, maxObject) {
 				return body
