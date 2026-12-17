@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,46 @@ import (
 	"github.com/sentania/vcenter-api-simulator/internal/querylog"
 	"github.com/sentania/vcenter-api-simulator/internal/scenario"
 )
+
+func TestConfigValidateRefusesNoVSAN(t *testing.T) {
+	srv, _ := newAdmin(t)
+	b, err := os.ReadFile("../../examples/scenarios/nfs-only.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := strings.Replace(string(b), "seed: nfs-only", "seed: ten-clusters", 1)
+	overrides := strings.Replace(doc, "defaults:\n  hosts: 2\n  architecture: none\n  vmDatastores: [nfs-gold]",
+		"clusters:\n  - key: dc-01/cluster-01\n    architecture: none\n    hosts: 2\n    vmDatastores: [nfs-gold]", 1)
+	unusedDefault := strings.Replace(doc, "  hosts: 2", "  hosts: 4", 1) +
+		"clusters: [{key: dc-01/cluster-01, architecture: esa}]\n"
+	for _, tc := range []struct{ name, key, doc string }{
+		{"defaults", "defaults.architecture", doc},
+		{"override", "clusters[dc-01/cluster-01].architecture", overrides},
+		{"unused default", "defaults.architecture", unusedDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params, err := json.Marshal(map[string]map[string]string{"params": {"yaml": tc.doc}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, body := do(t, "POST", srv.URL+"/api/task/config/preview", "application/json", string(params), nil)
+			var preview struct {
+				Extra struct {
+					Valid    bool
+					Problems []scenario.Problem
+				}
+			}
+			if code != http.StatusOK || json.Unmarshal(body, &preview) != nil || preview.Extra.Valid {
+				t.Fatalf("Validate: %d %s", code, body)
+			}
+			line := strings.Count(tc.doc[:strings.Index(tc.doc, "architecture: none")], "\n") + 1
+			if ps := preview.Extra.Problems; len(ps) != 1 || ps[0].Key != tc.key || ps[0].Line != line ||
+				ps[0].Msg != "clusters without vSAN are not supported yet" {
+				t.Fatalf("Validate problems: %+v", ps)
+			}
+		})
+	}
+}
 
 func newAdmin(t *testing.T) (*httptest.Server, *control.Controller) {
 	t.Helper()

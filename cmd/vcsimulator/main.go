@@ -188,6 +188,9 @@ func run() error {
 		}
 		return nil
 	}
+	if err := sc.CheckServedArchitecture(); err != nil {
+		return err
+	}
 	// Listen for the signal before the inventory is built: a large one takes
 	// a while, and a stop during the build must clean up too. Once serving,
 	// the signal ends run and its deferred calls close everything.

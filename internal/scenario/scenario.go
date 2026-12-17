@@ -164,6 +164,7 @@ type NFSDatastore struct {
 // set.
 type ClusterSpec struct {
 	Architecture string   `yaml:"architecture" json:"architecture,omitempty"`
+	VMDatastores []string `yaml:"vmDatastores,omitempty" json:"vmDatastores,omitempty"`
 	StatsPrimary *bool    `yaml:"statsPrimary" json:"statsPrimary,omitempty"`
 	Hosts        int      `yaml:"hosts" json:"hosts,omitempty"`
 	Dedup        *bool    `yaml:"dedup" json:"dedup,omitempty"`
@@ -310,10 +311,6 @@ func Int(p *int) int {
 
 // IntPtr makes an optional count.
 func IntPtr(n int) *int { return &n }
-
-// MinHosts is the smallest vSAN cluster the simulator builds: vSAN (and
-// vcsim's vSAN datastore) needs three hosts before a VM can be placed.
-const MinHosts = 3
 
 // Vary gives each generated cluster an independent draw. A list is a choice
 // (duplicates weight it); a Range draws uniformly. Explicit cluster
@@ -707,9 +704,19 @@ func (s *Scenario) Validate() error {
 			return fmt.Errorf("scenario: clusters[%s]: seedEpoch must not be negative", c.Key)
 		}
 		keys[c.Key] = true
-		if err := merge(s.Defaults, c.ClusterSpec).check("clusters[" + c.Key + "]"); err != nil {
+		spec := merge(s.Defaults, c.ClusterSpec)
+		// With no-vSAN defaults, a vSAN override may need the host draw
+		// to meet its higher minimum.
+		if s.Defaults.Architecture == ArchitectureNone {
+			spec.Hosts = s.hostNumbers(c.Key)
+		}
+		if err := spec.check("clusters[" + c.Key + "]"); err != nil {
 			return err
 		}
+	}
+	noVSAN, err := s.checkVMPlacement()
+	if err != nil {
+		return err
 	}
 	for _, c := range s.Clusters {
 		if len(c.RemovedHosts) == 0 {
@@ -723,8 +730,9 @@ func (s *Scenario) Validate() error {
 			}
 			gone[n] = true
 		}
-		if total-len(gone) < MinHosts {
-			return fmt.Errorf("scenario: clusters[%s]: removedHosts leaves fewer than %d hosts (vSAN needs three hosts)", c.Key, MinHosts)
+		architecture := merge(s.Defaults, c.ClusterSpec).Architecture
+		if minimum := MinHostsFor(architecture); total-len(gone) < minimum {
+			return fmt.Errorf("scenario: clusters[%s]: removedHosts leaves fewer than %d hosts (%s)", c.Key, minimum, HostMinimumReason(architecture))
 		}
 	}
 	for _, c := range s.Clusters {
@@ -755,8 +763,19 @@ func (s *Scenario) Validate() error {
 		}
 	}
 	for _, v := range s.Vary.Hosts {
-		if v < MinHosts {
-			return fmt.Errorf("scenario: vary.hosts values must be at least %d (vSAN needs three hosts)", MinHosts)
+		architecture := s.Defaults.Architecture
+		if minimum := MinHostsFor(architecture); v < minimum {
+			return fmt.Errorf("scenario: vary.hosts values must be at least %d (%s)", minimum, HostMinimumReason(architecture))
+		}
+	}
+	if len(s.Vary.ClaimedDevices) > 0 {
+		if err := checkVSANTargets("scenario: vary.claimedDevices", nil, noVSAN); err != nil {
+			return err
+		}
+	}
+	if s.Vary.DomWorlds != nil {
+		if err := checkVSANTargets("scenario: vary.domWorlds", nil, noVSAN); err != nil {
+			return err
 		}
 	}
 	for _, v := range s.Vary.ClaimedDevices {
@@ -874,12 +893,25 @@ func (s *Scenario) Validate() error {
 				return fmt.Errorf("scenario: faults[%d]: %q is not a cluster the datacenters generate", i, k)
 			}
 		}
+		if err := checkVSANTargets(fmt.Sprintf("scenario: faults[%d]", i), f.Clusters, noVSAN); err != nil {
+			return err
+		}
 		if f.From != nil && f.To != nil && f.To.Before(*f.From) {
 			return fmt.Errorf("scenario: faults[%d]: to is before from", i)
 		}
 	}
-	if err := s.validateConditions(cat, generated); err != nil {
+	if err := s.validateConditions(cat, generated, noVSAN); err != nil {
 		return err
+	}
+	if s.Latency.PerfQuery != nil {
+		if err := checkVSANTargets("scenario: latency.perfQuery", nil, noVSAN); err != nil {
+			return err
+		}
+	}
+	if len(s.Latency.Families) > 0 {
+		if err := checkVSANTargets("scenario: latency.families", nil, noVSAN); err != nil {
+			return err
+		}
 	}
 	for name, d := range map[string]*Delay{"perfQuery": s.Latency.PerfQuery, "sdk": s.Latency.SDK} {
 		if d != nil && (d.FixedMs < 0 || d.JitterMs < 0) {
@@ -915,18 +947,21 @@ func faultMethodNames() []string {
 }
 
 func (c ClusterSpec) check(where string) error {
+	minimum := MinHostsFor(c.Architecture)
 	switch {
-	case c.Architecture != "" && c.Architecture != "esa" && c.Architecture != "osa":
-		return fmt.Errorf("scenario: %s: architecture must be esa or osa", where)
-	case c.Hosts < MinHosts:
-		return fmt.Errorf("scenario: %s: hosts must be at least %d (vSAN needs three hosts)", where, MinHosts)
+	case c.Architecture != "" && c.Architecture != "esa" && c.Architecture != "osa" && c.Architecture != ArchitectureNone:
+		return fmt.Errorf("scenario: %s: architecture must be esa, osa or none", where)
+	case c.Architecture != ArchitectureNone && c.VMDatastores != nil:
+		return fmt.Errorf("scenario: %s: vmDatastores is only for clusters without vSAN", where)
+	case c.Hosts < minimum:
+		return fmt.Errorf("scenario: %s: hosts must be at least %d (%s)", where, minimum, HostMinimumReason(c.Architecture))
 	case c.Host.Threads < 1:
 		return fmt.Errorf("scenario: %s: host.threads must be at least 1", where)
-	case Int(c.Host.DomWorlds) < 0:
+	case c.Architecture != ArchitectureNone && Int(c.Host.DomWorlds) < 0:
 		return fmt.Errorf("scenario: %s: host.domWorlds must not be negative", where)
 	case c.Host.VsanPnics < 1:
 		return fmt.Errorf("scenario: %s: host.vsanPnics must be at least 1", where)
-	case c.Host.ClaimedDevices < 1:
+	case c.Architecture != ArchitectureNone && c.Host.ClaimedDevices < 1:
 		return fmt.Errorf("scenario: %s: host.claimedDevices must be at least 1", where)
 	case Int(c.Host.LocalDevices) < 0:
 		return fmt.Errorf("scenario: %s: host.localDevices must not be negative", where)
@@ -949,6 +984,12 @@ func merge(base, over ClusterSpec) ClusterSpec {
 	out := base
 	if over.Architecture != "" {
 		out.Architecture = over.Architecture
+		if over.Architecture != ArchitectureNone {
+			out.VMDatastores = nil
+		}
+	}
+	if over.VMDatastores != nil {
+		out.VMDatastores = over.VMDatastores
 	}
 	if over.StatsPrimary != nil {
 		out.StatsPrimary = over.StatsPrimary

@@ -2,11 +2,14 @@ package sim
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vmware/govmomi/simulator"
+	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/soap"
@@ -21,6 +24,44 @@ type propertyCollector struct {
 	active  *simulator.PropertyCollector
 	waitMu  sync.Mutex
 	stateMu sync.RWMutex
+	// destroyed is set, under waitMu, by DestroyPropertyCollector.
+	destroyed bool
+	// versions numbers the update sets clients see.
+	versions versionState
+	// Wake-ups for parked empty-version waits. vcsim gives every session
+	// its own instance of the default collector, so this state is per
+	// session and collector. Each channel is closed to wake every wait
+	// parked on it, then replaced.
+	wakeMu   sync.Mutex
+	filtered chan struct{}
+	canceled chan struct{}
+	// closed is set on the default collector New registers; Close closes
+	// it so parked waits answer before the server stops.
+	closed chan struct{}
+}
+
+type wakeups struct{ filtered, canceled <-chan struct{} }
+
+func (p *propertyCollector) wakeups() wakeups {
+	p.wakeMu.Lock()
+	defer p.wakeMu.Unlock()
+	if p.filtered == nil {
+		p.filtered = make(chan struct{})
+	}
+	if p.canceled == nil {
+		p.canceled = make(chan struct{})
+	}
+	return wakeups{p.filtered, p.canceled}
+}
+
+// wake wakes every wait parked on *ch.
+func (p *propertyCollector) wake(ch *chan struct{}) {
+	p.wakeMu.Lock()
+	defer p.wakeMu.Unlock()
+	if *ch != nil {
+		close(*ch)
+		*ch = nil
+	}
 }
 
 // govmomi tracks objects already sent inside each filter, and retains pending
@@ -45,7 +86,7 @@ func (p *propertyCollector) restartSnapshot(ctx *simulator.Context) {
 		ctx.Session.Remove(ctx, freshRef)
 		fresh.Self = ref
 		ctx.Session.Put(fresh)
-		ctx.Map.AddHandler(fresh)
+		addFilterListener(ctx, fresh)
 		p.active.Filter[len(p.active.Filter)-1] = ref
 	}
 }
@@ -68,6 +109,7 @@ func (p *propertyCollector) Get() mo.Reference {
 // Cancellation can arrive while a wait is in progress. Keep the delegate
 // alive through the call instead of overwriting a mutex used by its handlers.
 func (p *propertyCollector) CancelWaitForUpdates(req *types.CancelWaitForUpdates) soap.HasFault {
+	p.wake(&p.canceled)
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
 	return p.delegate().CancelWaitForUpdates(req)
@@ -75,11 +117,98 @@ func (p *propertyCollector) CancelWaitForUpdates(req *types.CancelWaitForUpdates
 
 func (p *propertyCollector) CreateFilter(ctx *simulator.Context, req *types.CreateFilter) soap.HasFault {
 	p.stateMu.Lock()
-	defer p.stateMu.Unlock()
-	return p.delegate().CreateFilter(ctx, req)
+	response := p.delegate().CreateFilter(ctx, req)
+	if body, ok := response.(*methods.CreateFilterBody); ok && body.Res != nil {
+		if f, ok := ctx.Session.Get(body.Res.Returnval).(*simulator.PropertyFilter); ok {
+			addFilterListener(ctx, f)
+		}
+	}
+	p.stateMu.Unlock()
+	if response.Fault() == nil {
+		p.wake(&p.filtered)
+	}
+	return response
+}
+
+// listViewFilter is the registry listener of a filter that traverses a
+// ListView. vcsim's own listener makes the filter forget every object it
+// has sent whenever a traversal root changes, so each ModifyListView
+// re-entered the whole view; a real vCenter enters only the added objects.
+// This listener stays silent only when a ListView root gained members and
+// lost none: the collector still sees the view change and enters what is
+// new. Every other change (members removed, or a root that is not a view)
+// goes to vcsim's listener, which re-enters the filter's objects as before.
+type listViewFilter struct {
+	*simulator.PropertyFilter
+
+	mu      sync.Mutex
+	members map[types.ManagedObjectReference]map[types.ManagedObjectReference]bool
+}
+
+func (l *listViewFilter) UpdateObject(ctx *simulator.Context, o mo.Reference, changes []types.PropertyChange) {
+	if view, ok := o.(*mo.ListView); ok && l.grew(view) {
+		return
+	}
+	l.PropertyFilter.UpdateObject(ctx, o, changes)
+}
+
+// grew records view's members if it is one of the filter's ListView roots
+// and reports whether every member it had before is still there.
+func (l *listViewFilter) grew(view *mo.ListView) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	old, ok := l.members[view.Self]
+	if !ok {
+		return false
+	}
+	now := memberSet(view.View)
+	l.members[view.Self] = now
+	for ref := range old {
+		if !now[ref] {
+			return false
+		}
+	}
+	return true
+}
+
+func memberSet(refs []types.ManagedObjectReference) map[types.ManagedObjectReference]bool {
+	set := make(map[types.ManagedObjectReference]bool, len(refs))
+	for _, ref := range refs {
+		set[ref] = true
+	}
+	return set
+}
+
+// addFilterListener registers f's listener: vcsim's own, or listViewFilter
+// for a filter that traverses a ListView, which starts from the views'
+// current members. The registry keys listeners by reference, so this
+// replaces any earlier one and DestroyPropertyFilter still removes it.
+func addFilterListener(ctx *simulator.Context, f *simulator.PropertyFilter) {
+	var l *listViewFilter
+	for _, set := range f.Spec.ObjectSet {
+		if set.Obj.Type != "ListView" || len(set.SelectSet) == 0 {
+			continue
+		}
+		view, ok := ctx.Session.Get(set.Obj).(*simulator.ListView)
+		if !ok {
+			continue
+		}
+		if l == nil {
+			l = &listViewFilter{PropertyFilter: f, members: map[types.ManagedObjectReference]map[types.ManagedObjectReference]bool{}}
+		}
+		ctx.WithLock(view, func() { l.members[set.Obj] = memberSet(view.View) })
+	}
+	if l == nil {
+		ctx.Map.AddHandler(f)
+		return
+	}
+	ctx.Map.AddHandler(l)
 }
 
 func (p *propertyCollector) DestroyPropertyCollector(ctx *simulator.Context, req *types.DestroyPropertyCollector) soap.HasFault {
+	p.waitMu.Lock()
+	p.destroyed = true
+	p.waitMu.Unlock()
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
 	return p.delegate().DestroyPropertyCollector(ctx, req)
@@ -187,17 +316,45 @@ func (p *propertyCollector) WaitForUpdates(ctx *simulator.Context, req *types.Wa
 	result := &methods.WaitForUpdatesBody{Fault_: body.Fault_}
 	if body.Res != nil && body.Res.Returnval != nil {
 		result.Res = &types.WaitForUpdatesResponse{Returnval: *body.Res.Returnval}
+	} else if result.Fault_ == nil {
+		// WaitForUpdates has no empty answer. A parked wait that runs out
+		// its cap answers a bare version: the one sent, else the current.
+		version := req.Version
+		if version == "" {
+			version = p.versions.current()
+		}
+		result.Res = &types.WaitForUpdatesResponse{Returnval: types.UpdateSet{Version: version}}
 	}
 	return result
 }
 
+// WaitForUpdatesEx numbers what the client sees as vCenter does (capture
+// in #58). vcsim only tells an empty version from any other and answers
+// '-' and then 'P' on every page; versionState translates both ways.
 func (p *propertyCollector) WaitForUpdatesEx(ctx *simulator.Context, req *types.WaitForUpdatesEx) soap.HasFault {
+	inner := *req
+	if inner.Version != "" {
+		inner.Version = "-"
+	}
+	response := p.waitForUpdatesEx(ctx, &inner)
+	if body, ok := response.(*methods.WaitForUpdatesExBody); ok && body.Fault_ == nil && body.Res != nil && body.Res.Returnval != nil {
+		set := body.Res.Returnval
+		set.Version = p.versions.next(req.Version == "", set.Truncated != nil && *set.Truncated)
+	}
+	return response
+}
+
+func (p *propertyCollector) waitForUpdatesEx(ctx *simulator.Context, req *types.WaitForUpdatesEx) soap.HasFault {
+	var wake wakeups
 	if req.Version == "" {
 		// A resync must not queue behind an orphaned incremental long poll.
 		// Serialize delegate replacement, cancel its old wait, and retain the
 		// selected delegate without holding this lock across a blocking call.
+		// Take the wake-ups after that cancel and before the snapshot, so a
+		// filter created meanwhile still wakes a parked wait.
 		p.waitMu.Lock()
 		p.CancelWaitForUpdates(&types.CancelWaitForUpdates{This: req.This})
+		wake = p.wakeups()
 		p.restartSnapshot(ctx)
 	}
 	p.stateMu.RLock()
@@ -206,12 +363,152 @@ func (p *propertyCollector) WaitForUpdatesEx(ctx *simulator.Context, req *types.
 	if req.Version == "" {
 		p.waitMu.Unlock()
 	}
-	response := delegate.WaitForUpdatesEx(ctx, req)
+	response := shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, req))
+	if req.Version == "" && emptySnapshot(response) {
+		return p.park(ctx, req, wake)
+	}
+	return response
+}
+
+func shapeResponse(ctx *simulator.Context, response soap.HasFault) soap.HasFault {
 	if body, ok := response.(*methods.WaitForUpdatesExBody); ok && body.Res != nil {
 		shapeUpdates(ctx, body.Res.Returnval)
 	}
 	return response
 }
+
+// emptySnapshot reports a first answer with nothing in it: no filter, or
+// filters that match no object.
+func emptySnapshot(response soap.HasFault) bool {
+	body, ok := response.(*methods.WaitForUpdatesExBody)
+	if !ok || body.Fault_ != nil || body.Res == nil || body.Res.Returnval == nil {
+		return false
+	}
+	set := body.Res.Returnval
+	return len(set.FilterSet) == 0 && (set.Truncated == nil || !*set.Truncated)
+}
+
+// emptyWaitCap bounds a parked wait. Answering empty before the client's
+// maxWaitSeconds is valid: the client asks again.
+var emptyWaitCap atomic.Int64
+
+func init() { emptyWaitCap.Store(int64(30 * time.Second)) }
+
+// park holds an empty-version wait whose snapshot held nothing, as a real
+// vCenter does, instead of answering at once with a bare version, which
+// VMware's Java client re-asks in a tight loop. It answers without
+// returnval after min(maxWaitSeconds, cap) (no maxWaitSeconds: the cap; 0:
+// at once) or when the simulator closes; with RequestCanceled on
+// CancelWaitForUpdates; and when a filter is created on this collector it
+// takes the snapshot again and answers it if it has data. It does not call
+// into vcsim otherwise, so an object entering an existing filter is only
+// seen on the client's next call.
+func (p *propertyCollector) park(ctx *simulator.Context, req *types.WaitForUpdatesEx, wake wakeups) soap.HasFault {
+	empty := &methods.WaitForUpdatesExBody{Res: &types.WaitForUpdatesExResponse{}}
+	limit := time.Duration(emptyWaitCap.Load())
+	if req.Options != nil && req.Options.MaxWaitSeconds != nil {
+		switch max := *req.Options.MaxWaitSeconds; {
+		case max == 0:
+			return empty
+		case max > 0 && time.Duration(max)*time.Second < limit:
+			limit = time.Duration(max) * time.Second
+		}
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	closed := closedChannel(ctx)
+	for {
+		select {
+		case <-timer.C:
+			if !sessionActive(ctx) {
+				return notAuthenticated()
+			}
+			return empty
+		case <-closed:
+			return empty
+		case <-wake.canceled:
+			return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.RequestCanceled))}
+		case <-wake.filtered:
+			if hook := filterWakeHook.Load(); hook != nil {
+				(*hook)()
+			}
+			if !sessionActive(ctx) {
+				return notAuthenticated()
+			}
+			// The same steps as a first wait, without cancelling this one.
+			// A destroy or cancel that came meanwhile wins: under waitMu
+			// before the snapshot, and again after it.
+			p.waitMu.Lock()
+			if fault := p.wakeOutcome(req, wake); fault != nil {
+				p.waitMu.Unlock()
+				return fault
+			}
+			wake.filtered = p.wakeups().filtered
+			p.restartSnapshot(ctx)
+			p.stateMu.RLock()
+			delegate := p.delegate()
+			p.stateMu.RUnlock()
+			p.waitMu.Unlock()
+			response := shapeResponse(ctx, delegate.WaitForUpdatesEx(ctx, req))
+			p.waitMu.Lock()
+			if p.destroyed {
+				// Destroy removed the listener before vcsim's snapshot
+				// added it back.
+				ctx.Map.RemoveHandler(delegate)
+			}
+			fault := p.wakeOutcome(req, wake)
+			p.waitMu.Unlock()
+			if fault != nil {
+				return fault
+			}
+			if !emptySnapshot(response) {
+				return response
+			}
+		}
+	}
+}
+
+// wakeOutcome is the answer a filter wake must give instead of a snapshot:
+// the collector was destroyed, or the wait was cancelled. Call it holding
+// waitMu.
+func (p *propertyCollector) wakeOutcome(req *types.WaitForUpdatesEx, wake wakeups) soap.HasFault {
+	if p.destroyed {
+		return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", &types.ManagedObjectNotFound{Obj: req.This})}
+	}
+	select {
+	case <-wake.canceled:
+		return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.RequestCanceled))}
+	default:
+		return nil
+	}
+}
+
+func notAuthenticated() soap.HasFault {
+	return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.NotAuthenticated))}
+}
+
+// closedChannel is the simulator's close signal, held by the default
+// collector New registered. Every session's collector finds it there.
+func closedChannel(ctx *simulator.Context) <-chan struct{} {
+	si, ok := ctx.Map.Get(vim25.ServiceInstance).(*simulator.ServiceInstance)
+	if !ok {
+		return nil
+	}
+	if root, ok := ctx.Map.Get(si.Content.PropertyCollector).(*propertyCollector); ok {
+		return root.closed
+	}
+	return nil
+}
+
+func sessionActive(ctx *simulator.Context) bool {
+	if ctx.Session == nil {
+		return true
+	}
+	response := ctx.Map.SessionManager().SessionIsActive(ctx, &types.SessionIsActive{SessionID: ctx.Session.Key, UserName: ctx.Session.UserName})
+	body, ok := response.(*methods.SessionIsActiveBody)
+	return !ok || body.Res == nil || body.Res.Returnval
+}
+
 func shapeUpdates(ctx *simulator.Context, update *types.UpdateSet) {
 	if update == nil {
 		return
@@ -242,4 +539,56 @@ func shapeUpdates(ctx *simulator.Context, update *types.UpdateSet) {
 			index++
 		}
 	}
+}
+
+// filterWakeHook, set only by tests, runs after a parked wait chose a
+// filter wake and before it takes the snapshot again.
+var filterWakeHook atomic.Pointer[func()]
+
+// versionState numbers the update sets one collector delivers, as vCenter
+// does: the truncated pages of a set started with an empty version carry
+// 0_1, 0_2, ...; the pages of a later set carry <version>_1, ... (not
+// captured; the same form); a completed set carries an integer that rises
+// by one per delivered set, except that a resync ends at the current one.
+// A version the collector did not issue gets what it got before: vcsim
+// treats any non-empty version as current. The state lives in the
+// collector, so it goes with the collector and its session.
+type versionState struct {
+	mu    sync.Mutex
+	n     int    // the last completed set's version
+	first bool   // the open set began with an empty version
+	base  string // the open set's page prefix
+	pages int    // pages of the open set delivered; 0: no open set
+}
+
+// next returns the version of a delivered set and records it. first is a
+// set the client asked for with an empty version.
+func (v *versionState) next(first, truncated bool) string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if first {
+		v.pages = 0 // an empty version restarts the snapshot
+	}
+	if v.pages == 0 {
+		v.first = first
+		v.base = strconv.Itoa(v.n)
+		if first {
+			v.base = "0"
+		}
+	}
+	if truncated {
+		v.pages++
+		return v.base + "_" + strconv.Itoa(v.pages)
+	}
+	v.pages = 0
+	if !v.first || v.n == 0 {
+		v.n++
+	}
+	return strconv.Itoa(v.n)
+}
+
+func (v *versionState) current() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return strconv.Itoa(v.n)
 }

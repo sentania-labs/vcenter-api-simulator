@@ -302,7 +302,13 @@ func withPort(host, port string) string {
 // answer of its lookup and sign-on admin services: 36 characters, Secure and
 // HttpOnly, with no Path. Nothing is signed in by it.
 func anonymousCookie(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{Name: soap.SessionCookieName, Value: newLicenseValue(), Secure: true, HttpOnly: true})
+	anonymousCookieAt(w, "")
+}
+
+// anonymousCookieAt is the same cookie scoped to a path, for a service whose
+// answer must not replace the /sdk login cookie in a client's cookie jar.
+func anonymousCookieAt(w http.ResponseWriter, path string) {
+	http.SetCookie(w, &http.Cookie{Name: soap.SessionCookieName, Value: newLicenseValue(), Path: path, Secure: true, HttpOnly: true})
 }
 
 // decodeOperation decodes a SOAP body's operation element into v.

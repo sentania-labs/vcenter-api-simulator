@@ -125,6 +125,10 @@ type Simulator struct {
 	tasks    *taskWaiter
 	registry *registry.Registry
 
+	// closed is closed by Close, ending parked collector waits.
+	closed    chan struct{}
+	closeOnce sync.Once
+
 	dcs   map[*topology.Datacenter]*dcRefs
 	hosts map[*topology.Host]*simulator.HostSystem
 
@@ -150,6 +154,11 @@ type dcRefs struct {
 func New(opts Options) (*Simulator, error) {
 	if opts.Topology == nil {
 		return nil, fmt.Errorf("sim: topology required")
+	}
+	for _, cl := range opts.Topology.Clusters() {
+		if !cl.VSAN() {
+			return nil, scenario.ErrNoVSANSupport
+		}
 	}
 	network, err := opts.ApplianceNetwork.resolve()
 	if err != nil {
@@ -181,7 +190,7 @@ func New(opts Options) (*Simulator, error) {
 		}
 		return nil, fmt.Errorf("sim: create model: %w", err)
 	}
-	s := &Simulator{Topology: topo, Catalog: cat, model: m, registry: opts.Registry, dcs: map[*topology.Datacenter]*dcRefs{}, hosts: map[*topology.Host]*simulator.HostSystem{}}
+	s := &Simulator{closed: make(chan struct{}), Topology: topo, Catalog: cat, model: m, registry: opts.Registry, dcs: map[*topology.Datacenter]*dcRefs{}, hosts: map[*topology.Host]*simulator.HostSystem{}}
 	s.home, err = os.MkdirTemp("", "vcsimulator-")
 	if err != nil {
 		m.Remove()
@@ -205,7 +214,7 @@ func New(opts Options) (*Simulator, error) {
 			creds[n] = p
 		}
 	}
-	collector := &propertyCollector{}
+	collector := &propertyCollector{closed: s.closed}
 	collector.Self = m.ServiceContent.PropertyCollector
 	m.Service.Context.Map.Put(collector)
 	index := m.Service.Context.Map.Get(*m.ServiceContent.SearchIndex).(*simulator.SearchIndex)
@@ -246,6 +255,9 @@ func New(opts Options) (*Simulator, error) {
 // Close ends attached stats streams, stops the internal server, and removes
 // vcsim's temporary files.
 func (s *Simulator) Close() {
+	// Parked collector waits answer first: the server's Close waits for
+	// every request in flight.
+	s.closeOnce.Do(func() { close(s.closed) })
 	if h, ok := s.Handler.(*handler); ok {
 		h.rest.closeStats()
 	}
@@ -599,6 +611,7 @@ func (s *Simulator) createDatacenter(ctx *simulator.Context, dc *topology.Datace
 	dvs.Summary.Uuid = dc.VDSUUID
 	if cfg, ok := dvs.Config.(*types.VMwareDVSConfigInfo); ok {
 		cfg.Uuid = dc.VDSUUID
+		shapeSwitchConfig(cfg, dc)
 	}
 	var pgSpecs []types.DVPortgroupConfigSpec
 	for _, pg := range topology.Portgroups {
@@ -687,6 +700,7 @@ func (s *Simulator) createCluster(ctx *simulator.Context, refs *ClusterRefs) err
 		VsanEsaEnabled: types.NewBool(cl.Spec.Architecture != "osa"),
 	}
 	shapeClusterConfig(cfg, cl)
+	shapePoolReferences(ctx, obj)
 	obj.Configuration.DasConfig = cfg.DasConfig
 	obj.Configuration.DrsConfig = cfg.DrsConfig
 	s.Env.RegisterCluster(refs.Ref, cl)
@@ -723,6 +737,7 @@ func (s *Simulator) createDatastore(ctx *simulator.Context, dc *dcRefs, name str
 	folder := dc.dsFolder
 	ctx.Map.PutEntity(folder, ds)
 	ds.Summary.Datastore = &ds.Self
+	ds.Browser = putBrowser(ctx, ds.Self, []types.ManagedObjectReference{ds.Self})
 	ctx.Map.AppendReference(ctx, folder, &folder.ChildEntity, ds.Self)
 	// the datacenter's datastore list, which vcsim's VM creation resolves
 	// "[name] path" against
@@ -745,6 +760,9 @@ func mount(ctx *simulator.Context, hs *simulator.HostSystem, ds *simulator.Datas
 	dss := ctx.Map.Get(*hs.ConfigManager.DatastoreSystem).(*simulator.HostDatastoreSystem)
 	dss.Datastore = append(dss.Datastore, ds.Self)
 	hs.Datastore = dss.Datastore
+	if b, ok := ctx.Map.Get(hs.DatastoreBrowser).(*simulator.HostDatastoreBrowser); ok {
+		b.Datastore = dss.Datastore
+	}
 }
 
 func (s *Simulator) createHost(ctx *simulator.Context, refs *ClusterRefs, h *topology.Host) error {
@@ -760,6 +778,8 @@ func (s *Simulator) createHost(ctx *simulator.Context, refs *ClusterRefs, h *top
 	hs := ctx.Map.Get(ref).(*simulator.HostSystem)
 	hs.Name = h.Name
 	hs.Summary.Config.Name = h.Name
+	shapeHostReferences(ctx, hs)
+	shapeHostOptionDefs(hs)
 	hs.Summary.Hardware.Uuid = h.HardwareUUID
 	hs.Hardware.SystemInfo.Uuid = h.HardwareUUID
 	shapeHost(hs, cl, h, s.Catalog)
@@ -857,6 +877,9 @@ func removeDatastore(ctx *simulator.Context, dc *dcRefs, hs *simulator.HostSyste
 			}
 		}
 		ctx.Map.Remove(ctx, ds.Self)
+		if ds.Browser.Value != "" {
+			ctx.Map.Remove(ctx, ds.Browser)
+		}
 	}
 }
 
@@ -1002,7 +1025,12 @@ type handler struct {
 	registry    *simulator.Registry
 	rest        restSessions
 	license     licenseSessions
-	tls         *serve.Certificate
+	// signedIn holds the keys of sessions an /sdk answer set as the login
+	// cookie: Login, LoginByToken and CloneSession. A clone ticket is never
+	// one of them, though govmomi keeps it in the same session list.
+	signedMu sync.Mutex
+	signedIn map[string]struct{}
+	tls      *serve.Certificate
 
 	sim       *Simulator
 	issuer    *signon.Issuer
@@ -1140,7 +1168,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.serveLicense(w, r) {
 		return
 	}
-	if h.serveLookup(w, r) || h.serveSSOAdmin(w, r) || h.serveSTS(w, r) {
+	if h.serveLookup(w, r) || h.serveSSOAdmin(w, r) || h.serveSTS(w, r) || h.servePbm(w, r) || h.serveSms(w, r) {
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -1192,6 +1220,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			switch {
 			case strings.HasPrefix(r.URL.Path, "/sdk"):
+				defer h.noteLogins(w)
 				if h.strictLogin && otherLogins.Match(body) {
 					invalidLogin(w)
 					return
@@ -1199,6 +1228,24 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if bytes.Contains(body, []byte("LoginBySessionTicket")) && soapOperation(body) == "LoginBySessionTicket" {
 					invalidTicket(w)
 					return
+				}
+				if bytes.Contains(body, []byte("Fetch")) && soapOperation(body) == "Fetch" {
+					cookie, err := r.Cookie(soap.SessionCookieName)
+					shape := &fetchShape{ResponseWriter: w, typ: decodeSOAPRequest(body).targetType, prop: fetchProperty(body), signed: err == nil && h.liveSession(cookie.Value)}
+					original := body
+					shape.summary = func() (int, []byte) {
+						inner := r.Clone(r.Context())
+						request := summaryExFetch(original)
+						inner.Body, inner.ContentLength = io.NopCloser(bytes.NewReader(request)), int64(len(request))
+						read := &fetchShape{ResponseWriter: w}
+						h.mux.ServeHTTP(read, inner)
+						if read.status == 0 {
+							read.status = http.StatusOK
+						}
+						return read.status, read.body.Bytes()
+					}
+					defer shape.finish()
+					w = shape
 				}
 				if bytes.Contains(body, []byte("Extension")) {
 					switch op := soapOperation(body); {
@@ -1226,6 +1273,40 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.mux.ServeHTTP(w, r)
+	}
+}
+
+// noteLogins records the session cookies an /sdk answer set.
+func (h *handler) noteLogins(w http.ResponseWriter) {
+	res := http.Response{Header: w.Header()}
+	for _, c := range res.Cookies() {
+		if c.Name == soap.SessionCookieName && c.Value != "" {
+			h.signedMu.Lock()
+			if h.signedIn == nil {
+				h.signedIn = map[string]struct{}{}
+			}
+			h.signedIn[c.Value] = struct{}{}
+			if len(h.signedIn) > 4096 {
+				h.pruneSignedIn()
+			}
+			h.signedMu.Unlock()
+		}
+	}
+}
+
+// pruneSignedIn forgets keys of sessions that no longer exist. The caller
+// holds signedMu.
+func (h *handler) pruneSignedIn() {
+	probe := &simulator.Session{Map: h.registry, Registry: simulator.NewRegistry()}
+	view := probe.Get(h.registry.SessionManager().Reference()).(*simulator.SessionManager)
+	live := make(map[string]struct{}, len(view.SessionList))
+	for _, s := range view.SessionList {
+		live[s.Key] = struct{}{}
+	}
+	for k := range h.signedIn {
+		if _, ok := live[k]; !ok {
+			delete(h.signedIn, k)
+		}
 	}
 }
 

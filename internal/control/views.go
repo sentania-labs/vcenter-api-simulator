@@ -568,7 +568,7 @@ func (c *Controller) Cluster(key string) (*ClusterDetail, error) {
 	}
 	v := &ClusterDetail{Key: cl.Key, Name: cl.Name, DC: cl.Datacenter.Name, VSAN: vsanName(cl.Spec.Architecture), Version: label, VMs: len(cl.LiveVMs()),
 		Hosts: []HostRow{}, Storage: []ClusterStorage{}, Local: scenario.Int(cl.Spec.Host.LocalDevices), VsanID: cl.VsanUUID,
-		Only: len(r.topo.Clusters()) == 1, CanShrink: len(cl.Hosts) > scenario.MinHosts, CanGrow: len(cl.Hosts) < maxHosts}
+		Only: len(r.topo.Clusters()) == 1, CanShrink: len(cl.Hosts) > scenario.MinHostsFor(cl.Spec.Architecture), CanGrow: len(cl.Hosts) < maxHosts}
 	rs := cl.Spec.VMs.Rightsizing
 	v.Rightsizing = rightsizingView{Follow: followsRightsizing(r.sc, key), Shares: rs, Age: rs.SnapshotAge(), Counts: rightsizingCounts(cl), Pins: rightsizingVMs(cl, true)}
 	var refs []string

@@ -84,8 +84,10 @@ func TestRepeatedEmptyVersionSnapshot(t *testing.T) {
 					}
 				}
 			}
+			// With no filter left the snapshot is empty: like vCenter, a
+			// zero-second wait then answers at once with no returnval.
 			next, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{This: ref, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(0)}})
-			if err != nil || next.Returnval == nil || len(next.Returnval.FilterSet) != 0 {
+			if err != nil || next.Returnval != nil {
 				t.Fatalf("destroyed filter replayed: %+v %v", next, err)
 			}
 			if _, err := methods.DestroyPropertyCollector(ctx, e.client, &types.DestroyPropertyCollector{This: ref}); err != nil {
