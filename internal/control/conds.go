@@ -125,9 +125,12 @@ func (c *Controller) lift(sc *scenario.Scenario) {
 		}
 		sc.Conditions = append(sc.Conditions, cond)
 	}
+	// Ids are handed out upwards from the highest one given. One given in
+	// the top half of the range does not move the counter, or an id typed
+	// near the top would leave none to hand out after it.
 	for i := range sc.Conditions {
-		if sc.Conditions[i].ID > c.seq {
-			c.seq = sc.Conditions[i].ID
+		if id := sc.Conditions[i].ID; id > c.seq && id <= scenario.MaxConditionID/2 {
+			c.seq = id
 		}
 	}
 	for i := range sc.Conditions {
