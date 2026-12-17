@@ -103,6 +103,17 @@ func TestCaptureKeepsNoSessionKeyOfSessionObjects(t *testing.T) {
 	if code, body := tool.do(http.MethodPost, "/sdk", fmt.Sprintf(soapEnv, fmt.Sprintf(wait, escaped))); code != http.StatusOK {
 		t.Fatalf("WaitForUpdatesEx, escaped %d: %s", code, body)
 	}
+	// ... and with a letter of the key written that way too, or the key cut
+	// in two by a comment: no search for the key finds it in what was sent
+	half := strings.Index(collector, key) + len(key)/2
+	for name, spelled := range map[string]string{
+		"character reference": strings.NewReplacer("[", "&#91;", "]", "&#93;").Replace(collector[:half]) + fmt.Sprintf("&#x%x;", collector[half]) + strings.NewReplacer("[", "&#91;", "]", "&#93;").Replace(collector[half+1:]),
+		"comment":             collector[:half] + "<!-- -->" + collector[half:],
+	} {
+		if code, body := tool.do(http.MethodPost, "/sdk", fmt.Sprintf(soapEnv, fmt.Sprintf(wait, spelled))); code != http.StatusOK {
+			t.Fatalf("WaitForUpdatesEx, %s %d: %s", name, code, body)
+		}
+	}
 	retrieve := `<RetrievePropertiesEx xmlns="urn:vim25"><_this type="PropertyCollector">%s</_this><specSet><propSet><type>ContainerView</type><pathSet>view</pathSet></propSet><objectSet><obj type="ContainerView">%s</obj></objectSet></specSet><options/></RetrievePropertiesEx>`
 	if code, body := tool.do(http.MethodPost, "/sdk", fmt.Sprintf(soapEnv, fmt.Sprintf(retrieve, collector, view))); code != http.StatusOK {
 		t.Fatalf("RetrievePropertiesEx %d: %s", code, body)
@@ -111,8 +122,10 @@ func TestCaptureKeepsNoSessionKeyOfSessionObjects(t *testing.T) {
 	tool.do(http.MethodPost, "/sdk", fmt.Sprintf(soapEnv, `<DestroyView xmlns="urn:vim25"><_this type="ContainerView">session[`+key+`]made-up-view</_this></DestroyView>`))
 
 	got := everythingCaptured(t, c, capture)
-	if i := strings.Index(got, key); i >= 0 {
-		t.Fatalf("the session key reached the capture: ...%s", strings.ReplaceAll(got[max(0, i-300):i], key, "<key>")+"<key>")
+	for _, part := range []string{key, key[:len(key)/2], key[len(key)/2+1:]} {
+		if i := strings.Index(got, part); i >= 0 {
+			t.Fatalf("the session key reached the capture: ...%s", strings.ReplaceAll(got[max(0, i-300):i], part, "<key>")+"<key>")
+		}
 	}
 	// what the request asked is still there to read
 	for _, want := range []string{"WaitForUpdatesEx", "maxWaitSeconds", "DestroyView", `session[redacted]`, strings.TrimPrefix(view, "session["+key+"]")} {
@@ -141,7 +154,7 @@ func TestCaptureMasksOptionValuesAndUnknownOperations(t *testing.T) {
 		t.Fatalf("RetrieveServiceContent %d: %s", code, body)
 	}
 	tool.do(http.MethodPost, "/sdk", fmt.Sprintf(soapEnv, `<UpdateOptions xmlns="urn:vim25"><_this type="OptionManager">VpxSettings</_this><changedValue><key>config.made.up.option</key><value xsi:type="xsd:string">`+secret("option")+`</value></changedValue></UpdateOptions>`))
-	unknown := `<MadeUpOperation xmlns="urn:vim25"><_this type="Folder">group-d1</_this><note kind="` + secret("attribute") + `">` + secret("text") + `</note><pathSet>` + secret("pathSet") + `</pathSet><inner><leaf>` + secret("leaf") + `</leaf></inner></MadeUpOperation>`
+	unknown := `<MadeUpOperation xmlns="urn:vim25"><_this type="` + secret("type") + `">group-d1</_this><note kind="` + secret("attribute") + `">` + secret("text") + `</note><pathSet>` + secret("pathSet") + `</pathSet><inner><leaf>` + secret("leaf") + `</leaf></inner></MadeUpOperation>`
 	for _, path := range []string{"/sdk", "/vsanHealth"} {
 		if code, body := tool.do(http.MethodPost, path, fmt.Sprintf(soapEnv, unknown)); code != http.StatusInternalServerError || !strings.Contains(body, "InvalidRequest") {
 			t.Fatalf("%s answered an operation nobody knows with %d: %s", path, code, body)
