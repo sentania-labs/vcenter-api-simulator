@@ -331,7 +331,10 @@ export function taskScreen(kind, query, tab, title) {
     }
     let body = sent;
     if (!body) {
-      body = { params: taskParams(F) };
+      // one name per press: if the answer is lost and the button is pressed
+      // again, the simulator answers the first press instead of doing it twice
+      F._sub = F._sub || Date.now().toString(36) + Math.random().toString(36).slice(2);
+      body = { params: taskParams(F), submission: F._sub };
       if (kind === 'fault') body.params.dayEnd = endOfToday().toISOString();
       if (!form.noWhen && F.when === 'later') {
         if (!F.at) { F._err = { at: 'There is no time left today to pick. Choose Right away.' }; ctx.rerender(); return; }
@@ -343,6 +346,7 @@ export function taskScreen(kind, query, tab, title) {
     try { r = await api(`/task/${kind}`, { body }); }
     catch (e) { F._busy = false; F._err = { _: e.message }; ctx.rerender(); window.scrollTo(0, 0); return; }
     F._busy = false;
+    delete F._sub;
     if (r.errors) {
       F._err = r.errors;
       if (rightsizing && Object.keys(r.errors).some((k) => k !== 'at' && k !== '_')) {

@@ -286,7 +286,7 @@ func (a *consoleAuth) protectConsole(next http.Handler, secureProxy ...bool) htt
 			var input struct {
 				Password string `json:"password"`
 			}
-			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&input); err != nil {
+			if err := oneJSON(http.MaxBytesReader(w, r.Body, 4096), &input); err != nil {
 				http.Error(w, "invalid request", http.StatusBadRequest)
 				return
 			}

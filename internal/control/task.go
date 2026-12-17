@@ -265,6 +265,54 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, co
 	return &RunResult{Outcome: out, Dest: out.Dest}, nil
 }
 
+// maxSubmissions is how many answers are kept for retries; maxSubmissionName
+// is the longest name a submission may have.
+const (
+	maxSubmissions    = 64
+	maxSubmissionName = 100
+)
+
+// TaskSubmit is TaskRun for a press of the button that the sender named.
+// The answer to a submission that made, scheduled or tried a change is
+// kept, and a later one of the same task with the same name gets that
+// answer again and changes nothing: a retry after a lost answer, or the
+// same request sent twice at once. An answer that changed nothing (values
+// to fix, a question to confirm) is not kept, so the next press goes
+// through. An empty name is a plain TaskRun. Kept answers do not survive a
+// restart.
+func (c *Controller) TaskSubmit(name, kind string, raw json.RawMessage, at *time.Time, confirmed bool, who Caller) (*RunResult, error) {
+	if name == "" {
+		return c.TaskRun(kind, raw, at, confirmed, who)
+	}
+	if len(name) > maxSubmissionName {
+		return nil, invalid("The submission name is too long. Use at most %d characters.", maxSubmissionName)
+	}
+	key := kind + "\x00" + name
+	// held over the whole change, so that the second of two at once waits
+	// for the first one's answer
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
+	for _, s := range c.submitted {
+		if s.key == key {
+			return s.result, nil
+		}
+	}
+	r, err := c.TaskRun(kind, raw, at, confirmed, who)
+	if err == nil && (r.Outcome != nil || r.Scheduled != nil || r.Failed) {
+		if len(c.submitted) >= maxSubmissions {
+			c.submitted = c.submitted[1:]
+		}
+		c.submitted = append(c.submitted, submission{key, r})
+	}
+	return r, err
+}
+
+// submission is the answer kept for one named press of a task's button.
+type submission struct {
+	key    string
+	result *RunResult
+}
+
 // fieldError is a value that only turned out to be wrong when the change
 // was tried (the current console password). It goes back to the form, under
 // its field; it is not a change that failed.

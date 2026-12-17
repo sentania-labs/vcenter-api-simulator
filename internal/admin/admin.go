@@ -103,11 +103,15 @@ func Handler(c *control.Controller, allowedHosts []string) http.Handler {
 			Params    json.RawMessage `json:"params"`
 			At        *time.Time      `json:"at"`
 			Confirmed bool            `json:"confirmed"`
+			// Submission names this press of the button. A retry that
+			// sends the same name gets the first answer again instead of
+			// making the change a second time. Optional.
+			Submission string `json:"submission"`
 		}
 		if err := decode(r, &req); err != nil {
 			return nil, err
 		}
-		return c.TaskRun(r.PathValue("kind"), req.Params, req.At, req.Confirmed, caller(r))
+		return c.TaskSubmit(req.Submission, r.PathValue("kind"), req.Params, req.At, req.Confirmed, caller(r))
 	})
 	send("POST", "/api/scheduled/{id}/now", func(r *http.Request) (any, error) {
 		id, _ := strconv.Atoi(r.PathValue("id"))
@@ -352,9 +356,21 @@ func decode(r *http.Request, v any) error {
 	if len(strings.TrimSpace(string(b))) == 0 {
 		return nil
 	}
-	dec := json.NewDecoder(strings.NewReader(string(b)))
-	if err := dec.Decode(v); err != nil {
+	if err := oneJSON(strings.NewReader(string(b)), v); err != nil {
 		return &control.Invalid{Msg: "The console sent something the simulator could not read. Reload the page and try again."}
+	}
+	return nil
+}
+
+// oneJSON reads a body that is one JSON value and nothing else: text after
+// the value is an error, not something to ignore.
+func oneJSON(r io.Reader, v any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("text after the JSON value")
 	}
 	return nil
 }
