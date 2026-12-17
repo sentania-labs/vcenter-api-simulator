@@ -4,8 +4,21 @@ chart=charts/vcenter-api-simulator
 scratch=$(mktemp -d "${TMPDIR:-${RUNNER_TEMP:-/tmp}}/vcsim-chart.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 helm template test "$chart" --set ingress.enabled=true --set hostname=example.test > "$scratch/default.yaml"
-for path in /sdk /vsanHealth /lookupservice /sso-adminserver /sts /ls /api /rest /stats /wcp; do
-  grep -Fq "path: $path" "$scratch/default.yaml"
+# Every discovery and service path a tool calls is under a default ingress
+# path. The Ingress matches by path element (pathType Prefix).
+grep -Fq 'pathType: Prefix' "$scratch/default.yaml"
+prefixes=$(sed -n 's/^ *- path: //p' "$scratch/default.yaml")
+for path in /sdk /vsanHealth /lookupservice/sdk /sso-adminserver/sdk/vsphere.local \
+  /sts/STSService/vsphere.local /ls/sdk /api/session /rest/com/vmware/cis/session \
+  /stats /wcp /pbm /sms/sdk; do
+  routed=""
+  for prefix in $prefixes; do
+    case "$path" in "$prefix" | "${prefix%/}"/*) routed=yes ;; esac
+  done
+  if [ -z "$routed" ]; then
+    echo "no default ingress path routes $path" >&2
+    exit 1
+  fi
 done
 helm template test "$chart" --set ingress.enabled=true --set hostname=example.test --set 'ingress.paths[0]=/custom' > "$scratch/override.yaml"
 grep -Fq 'path: /custom' "$scratch/override.yaml"

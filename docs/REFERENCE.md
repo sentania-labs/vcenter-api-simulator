@@ -382,8 +382,8 @@ license. Changing it does not rebuild the vCenter.
 
 Give the simulator the proxy's certificate with `-lookup-trust-cert` (the chart's
 `simulator.lookupTrustSecret`), and route `/lookupservice`, `/sso-adminserver`,
-`/sts`, `/ls`, `/api`, `/rest`, `/stats`, `/wcp` and `/vsanHealth` to it as well
-as `/sdk`. The chart routes these by default. The lookup
+`/sts`, `/ls`, `/api`, `/rest`, `/stats`, `/wcp`, `/pbm`, `/sms` and `/vsanHealth`
+to it as well as `/sdk`. The chart routes these by default. The lookup
 service tells a tool which certificate to trust at the sign-on addresses, and
 behind a proxy that is the proxy's, not the simulator's. The file is read again
 when it changes.
