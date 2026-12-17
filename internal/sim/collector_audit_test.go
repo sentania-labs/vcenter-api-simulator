@@ -4,8 +4,10 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/vmware/govmomi/session"
+	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/types"
@@ -296,4 +298,113 @@ func TestFullLastPageEndsTheSet(t *testing.T) {
 			}
 		})
 	}
+}
+
+// firstPage starts a retrieval of four VM names one object at a time and
+// returns its continuation token.
+func firstPage(t *testing.T, e *env, c *vim25.Client) string {
+	t.Helper()
+	var objects []types.ObjectSpec
+	for _, vm := range e.cl().VMs[:4] {
+		objects = append(objects, types.ObjectSpec{Obj: vm})
+	}
+	r, err := methods.RetrievePropertiesEx(context.Background(), c, &types.RetrievePropertiesEx{This: c.ServiceContent.PropertyCollector, SpecSet: []types.PropertyFilterSpec{vmNameSpec(objects...)}, Options: types.RetrieveOptions{MaxObjects: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Returnval == nil || len(r.Returnval.Objects) != 1 || r.Returnval.Token == "" {
+		t.Fatalf("first page: got %+v, want one object and a token", r.Returnval)
+	}
+	return r.Returnval.Token
+}
+
+func continueRetrieval(c *vim25.Client, token string) (*types.RetrieveResult, error) {
+	r, err := methods.ContinueRetrievePropertiesEx(context.Background(), c, &types.ContinueRetrievePropertiesEx{This: c.ServiceContent.PropertyCollector, Token: token})
+	if err != nil {
+		return nil, err
+	}
+	return &r.Returnval, nil
+}
+
+func wantNoPage(t *testing.T, label string, c *vim25.Client, token string) {
+	t.Helper()
+	r, err := continueRetrieval(c, token)
+	if !isFault[types.InvalidPropertyFault](err) {
+		t.Fatalf("%s: got %+v (err %v), want an InvalidPropertyFault fault", label, r, err)
+	}
+}
+
+// #89: a continuation token belongs to the session and collector that got
+// it. It ends when it is cancelled, when its session ends, when it has not
+// been used for the token lifetime, and when the collector holds too many.
+func TestRetrievalTokensAreScoped(t *testing.T) {
+	e := start(t, "audit-tokens")
+	ctx := context.Background()
+	pc := e.client.ServiceContent.PropertyCollector
+	other, _ := secondSession(t, e)
+
+	t.Run("cancel", func(t *testing.T) {
+		token := firstPage(t, e, e.client)
+		if _, err := methods.CancelRetrievePropertiesEx(ctx, e.client, &types.CancelRetrievePropertiesEx{This: pc, Token: token}); err != nil {
+			t.Fatalf("cancel: %v", err)
+		}
+		wantNoPage(t, "after cancel", e.client, token)
+		if _, err := methods.CancelRetrievePropertiesEx(ctx, e.client, &types.CancelRetrievePropertiesEx{This: pc, Token: token}); !isFault[types.InvalidPropertyFault](err) {
+			t.Fatalf("second cancel: err %v, want an InvalidPropertyFault fault", err)
+		}
+	})
+	t.Run("another session", func(t *testing.T) {
+		token := firstPage(t, e, e.client)
+		wantNoPage(t, "another session", other, token)
+		if _, err := methods.CancelRetrievePropertiesEx(ctx, other, &types.CancelRetrievePropertiesEx{This: pc, Token: token}); !isFault[types.InvalidPropertyFault](err) {
+			t.Fatalf("another session's cancel: err %v, want an InvalidPropertyFault fault", err)
+		}
+		// Its owner still follows it to the end, a new token on each page.
+		objects := 1
+		for token != "" {
+			r, err := continueRetrieval(e.client, token)
+			if err != nil {
+				t.Fatalf("the owner's continuation: %v", err)
+			}
+			objects += len(r.Objects)
+			token = r.Token
+		}
+		if objects != 4 {
+			t.Fatalf("the retrieval returned %d objects, want 4", objects)
+		}
+	})
+	t.Run("another collector", func(t *testing.T) {
+		token := firstPage(t, e, e.client)
+		created, err := methods.CreatePropertyCollector(ctx, e.client, &types.CreatePropertyCollector{This: pc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := methods.ContinueRetrievePropertiesEx(ctx, e.client, &types.ContinueRetrievePropertiesEx{This: created.Returnval, Token: token}); !isFault[types.InvalidPropertyFault](err) {
+			t.Fatalf("another collector: err %v, want an InvalidPropertyFault fault", err)
+		}
+	})
+	t.Run("too many", func(t *testing.T) {
+		oldest := firstPage(t, e, e.client)
+		var newest string
+		for i := 0; i < simulator.RetrieveTokenLimit; i++ {
+			newest = firstPage(t, e, e.client)
+		}
+		wantNoPage(t, "the oldest of too many", e.client, oldest)
+		if _, err := continueRetrieval(e.client, newest); err != nil {
+			t.Fatalf("the newest token: %v", err)
+		}
+	})
+	t.Run("lifetime", func(t *testing.T) {
+		t.Cleanup(simulator.SetRetrieveTokenLifetime(50 * time.Millisecond))
+		token := firstPage(t, e, e.client)
+		time.Sleep(150 * time.Millisecond)
+		wantNoPage(t, "after its lifetime", e.client, token)
+	})
+	t.Run("logout", func(t *testing.T) {
+		token := firstPage(t, e, e.client)
+		if err := session.NewManager(e.client).Logout(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantNoPage(t, "after its session logged out", other, token)
+	})
 }

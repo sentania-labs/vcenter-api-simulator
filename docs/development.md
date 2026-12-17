@@ -307,6 +307,16 @@ reapply each if upstream still needs it and run the tests it names:
   split only when objects remain, and a page that is full at a filter
   boundary does not carry the next filter with no objects. Tests:
   `TestFullLastPageEndsTheSet`, `TestVersions`.
+- **Continuation tokens belong to their collector**
+  (`simulator/property_collector.go`). The pages a paged retrieval left
+  behind were kept for the whole process by token alone, until someone
+  continued them: another session could continue a retrieval, and an
+  abandoned one was never released. Each `PropertyCollector` now keeps its
+  own pages (`storePage`, `takePage`), so they are scoped to the session and
+  collector and go with them. `CancelRetrievePropertiesEx` is implemented. A
+  collector keeps `RetrieveTokenLimit` (32) tokens, the oldest ending first,
+  and an unused token ends after ten minutes (`SetRetrieveTokenLifetime`
+  shortens that for a test). Test: `TestRetrievalTokensAreScoped`.
 
 View re-entry (a ListView filter still collects its whole view when the view
 changes) and XML copy reduction remain separate follow-ups.

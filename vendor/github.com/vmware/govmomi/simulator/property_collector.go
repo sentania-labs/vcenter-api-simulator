@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -39,6 +40,9 @@ type PropertyCollector struct {
 	cancels map[uint64]func()
 	waits   uint64
 	round   sync.Mutex
+	// Local change: the continuation pages of this collector's
+	// retrievals, by token; mu guards it.
+	pages map[string]retrievePropertiesExPage
 }
 
 func NewPropertyCollector(ref types.ManagedObjectReference) object.Reference {
@@ -657,11 +661,90 @@ func (pc *PropertyCollector) DestroyPropertyCollector(ctx *Context, c *types.Des
 	return body
 }
 
-var retrievePropertiesExBook sync.Map
+// Local change: the pages a retrieval left behind were kept in one book
+// for the whole process, by token alone and until someone continued them, so
+// any session could continue another's retrieval and an abandoned one was
+// never released. Each collector now keeps its own (a session has its own
+// collectors, so they go with it), CancelRetrievePropertiesEx releases one,
+// and a collector keeps at most RetrieveTokenLimit tokens, each for the
+// token lifetime after its last use.
+
+// RetrieveTokenLimit is the number of continuation tokens a collector keeps.
+// One more retrieval ends the oldest.
+const RetrieveTokenLimit = 32
+
+var retrieveTokenLifetime atomic.Int64
+
+func init() { retrieveTokenLifetime.Store(int64(10 * time.Minute)) }
+
+// SetRetrieveTokenLifetime changes how long an unused continuation token
+// lasts and returns a func that restores the earlier value.
+func SetRetrieveTokenLifetime(d time.Duration) func() {
+	old := retrieveTokenLifetime.Swap(int64(d))
+	return func() { retrieveTokenLifetime.Store(old) }
+}
 
 type retrievePropertiesExPage struct {
 	MaxObjects int32
 	Objects    []types.ObjectContent
+	stored     time.Time
+}
+
+// storePage keeps page and returns its token.
+func (pc *PropertyCollector) storePage(page retrievePropertiesExPage) string {
+	token := uuid.NewString()
+	page.stored = time.Now()
+
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	pc.expirePages(page.stored)
+	for len(pc.pages) >= RetrieveTokenLimit {
+		oldest := ""
+		for t, p := range pc.pages {
+			if oldest == "" || p.stored.Before(pc.pages[oldest].stored) {
+				oldest = t
+			}
+		}
+		delete(pc.pages, oldest)
+	}
+	if pc.pages == nil {
+		pc.pages = make(map[string]retrievePropertiesExPage)
+	}
+	pc.pages[token] = page
+	return token
+}
+
+// takePage returns and forgets the page of token.
+func (pc *PropertyCollector) takePage(token string) (retrievePropertiesExPage, bool) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	pc.expirePages(time.Now())
+	page, ok := pc.pages[token]
+	delete(pc.pages, token)
+	return page, ok
+}
+
+// expirePages forgets the pages older than the token lifetime. Call it
+// holding mu.
+func (pc *PropertyCollector) expirePages(now time.Time) {
+	lifetime := time.Duration(retrieveTokenLifetime.Load())
+	for token, page := range pc.pages {
+		if now.Sub(page.stored) > lifetime {
+			delete(pc.pages, token)
+		}
+	}
+}
+
+func (pc *PropertyCollector) CancelRetrievePropertiesEx(ctx *Context, r *types.CancelRetrievePropertiesEx) soap.HasFault {
+	body := &methods.CancelRetrievePropertiesExBody{}
+
+	if _, ok := pc.takePage(r.Token); !ok {
+		body.Fault_ = Fault("", &types.InvalidPropertyFault{Name: "token"})
+		return body
+	}
+
+	body.Res = &types.CancelRetrievePropertiesExResponse{}
+	return body
 }
 
 func (pc *PropertyCollector) ContinueRetrievePropertiesEx(ctx *Context, r *types.ContinueRetrievePropertiesEx) soap.HasFault {
@@ -672,13 +755,11 @@ func (pc *PropertyCollector) ContinueRetrievePropertiesEx(ctx *Context, r *types
 		return body
 	}
 
-	obj, ok := retrievePropertiesExBook.LoadAndDelete(r.Token)
+	page, ok := pc.takePage(r.Token)
 	if !ok {
 		body.Fault_ = Fault("", &types.InvalidPropertyFault{Name: "token"})
 		return body
 	}
-
-	page := obj.(retrievePropertiesExPage)
 
 	var (
 		objsToStore  []types.ObjectContent
@@ -694,13 +775,10 @@ func (pc *PropertyCollector) ContinueRetrievePropertiesEx(ctx *Context, r *types
 
 	if len(objsToStore) > 0 {
 		body.Res = &types.ContinueRetrievePropertiesExResponse{}
-		body.Res.Returnval.Token = uuid.NewString()
-		retrievePropertiesExBook.Store(
-			body.Res.Returnval.Token,
-			retrievePropertiesExPage{
-				MaxObjects: page.MaxObjects,
-				Objects:    objsToStore,
-			})
+		body.Res.Returnval.Token = pc.storePage(retrievePropertiesExPage{
+			MaxObjects: page.MaxObjects,
+			Objects:    objsToStore,
+		})
 	}
 
 	if len(objsToReturn) > 0 {
@@ -741,8 +819,7 @@ func (pc *PropertyCollector) RetrievePropertiesEx(ctx *Context, r *types.Retriev
 		}
 
 		if len(objsToStore) > 0 {
-			res.Token = uuid.NewString()
-			retrievePropertiesExBook.Store(res.Token, retrievePropertiesExPage{
+			res.Token = pc.storePage(retrievePropertiesExPage{
 				MaxObjects: r.Options.MaxObjects,
 				Objects:    objsToStore,
 			})
