@@ -72,6 +72,10 @@ type Plan struct {
 	text  string // the change in a few words, for the scheduled bar and the history
 	dest  string // the screen to land on
 	apply func() (*Outcome, error)
+	// gone is the ids of the inventory the change removes, when the task
+	// can say which (a configuration document). A scheduled change may
+	// remove no more than this when its time comes.
+	gone []string
 }
 
 func (p *Plan) bad(field, format string, a ...any) {
@@ -238,7 +242,7 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, co
 			return &RunResult{Confirm: &box}, nil
 		}
 		c.seq++
-		s := &Scheduled{ID: c.seq, At: at.UTC(), Text: p.text, kind: kind, params: raw, who: who}
+		s := &Scheduled{ID: c.seq, At: at.UTC(), Text: p.text, kind: kind, params: raw, who: who, asked: p.Confirm != nil, agreed: p.gone}
 		s.timer = time.AfterFunc(at.Sub(now), func() { c.fire(s.ID) })
 		c.sched = append(c.sched, s)
 		sort.SliceStable(c.sched, func(i, j int) bool { return c.sched[i].At.Before(c.sched[j].At) })
@@ -363,6 +367,31 @@ type Scheduled struct {
 	params json.RawMessage
 	who    Caller
 	timer  *time.Timer
+	// asked: the change removes things and got its yes when it was
+	// scheduled. agreed is what it was then going to remove (Plan.gone).
+	asked  bool
+	agreed []string
+}
+
+// unreviewed says why a scheduled change, planned again now, is no longer
+// the one that was looked at when it was scheduled: it would remove things
+// and was never asked about, or it would remove more than was agreed to.
+// Empty when it is still that change.
+func (s *Scheduled) unreviewed(p *Plan) string {
+	const again = "Open it again, check what it would remove, and apply it"
+	if p.Confirm != nil && !s.asked {
+		return "Since this was scheduled the configuration has changed, and it would now remove inventory, which it did not when it was scheduled. " + again
+	}
+	agreed := map[string]bool{}
+	for _, id := range s.agreed {
+		agreed[id] = true
+	}
+	for _, id := range p.gone {
+		if !agreed[id] {
+			return "Since this was scheduled the configuration has changed, and it would now remove more inventory than was agreed to then. " + again
+		}
+	}
+	return ""
 }
 
 // ScheduledView is a scheduled change as the console shows it.
@@ -414,6 +443,11 @@ func (c *Controller) runScheduled(s *Scheduled) (*Outcome, error) {
 	if err == nil && p.apply == nil {
 		err = invalid("By the time it was due there was nothing left to change")
 	}
+	if err == nil {
+		if why := s.unreviewed(p); why != "" {
+			err = invalid("%s", why)
+		}
+	}
 	if err != nil {
 		c.fail(s.Text, err, s.kind, s.params, taskRoute(s.kind, s.params))
 		return nil, err
@@ -423,7 +457,8 @@ func (c *Controller) runScheduled(s *Scheduled) (*Outcome, error) {
 }
 
 // ScheduledNow makes a scheduled change at once. One that needed a yes got
-// it when it was scheduled, so it is not asked for again.
+// it when it was scheduled, so it is not asked for again, unless it would
+// now remove what it would not have removed then (see unreviewed).
 func (c *Controller) ScheduledNow(id int) (*RunResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

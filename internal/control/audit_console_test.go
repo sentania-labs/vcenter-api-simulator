@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A condition's id is what its button turns off, so a document may not give
@@ -49,5 +50,74 @@ func TestConfigRefusesConditionIDsNoButtonCanTurnOff(t *testing.T) {
 		if _, err := c.ConditionOff(cond.ID); err != nil {
 			t.Fatalf("id %d cannot be turned off: %v", cond.ID, err)
 		}
+	}
+}
+
+// A scheduled document was looked at when it was scheduled. If, by the time
+// it is due, it would remove inventory that it did not remove then, it
+// stops and says so instead of removing it unasked: by the timer and by
+// "Do it now" alike.
+func TestScheduledConfigStopsWhenItWouldRemoveMore(t *testing.T) {
+	for _, how := range []string{"now", "timer"} {
+		t.Run(how, func(t *testing.T) {
+			ck := &clock{t: time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)}
+			c := newCtlAt(t, small(t), "", "t", ck.now)
+			doc, base := configForm(t, c)
+			edited := doc + "domain: lab.example.com\n"
+			if p := configPlan(t, c, edited); p.Extra["danger"] != 0 || !strings.Contains(sumText(p), "DNS domain") {
+				t.Fatalf("not a harmless domain edit: %s%s", sumText(p), problemText(p))
+			}
+			raw := params(t, map[string]any{"yaml": edited, "base": base})
+			at := ck.now().Add(10 * time.Minute)
+			// it removes nothing, so it is scheduled without a yes
+			r, err := c.TaskRun("config", raw, &at, false, Caller{})
+			if err != nil || r.Scheduled == nil {
+				t.Fatalf("not scheduled: %+v %v", r, err)
+			}
+			must(t, c, "add-cluster", nil, map[string]any{"count": 1, "hosts": 3, "vms": 1})
+			clusters := len(c.Clusters().Rows)
+			if how == "now" {
+				r, err = c.ScheduledNow(r.Scheduled.ID)
+				if err != nil || r.Outcome != nil || !r.Failed {
+					t.Fatalf("made without a review: %+v %v", r, err)
+				}
+			} else {
+				ck.add(11 * time.Minute)
+				c.fire(r.Scheduled.ID)
+			}
+			if got := len(c.Clusters().Rows); got != clusters {
+				t.Fatalf("%d clusters became %d\n%s", clusters, got, history(c))
+			}
+			if c.applied().sc.DNSDomain() == "lab.example.com" || len(c.Home().Scheduled) != 0 {
+				t.Fatalf("half done or still waiting\n%s", history(c))
+			}
+			f := c.Home().Failure
+			if f == nil || !strings.Contains(f.Why, "remove") || f.Route != "/config" {
+				t.Fatalf("no failure that says why: %+v", f)
+			}
+		})
+	}
+}
+
+// What was agreed to when a document was scheduled is what it may remove:
+// one that was confirmed for one datastore does not take a cluster with it.
+func TestScheduledConfigRemovesOnlyWhatWasAgreed(t *testing.T) {
+	ck := &clock{t: time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)}
+	c := newCtlAt(t, small(t), "", "t", ck.now)
+	must(t, c, "add-nfs", nil, map[string]any{"name": "nfs-a", "server": "192.0.2.5", "path": "/exports/a", "cluster": "all"})
+	doc, base := configForm(t, c)
+	raw := params(t, map[string]any{"yaml": cut(doc, "    nfs:"), "base": base})
+	at := ck.now().Add(30 * time.Minute)
+	r, err := c.TaskRun("config", raw, &at, true, Caller{})
+	if err != nil || r.Scheduled == nil {
+		t.Fatalf("not scheduled: %+v %v", r, err)
+	}
+	must(t, c, "add-cluster", nil, map[string]any{"count": 1, "hosts": 3, "vms": 1})
+	clusters := len(c.Clusters().Rows)
+	if r, err = c.ScheduledNow(r.Scheduled.ID); err != nil || !r.Failed {
+		t.Fatalf("made without a review: %+v %v", r, err)
+	}
+	if _, ok := allIDs(c)["nfs/nfs-a"]; !ok || len(c.Clusters().Rows) != clusters {
+		t.Fatalf("something was removed\n%s", history(c))
 	}
 }
