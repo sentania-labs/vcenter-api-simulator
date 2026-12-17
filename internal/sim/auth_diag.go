@@ -45,10 +45,10 @@ func (h *handler) logStorageRefusal(path, op string, body []byte) {
 	hdr := readStorageHeader(body)
 	line := storageRefusal{
 		Event: "storage-auth-refused", Time: time.Now().UTC(), Path: path, Operation: op,
-		ValueLength: len(hdr.value), HeaderElements: []string{}, SessionElementNamespace: hdr.sessionNS,
+		ValueLength: len(hdr.Value), HeaderElements: []string{}, SessionElementNamespace: hdr.SessionNS,
 	}
-	line.ValueQuoted = len(hdr.value) >= 2 && strings.HasPrefix(hdr.value, `"`) && strings.HasSuffix(hdr.value, `"`)
-	for _, name := range hdr.elements {
+	line.ValueQuoted = len(hdr.Value) >= 2 && strings.HasPrefix(hdr.Value, `"`) && strings.HasSuffix(hdr.Value, `"`)
+	for _, name := range hdr.Elements {
 		if len(line.HeaderElements) == maxDiagElements {
 			break
 		}
@@ -58,14 +58,14 @@ func (h *handler) logStorageRefusal(path, op string, body []byte) {
 		line.HeaderElements = append(line.HeaderElements, name)
 	}
 	switch {
-	case !hdr.hasHeader:
+	case !hdr.HasHeader:
 		line.Reason = "no-header"
-	case !hdr.hasSession:
+	case !hdr.HasSession:
 		line.Reason = "no-session-element"
-	case hdr.key == "":
+	case hdr.Key == "":
 		line.Reason = "empty-value"
 	default:
-		line.Reason = h.sessionState(hdr.key)
+		line.Reason = h.sessionState(hdr.Key)
 		if line.Reason == "" {
 			// the session was live a moment ago and is gone now
 			line.Reason = "unknown-session"

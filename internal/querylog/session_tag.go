@@ -6,9 +6,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/xml"
 	"net/http"
 	"strings"
+
+	"github.com/vmware/govmomi/vim25/xml"
 )
 
 // A session tag names a session in the logs without giving its id away: the
@@ -78,39 +79,17 @@ func createdSession(answer http.Header) string {
 	return ""
 }
 
-// sessionIDs are the sessionId elements of a SOAP body, at most
-// maxTerminatedTags, trimmed.
+// sessionIDs are the sessionId parameters of the TerminateSession
+// operation in the SOAP Body, at most maxTerminatedTags, as the decoder
+// reads them: untrimmed, and none from the Header or nested deeper.
 func sessionIDs(body []byte) []string {
 	var ids []string
 	d := xml.NewDecoder(bytes.NewReader(body))
+	var path []string
 	for len(ids) < maxTerminatedTags {
 		tok, err := d.Token()
 		if err != nil {
 			break
-		}
-		if t, ok := tok.(xml.StartElement); ok && t.Name.Local == "sessionId" {
-			var v struct {
-				Value string `xml:",chardata"`
-			}
-			if d.DecodeElement(&v, &t) != nil {
-				break
-			}
-			ids = append(ids, strings.TrimSpace(v.Value))
-		}
-	}
-	return ids
-}
-
-// headerSession is the session id in the vcSessionCookie element of a SOAP
-// Header, read as the storage services read it: a direct child of the
-// Header in any namespace, trimmed, with one pair of double quotes taken off.
-func headerSession(body []byte) string {
-	d := xml.NewDecoder(bytes.NewReader(body))
-	var path []string
-	for {
-		tok, err := d.Token()
-		if err != nil {
-			return ""
 		}
 		switch t := tok.(type) {
 		case xml.EndElement:
@@ -118,23 +97,21 @@ func headerSession(body []byte) string {
 				path = path[:len(path)-1]
 			}
 		case xml.StartElement:
-			if len(path) == 2 && path[0] == "Envelope" && path[1] == "Header" && t.Name.Local == "vcSessionCookie" {
+			if len(path) == 3 && path[0] == "Envelope" && path[1] == "Body" && path[2] == "TerminateSession" && t.Name.Local == "sessionId" {
 				var v struct {
 					Value string `xml:",chardata"`
 				}
 				if d.DecodeElement(&v, &t) != nil {
-					return ""
+					return ids
 				}
-				id := strings.TrimSpace(v.Value)
-				if n := len(id); n >= 2 && id[0] == '"' && id[n-1] == '"' {
-					id = id[1 : n-1]
-				}
-				return id
-			}
-			if len(path) == 1 && t.Name.Local == "Body" {
-				return ""
+				ids = append(ids, v.Value)
+				continue
 			}
 			path = append(path, t.Name.Local)
 		}
 	}
+	return ids
 }
+
+// headerSession is the session id a storage service acts on.
+func headerSession(body []byte) string { return ReadStorageHeader(body).Key }

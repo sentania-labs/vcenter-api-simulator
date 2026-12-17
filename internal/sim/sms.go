@@ -1,7 +1,6 @@
 package sim
 
 import (
-	"bytes"
 	"net/http"
 	"strings"
 	"time"
@@ -95,78 +94,11 @@ func smsNotAuthenticated() *smsFault {
 	}
 }
 
-// storageHeader is what the SOAP header of a storage call holds: whether
-// there is one, the names of its child elements, and the text of the
-// vcSessionCookie element.
-type storageHeader struct {
-	hasHeader  bool
-	elements   []string
-	hasSession bool
-	sessionNS  string // of the first element named vcSessionCookie: "vim25", "other" or "none"
-	value      string // the text of the session element, as sent, trimmed
-	key        string // value with one pair of double quotes taken off
-}
+// storageSessionKey reads the session id the storage services act on; see
+// querylog.ReadStorageHeader, which the query log's session tag shares.
+func storageSessionKey(body []byte) string { return querylog.ReadStorageHeader(body).Key }
 
-// storageSessionKey reads the session id from the vcSessionCookie element, which
-// counts only as a direct child of the SOAP Header, in any namespace or none.
-//
-// A client may copy the id as the vmware_soap_session cookie carries it, in
-// double quotes; one surrounding pair of them is not part of the id, and
-// neither is white space around the element's text.
-func storageSessionKey(body []byte) string { return readStorageHeader(body).key }
-
-func readStorageHeader(body []byte) storageHeader {
-	const envNS = "http://schemas.xmlsoap.org/soap/envelope/"
-	h := storageHeader{sessionNS: "none"}
-	first := false // inside the first envelope-level Header; a second one is ignored
-	d := xml.NewDecoder(bytes.NewReader(body))
-	var path []string
-	for {
-		tok, err := d.Token()
-		if err != nil {
-			return h
-		}
-		switch t := tok.(type) {
-		case xml.EndElement:
-			path = path[:len(path)-1]
-		case xml.StartElement:
-			if first && len(path) == 2 && path[0] == "Envelope" && path[1] == "Header" {
-				h.elements = append(h.elements, t.Name.Local)
-				if h.sessionNS == "none" && t.Name.Local == "vcSessionCookie" {
-					h.sessionNS = "other"
-					if t.Name.Space == "urn:vim25" {
-						h.sessionNS = "vim25"
-					}
-				}
-				if !h.hasSession && t.Name.Local == "vcSessionCookie" {
-					var v struct {
-						Value string `xml:",chardata"`
-					}
-					if d.DecodeElement(&v, &t) != nil {
-						return h
-					}
-					h.hasSession, h.value = true, strings.TrimSpace(v.Value)
-					h.key = h.value
-					if n := len(h.key); n >= 2 && h.key[0] == '"' && h.key[n-1] == '"' {
-						h.key = h.key[1 : n-1]
-					}
-					continue
-				}
-			}
-			if len(path) < 2 && t.Name.Space != envNS {
-				return h
-			}
-			if len(path) == 1 && t.Name.Local == "Body" {
-				return h
-			}
-			if len(path) == 1 && t.Name.Local == "Header" {
-				first = !h.hasHeader
-				h.hasHeader = true
-			}
-			path = append(path, t.Name.Local)
-		}
-	}
-}
+func readStorageHeader(body []byte) querylog.StorageHeader { return querylog.ReadStorageHeader(body) }
 
 // sessionState says why key is not a live session: "unknown-session" for a
 // key no session has, "not-signed-in" for an entry of the session list that

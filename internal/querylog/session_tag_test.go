@@ -120,7 +120,7 @@ func TestSessionTagOfLogout(t *testing.T) {
 func TestTerminatedTags(t *testing.T) {
 	inner := "<sessionId>" + tagTarget1 + "</sessionId><sessionId> " + tagTarget2 + " </sessionId><sessionId></sessionId>"
 	got, line := logged(t, nothing, sdkRequest("TerminateSession", inner, tagCaller))
-	want := []any{sessionTag(tagTarget1), sessionTag(tagTarget2), ""}
+	want := []any{sessionTag(tagTarget1), sessionTag(" " + tagTarget2 + " "), ""}
 	if fmt.Sprint(got["terminatedTags"]) != fmt.Sprint(want) || got["sessionTag"] != sessionTag(tagCaller) {
 		t.Fatalf("terminatedTags %v sessionTag %v, want %v and the caller's", got["terminatedTags"], got["sessionTag"], want)
 	}
@@ -160,6 +160,53 @@ func TestSessionTagOfStorageHeader(t *testing.T) {
 		if v, ok := got["sessionTag"]; !ok || v != "" {
 			t.Fatalf("%s without vcSessionCookie: sessionTag %v (present %v), want empty", path, v, ok)
 		}
+	}
+}
+
+// The storage tag follows the storage session check: only the first
+// envelope-level Header counts, and only in the SOAP envelope namespace.
+func TestSessionTagOfStorageHeaderFollowsTheCheck(t *testing.T) {
+	second := `<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header></soapenv:Header><soapenv:Header><vcSessionCookie>` + tagCaller + `</vcSessionCookie></soapenv:Header><soapenv:Body><PbmQueryProfile xmlns="urn:pbm"/></soapenv:Body></soapenv:Envelope>`
+	otherNS := `<e:Envelope xmlns:e="urn:not-soap"><e:Header><vcSessionCookie>` + tagCaller + `</vcSessionCookie></e:Header><e:Body><PbmQueryProfile xmlns="urn:pbm"/></e:Body></e:Envelope>`
+	for _, path := range []string{"/pbm", "/sms/sdk"} {
+		for name, body := range map[string]string{"second Header": second, "other envelope namespace": otherNS} {
+			got, line := logged(t, nothing, httptest.NewRequest("POST", path, strings.NewReader(body)))
+			if got["sessionTag"] != "" {
+				t.Fatalf("%s %s: sessionTag %v, want empty as the session check sees no session", path, name, got["sessionTag"])
+			}
+			noLeak(t, line, tagCaller)
+		}
+	}
+}
+
+// terminatedTags are the TerminateSession operation's own sessionId
+// parameters, as the decoder reads them.
+func TestTerminatedTagsOnlyTheOperationsParameters(t *testing.T) {
+	terminate := func(header, inner string) *http.Request {
+		body := `<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header>` + header + `</soapenv:Header><soapenv:Body><TerminateSession xmlns="urn:vim25"><_this type="SessionManager">SessionManager</_this>` + inner + `</TerminateSession></soapenv:Body></soapenv:Envelope>`
+		r := httptest.NewRequest("POST", "/sdk", strings.NewReader(body))
+		r.Header.Set("Cookie", "vmware_soap_session="+tagCaller)
+		return r
+	}
+	actual := "<sessionId>" + tagTarget1 + "</sessionId>"
+	var decoys strings.Builder
+	for i := range 16 {
+		fmt.Fprintf(&decoys, "<sessionId>5a1d0c0e-made-up0-decoy0-%012d</sessionId>", i)
+	}
+	for name, req := range map[string]*http.Request{
+		"header decoy":   terminate("<sessionId>"+tagTarget2+"</sessionId>", actual),
+		"sixteen decoys": terminate(decoys.String(), actual),
+		"nested decoy":   terminate("", "<extra><sessionId>"+tagTarget2+"</sessionId></extra>"+actual),
+	} {
+		got, line := logged(t, nothing, req)
+		if fmt.Sprint(got["terminatedTags"]) != fmt.Sprint([]any{sessionTag(tagTarget1)}) {
+			t.Fatalf("%s: terminatedTags %v, want only the target's", name, got["terminatedTags"])
+		}
+		noLeak(t, line, tagTarget1, tagTarget2)
+	}
+	got, _ := logged(t, nothing, terminate("", "<sessionId> "+tagTarget1+" </sessionId>"))
+	if fmt.Sprint(got["terminatedTags"]) != fmt.Sprint([]any{sessionTag(" " + tagTarget1 + " ")}) {
+		t.Fatalf("padded id tagged %v, want the tag of the id as sent", got["terminatedTags"])
 	}
 }
 
