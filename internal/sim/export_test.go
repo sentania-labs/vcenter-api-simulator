@@ -7,8 +7,27 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25/types"
 )
+
+// SetResyncHook runs f in an empty-version wait before it restarts the
+// collector, and returns a func that removes it.
+func SetResyncHook(f func()) func() {
+	resyncHook.Store(&f)
+	return func() { resyncHook.Store(nil) }
+}
+
+// AbandonedRetrieval starts a retrieval of spec, one object a page, on the
+// default collector of a session of its own and never continues it. The
+// func it returns counts the continuation tokens that collector holds.
+func AbandonedRetrieval(s *Simulator, spec types.PropertyFilterSpec) func() int {
+	reg := s.model.Service.Context.Map
+	ctx := &simulator.Context{Map: reg, Session: &simulator.Session{Registry: simulator.NewRegistry(), Map: reg}}
+	pc := ctx.Session.Get(reg.Get(types.ManagedObjectReference{Type: "ServiceInstance", Value: "ServiceInstance"}).(*simulator.ServiceInstance).Content.PropertyCollector).(*propertyCollector)
+	pc.RetrievePropertiesEx(ctx, &types.RetrievePropertiesEx{This: pc.Self, SpecSet: []types.PropertyFilterSpec{spec}, Options: types.RetrieveOptions{MaxObjects: 1}})
+	return pc.RetrieveTokens
+}
 
 // SetEmptyWaitCap shortens the cap on parked empty-version waits for a test
 // and returns a func that restores it.
@@ -75,4 +94,13 @@ func HandlerType(s *Simulator, ref types.ManagedObjectReference) string {
 		}
 	}
 	return ""
+}
+
+// HandlerCount is the number of update listeners in vcsim's registry.
+func HandlerCount(s *Simulator) int {
+	reg := reflect.ValueOf(s.model.Service.Context.Map).Elem()
+	lock := (*sync.Mutex)(unsafe.Pointer(reg.FieldByName("m").UnsafeAddr()))
+	lock.Lock()
+	defer lock.Unlock()
+	return reg.FieldByName("handlers").Len()
 }
