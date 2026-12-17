@@ -318,10 +318,20 @@ func caller(r *http.Request) control.Caller {
 
 // ProtectedHandler requires a console session and keeps host and origin checks
 // on the authentication routes as well as the rest of the console.
-func ProtectedHandler(c *control.Controller, hosts []string, dir, seed string, secureCookie bool) (http.Handler, error) {
+//
+// exposed says the console listens beyond loopback. An exposed console that
+// nobody has claimed, and whose password the deployment does not supply,
+// would belong to the first client to reach it, so it asks for a claim code
+// that is printed to the log (see requireClaimCode).
+func ProtectedHandler(c *control.Controller, hosts []string, dir, seed string, secureCookie, exposed bool) (http.Handler, error) {
 	a, err := newConsoleAuth(dir, seed)
 	if err != nil {
 		return nil, err
+	}
+	if exposed {
+		if err := a.requireClaimCode(); err != nil {
+			return nil, err
+		}
 	}
 	c.ConsolePassword = func(current, next, session string) error {
 		switch err := a.change(current, next, session); {

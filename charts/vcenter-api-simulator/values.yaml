@@ -86,6 +86,9 @@ admin:
   # Existing Secret containing the console password under key password. The
   # password it holds wins: a changed value replaces the stored console
   # password at the next start and ends console sessions.
+  # Without it, an exposed console (exposeToPodNetwork or
+  # service.enabled) asks its first visitor for the claim code printed in the
+  # pod's log, so set this when exposing the console.
   existingSecret: ""
   service:
     enabled: false

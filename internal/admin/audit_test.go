@@ -1,14 +1,20 @@
 package admin
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sentania/vcenter-api-simulator/internal/control"
 )
 
 // A request body is one JSON value and nothing after it: text after the
@@ -186,5 +192,108 @@ func TestClaimOfAClaimedConsoleDoesNoHashing(t *testing.T) {
 	}
 	if len(a.failures) != 0 {
 		t.Fatal("a refused claim was counted as a wrong password")
+	}
+}
+
+// logged runs f and returns what it wrote to the log.
+func logged(t *testing.T, f func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	f()
+	return buf.String()
+}
+
+var claimCodeLine = regexp.MustCompile(`claim code: (\S+)`)
+
+// A console that can be reached from other machines and has no password
+// yet does not belong to whoever gets there first: claiming it takes the
+// code the simulator printed to its log.
+func TestExposedUnclaimedConsoleNeedsItsClaimCode(t *testing.T) {
+	dir := t.TempDir()
+	ctl, err := control.New(control.Options{Scenario: withUser(t), DataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctl.Close()
+	serve := func(seed string, exposed bool) (*client, string) {
+		var srv *httptest.Server
+		out := logged(t, func() {
+			h, err := ProtectedHandler(ctl, nil, dir, seed, false, exposed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv = httptest.NewServer(h)
+		})
+		t.Cleanup(srv.Close)
+		return &client{t: t, srv: srv}, out
+	}
+	password := testPassword()
+	claim := func(cl *client, code string) int {
+		b, _ := json.Marshal(map[string]string{"password": password, "code": code})
+		status, _ := cl.call("POST", "/api/auth/claim", string(b))
+		return status
+	}
+
+	cl, out := serve("", true)
+	m := claimCodeLine.FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no claim code in the log: %q", out)
+	}
+	code := m[1]
+	if _, body := cl.call("GET", "/api/auth/status", ""); !strings.Contains(body, `"claimCode":true`) || strings.Contains(body, code) {
+		t.Fatalf("status: %s", body)
+	}
+	for _, wrong := range []string{"", "AAAA-AAAA-AAAA-AAAA", code[:len(code)-1]} {
+		if status := claim(cl, wrong); status != http.StatusForbidden {
+			t.Fatalf("claimed with the code %q: %d", wrong, status)
+		}
+	}
+	if _, body := cl.call("GET", "/api/auth/status", ""); !strings.Contains(body, `"claimed":false`) {
+		t.Fatalf("claimed without the code: %s", body)
+	}
+	// typed as people type: lower case, a space at the end
+	if status := claim(cl, strings.ToLower(code)+" "); status != http.StatusNoContent {
+		t.Fatalf("the right code: %d", status)
+	}
+	if status, _ := cl.call("GET", "/api/home", ""); status != 200 {
+		t.Fatalf("not signed in after the claim: %d", status)
+	}
+
+	// once claimed there is nothing to claim, so no code
+	cl, out = serve("", true)
+	if _, body := cl.call("GET", "/api/auth/status", ""); claimCodeLine.MatchString(out) || !strings.Contains(body, `"claimCode":false`) {
+		t.Fatalf("a claimed console printed a code: %q %s", out, body)
+	}
+}
+
+// No code is asked for when the deployment supplies the password, or when
+// the console listens on this host only.
+func TestClaimCodeOnlyWhenItIsNeeded(t *testing.T) {
+	for _, tc := range []struct {
+		name, seed string
+		exposed    bool
+	}{{"deployment password", testPassword(), true}, {"loopback", "", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			a, err := newConsoleAuth(dir, tc.seed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := logged(t, func() {
+				if tc.exposed {
+					err = a.requireClaimCode()
+				}
+			})
+			if err != nil || a.claimCode != "" || claimCodeLine.MatchString(out) {
+				t.Fatalf("a code where none is needed: %q %v", out, err)
+			}
+			if tc.seed == "" {
+				if code := authAt(t, a)("192.0.2.7", "/api/auth/claim", testPassword()); code != http.StatusNoContent {
+					t.Fatalf("claim on loopback: %d", code)
+				}
+			}
+		})
 	}
 }

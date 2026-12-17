@@ -2,6 +2,8 @@ package admin
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -54,6 +56,9 @@ type consoleAuth struct {
 	sessions     map[string]consoleSession
 	managed      bool
 	volatileHash []byte
+	// claimCode, when set, must be given to claim the console. It is set
+	// before the console serves and never changed.
+	claimCode string
 	// failures is when each sender last sent wrong passwords, by address
 	// (behind a proxy every client shares the proxy's).
 	failures map[string][]time.Time
@@ -87,6 +92,31 @@ func newConsoleAuth(dir, seed string) (*consoleAuth, error) {
 		}
 	}
 	return a, nil
+}
+
+// requireClaimCode makes claiming need a code, when there is still a claim
+// to make: the deployment supplied no password and nobody has chosen one.
+// The code is printed to the log, which only whoever runs the simulator can
+// read, and is made anew at each start until the console is claimed.
+func (a *consoleAuth) requireClaimCode() error {
+	if claimed, err := a.claimed(); err != nil || claimed || a.managed {
+		return err
+	}
+	var raw [10]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return err
+	}
+	code := base32.StdEncoding.EncodeToString(raw[:]) // 16 letters and digits
+	a.claimCode = code
+	log.Printf("console: nobody has chosen the console password yet, and the console can be reached from other machines. Its Welcome page asks for this claim code: %s-%s-%s-%s", code[:4], code[4:8], code[8:12], code[12:])
+	return nil
+}
+
+// rightClaimCode reports whether typed is the claim code, however it was
+// typed: in either case, with or without the hyphens.
+func (a *consoleAuth) rightClaimCode(typed string) bool {
+	typed = strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(typed))
+	return subtle.ConstantTimeCompare([]byte(typed), []byte(a.claimCode)) == 1
 }
 
 func (a *consoleAuth) replace(password string) error {
@@ -320,12 +350,14 @@ func (a *consoleAuth) protectConsole(next http.Handler, secureProxy ...bool) htt
 			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]bool{"claimed": claimed, "authenticated": authenticated, "managed": a.managed,
+				"claimCode":     !claimed && a.claimCode != "",
 				"accountNeeded": a.accountNeeded != nil && a.accountNeeded()})
 			return
 		}
 		if (path == "/api/auth/claim" || path == "/api/auth/login") && r.Method == http.MethodPost {
 			var input struct {
 				Password string `json:"password"`
+				Code     string `json:"code"`
 			}
 			if err := oneJSON(http.MaxBytesReader(w, r.Body, 4096), &input); err != nil {
 				http.Error(w, "invalid request", http.StatusBadRequest)
@@ -339,6 +371,9 @@ func (a *consoleAuth) protectConsole(next http.Handler, secureProxy ...bool) htt
 					err = statErr
 				} else if claimed {
 					err = errClaimed
+				} else if a.claimCode != "" && !a.rightClaimCode(input.Code) {
+					http.Error(w, "claim code required", http.StatusForbidden)
+					return
 				} else if len([]rune(input.Password)) >= minPassword {
 					err = a.claim(input.Password)
 				}

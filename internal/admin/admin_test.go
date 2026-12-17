@@ -335,7 +335,7 @@ func protectedConsole(t *testing.T, sc *scenario.Scenario, seed string) (*client
 		t.Fatal(err)
 	}
 	c.Capture = capture
-	protected, err := ProtectedHandler(c, nil, dir, seed, false)
+	protected, err := ProtectedHandler(c, nil, dir, seed, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,7 +501,7 @@ func TestConsoleClaimRoutesAndRestart(t *testing.T) {
 	}
 	defer ctl.Close()
 	makeServer := func() *httptest.Server {
-		handler, err := ProtectedHandler(ctl, nil, dir, "", false)
+		handler, err := ProtectedHandler(ctl, nil, dir, "", false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
