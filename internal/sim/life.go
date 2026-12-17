@@ -760,6 +760,30 @@ func refNumber(ref types.ManagedObjectReference) int64 {
 	return n
 }
 
+// createdFrom is where the counter stood when the creation of vm began:
+// just before its task, the first reference a creation takes. The VM's own
+// is the last, so the two bound the interval a rebuild has to make the VM
+// in for it to get the same reference again.
+func (l *Life) createdFrom(ctx *simulator.Context, folder *simulator.Folder, vm types.ManagedObjectReference) (int64, bool) {
+	var recent []types.ManagedObjectReference
+	ctx.WithLock(folder, func() { recent = append(recent, folder.RecentTask...) })
+	for i := len(recent) - 1; i >= 0; i-- {
+		t, ok := l.reg.Get(recent[i]).(*simulator.Task)
+		if !ok {
+			continue
+		}
+		var made bool
+		ctx.WithLock(t, func() {
+			r, isRef := t.Info.Result.(types.ManagedObjectReference)
+			made = isRef && r == vm
+		})
+		if start := refNumber(t.Self) - 1; made && start >= 0 && start < refNumber(vm) {
+			return start, true
+		}
+	}
+	return 0, false
+}
+
 // AddVM implements life.World: a new VM with the next number the cluster
 // has never used, on the host with the fewest VMs. It is made the way the
 // inventory builder makes one, so a rebuild makes the same VM again, and
@@ -810,6 +834,9 @@ func (l *Life) AddVM(cluster string, pick uint64) (string, string, error) {
 		if l.s.vmRefSpan > 0 {
 			start := refNumber(ref) - l.s.vmRefOffset
 			l.s.registry.SetMorefRange(vm.Serial, registry.MorefRange{Start: start, End: start + l.s.vmRefSpan})
+		} else if start, ok := l.createdFrom(ctx, folder, ref); ok {
+			// no VM was built to read the interval from: this is the first
+			l.s.registry.SetMorefRange(vm.Serial, registry.MorefRange{Start: start, End: refNumber(ref)})
 		}
 		if vm.Role == scenario.RoleOldSnapshot {
 			obj := l.reg.Get(ref).(*simulator.VirtualMachine)
