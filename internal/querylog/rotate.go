@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Defaults for the full query log. They fit well inside the chart's default
@@ -98,6 +99,9 @@ type rotator struct {
 	state []rot
 	total int64
 	gen   int64
+	// emptied counts the times the active file was cut back to nothing. A
+	// download that is still reading the file sees the count move and stops.
+	emptied int64
 }
 
 func newRotator(path string, lim Limits) *rotator {
@@ -253,7 +257,7 @@ func (r *rotator) compress(active string) error {
 		os.Remove(name)
 		return err
 	}
-	if err = os.Truncate(active, 0); err != nil {
+	if err = r.empty(); err != nil {
 		return err
 	}
 	r.gen++
@@ -268,35 +272,104 @@ func removeFile(name string) error {
 	return nil
 }
 
-// readChronological writes the log's lines as they were written, oldest
-// first: the archives from the oldest up, then the active file. Each file is
-// decoded and written one at a time, so a large legacy log never has to be
-// held in memory all at once.
-func (r *rotator) readChronological(w io.Writer) error {
-	r.scan()
-	for i := len(r.state) - 1; i >= 0; i-- {
-		if err := writeAny(w, r.state[i].name); err != nil {
-			return err
-		}
+// empty cuts the active file back to nothing. A file that is not there is
+// empty already.
+func (r *rotator) empty() error {
+	r.emptied++
+	if err := os.Truncate(r.active(), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return nil
 }
 
-// writeAny streams a file's non-empty lines, one per line, transparently for
-// gzip. Both the compressed and the decompressed form are read through a
-// buffered reader rather than as one block.
-func writeAny(w io.Writer, name string) error {
-	f, err := os.Open(name)
-	if err != nil {
+// pinned is one file of the log held open for a download. Being open, it
+// stays readable when rotation deletes it meanwhile.
+type pinned struct {
+	*os.File
+	// active is set for the file still being written, which the download
+	// reads through it and not directly.
+	active *activeReader
+}
+
+// pin opens the log's files for a download, oldest first: the archives from
+// the oldest up, then the active file. It is called under mu, the lock the
+// rotator is used under, and whatever it returns is the caller's to close,
+// also with an error.
+func (r *rotator) pin(mu *sync.Mutex) ([]pinned, error) {
+	r.scan()
+	var files []pinned
+	for i := len(r.state) - 1; i >= 0; i-- {
+		f, err := os.Open(r.state[i].name)
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			continue
 		}
-		return err
+		if err != nil {
+			return files, err
+		}
+		p := pinned{File: f}
+		if r.state[i].gen == activeGen {
+			// the size is asked of the open file: it is the one the
+			// download reads, whatever the name points at by now
+			info, err := f.Stat()
+			if err != nil {
+				f.Close()
+				return files, err
+			}
+			p.active = &activeReader{mu: mu, r: r, f: f, end: info.Size(), emptied: r.emptied}
+		}
+		files = append(files, p)
 	}
-	defer f.Close()
-	var src io.Reader = f
-	if strings.HasSuffix(name, ".gz") {
-		zr, err := gzip.NewReader(f)
+	return files, nil
+}
+
+// errEmptied ends the reading of an active file that was cut back to
+// nothing while a download was reading it.
+var errEmptied = errors.New("query log emptied during the download")
+
+// activeReader reads the active file as far as it went when the download
+// began. The file is appended to and, on rotation or when the log is
+// cleared, emptied in place, both under mu; each read takes mu for as long
+// as it reads from disk, and reads nothing once the file was emptied, so
+// later lines written over the same offsets are never taken for the old ones.
+type activeReader struct {
+	mu      *sync.Mutex
+	r       *rotator
+	f       *os.File
+	at, end int64
+	emptied int64
+}
+
+func (a *activeReader) Read(p []byte) (int, error) {
+	if a.at >= a.end {
+		return 0, io.EOF
+	}
+	if rest := a.end - a.at; int64(len(p)) > rest {
+		p = p[:rest]
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.r.emptied != a.emptied {
+		return 0, errEmptied
+	}
+	n, err := a.f.ReadAt(p, a.at)
+	a.at += int64(n)
+	if n > 0 {
+		err = nil
+	}
+	return n, err
+}
+
+// writeLines streams a file's non-empty lines, one per line, transparently
+// for gzip. Both the compressed and the decompressed form are read through a
+// buffered reader rather than as one block, so a large legacy log never has
+// to be held in memory all at once.
+func (p pinned) writeLines(w io.Writer) error {
+	var src io.Reader = p.File
+	switch {
+	case p.active != nil:
+		src = p.active
+	case strings.HasSuffix(p.Name(), ".gz"):
+		zr, err := gzip.NewReader(p.File)
 		if err != nil {
 			return err
 		}
@@ -306,6 +379,12 @@ func writeAny(w io.Writer, name string) error {
 	br := bufio.NewReaderSize(src, 64<<10)
 	for {
 		line, err := br.ReadBytes('\n')
+		if errors.Is(err, errEmptied) {
+			// the lines not yet read went into an archive made after the
+			// download began, or were cleared; the piece of a line in hand
+			// is dropped with them
+			return nil
+		}
 		if len(bytes.TrimSpace(line)) > 0 {
 			if _, werr := w.Write(line); werr != nil {
 				return werr
