@@ -274,9 +274,21 @@ func (c *Controller) saveLife(force bool) {
 	}
 	if err != nil {
 		log.Printf("control: activity not saved; it carries on in memory: %v", err)
+		c.lifeUnsaved = err.Error()
 		return
 	}
-	c.lifeDirty, c.lifeSaved = false, time.Now()
+	c.lifeDirty, c.lifeSaved, c.lifeUnsaved = false, time.Now(), ""
+}
+
+// acted is the outcome of something done to Activity, which was just
+// saved or not: one that is live but unsaved says so, because a restart
+// would undo it. c.mu is held.
+func (c *Controller) acted(d *ActDone) *ActDone {
+	if c.lifeUnsaved != "" {
+		d.Done += " **This could not be saved**, so it will be undone if the simulator restarts. Home says so until it is saved."
+		d.Tone = "warn"
+	}
+	return d
 }
 
 // closeLife stops the clock and saves.
@@ -973,7 +985,7 @@ func (c *Controller) ActivityStart(confirmed bool) (*ActDone, error) {
 	c.addHistory("Activity started.")
 	c.save()
 	c.saveLife(true)
-	return &ActDone{Done: strings.TrimSpace("**Started.** The environment now changes by itself. " + lifeNow(r.sim.Life().Clusters())), Tone: "ok"}, nil
+	return c.acted(&ActDone{Done: strings.TrimSpace("**Started.** The environment now changes by itself. " + lifeNow(r.sim.Life().Clusters())), Tone: "ok"}), nil
 }
 
 // ActivityStop stops activity and leaves the environment still and
@@ -1011,9 +1023,9 @@ func (c *Controller) ActivityStop(confirmed bool) (*ActDone, error) {
 	c.save()
 	c.saveLife(true)
 	if e.JobsPending() {
-		return &ActDone{Done: "**Stopped.** Some recovery work failed and will be retried. See What has happened for the affected host or snapshot.", Tone: "warn"}, nil
+		return c.acted(&ActDone{Done: "**Stopped.** Some recovery work failed and will be retried. See What has happened for the affected host or snapshot.", Tone: "warn"}), nil
 	}
-	return &ActDone{Done: "**Stopped.** Nothing happens by itself now. The environment is still, and the dials are kept as you set them.", Tone: "ok"}, nil
+	return c.acted(&ActDone{Done: "**Stopped.** Nothing happens by itself now. The environment is still, and the dials are kept as you set them.", Tone: "ok"}), nil
 }
 
 // ActDial is a change to one dial: a level, an exact number, or (for a
@@ -1116,7 +1128,7 @@ func (c *Controller) ActivityDial(req ActDial) (*ActDone, error) {
 	c.addHistory(fmt.Sprintf("Activity: %s for %s. %s", lowerWord(life.Names[b]), where, text))
 	c.save()
 	c.saveLife(true)
-	return &ActDone{Done: "**Done.** " + text, Tone: "ok"}, nil
+	return c.acted(&ActDone{Done: "**Done.** " + text, Tone: "ok"}), nil
 }
 
 // ActivityLimits changes the fewest and the most VMs the vCenter may have.
@@ -1144,7 +1156,7 @@ func (c *Controller) ActivityLimits(lo, hi int) (*ActDone, error) {
 	c.addHistory("Activity: " + lowerWord(text))
 	c.save()
 	c.saveLife(true)
-	return &ActDone{Done: "**Done.** " + text, Tone: "ok"}, nil
+	return c.acted(&ActDone{Done: "**Done.** " + text, Tone: "ok"}), nil
 }
 
 // ActivityDoNow makes one occurrence of a behaviour happen in a cluster
@@ -1188,7 +1200,7 @@ func (c *Controller) ActivityDoNow(cluster, b string, confirmed bool) (*ActDone,
 	if last.Kind == life.KindFail {
 		tone = "warn"
 	}
-	return &ActDone{Done: "**Done, once, just now.** " + last.Text, Tone: tone}, nil
+	return c.acted(&ActDone{Done: "**Done, once, just now.** " + last.Text, Tone: tone}), nil
 }
 
 func (c *Controller) doNowReason(w *sim.Life, cluster, label, b string, before int64) string {
@@ -1252,7 +1264,7 @@ func (c *Controller) ActivityResume(b string) (*ActDone, error) {
 	c.life.Note(c.now(), fmt.Sprintf("You switched %s on again.", lowerWord(life.Names[b])))
 	c.lifeDirty = true
 	c.saveLife(true)
-	return &ActDone{Done: fmt.Sprintf("**Switched on again.** %s happens again from now on.", life.Names[b]), Tone: "ok"}, nil
+	return c.acted(&ActDone{Done: fmt.Sprintf("**Switched on again.** %s happens again from now on.", life.Names[b]), Tone: "ok"}), nil
 }
 
 // lowerWord is lower1 for a name that may begin with an abbreviation: "New
