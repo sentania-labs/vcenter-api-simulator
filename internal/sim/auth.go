@@ -87,6 +87,10 @@ func (h *handler) endSOAPSession(session types.UserSession, idle bool) {
 // capSOAPSessions keeps the user of the session just signed in as key within
 // maxUserSessions, ending the least recently used of that user's others.
 func (h *handler) capSOAPSessions(key string) {
+	// one sign-in at a time: two that counted together would each end a
+	// session where one was over
+	h.capMu.Lock()
+	defer h.capMu.Unlock()
 	sessions := h.soapSessions()
 	user, found := "", false
 	for _, session := range sessions {
@@ -119,14 +123,20 @@ func (h *handler) capSOAPSessions(key string) {
 
 // reapSessions ends every session that has been idle for the timeout, on
 // /sdk, REST and the license service. A session is also checked when it is
-// presented; this is for the ones no client comes back with.
+// presented; this is for the ones no client comes back with. The list is a
+// snapshot: whether a session in it is idle is decided when its turn comes,
+// against any request let in since.
 func (h *handler) reapSessions() {
 	timeout := time.Duration(h.timeout.Load())
 	if timeout <= 0 {
 		return
 	}
-	for _, session := range h.soapSessions() {
-		if time.Since(h.lastActive(session)) >= timeout {
+	sessions := h.soapSessions()
+	if h.sweepListed != nil {
+		h.sweepListed()
+	}
+	for _, session := range sessions {
+		if h.idle(session, timeout, false) {
 			h.endSOAPSession(session, true)
 		}
 	}

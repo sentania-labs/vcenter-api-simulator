@@ -1032,18 +1032,25 @@ type handler struct {
 	// signedIn holds the keys of sessions an /sdk answer set as the login
 	// cookie: Login, LoginByToken and CloneSession. A clone ticket is never
 	// one of them, though govmomi keeps it in the same session list. The
-	// value is when a storage service last answered the session, which
-	// vcsim's own last-active time does not see; zero if never. timedOut
+	// value is when a request last presented the session and was let in, on
+	// /sdk or a storage service; zero if never. A decision that the session
+	// is idle reads it under signedMu, so use and expiry cannot cross. timedOut
 	// holds the keys of sessions that were ended for being idle, so that a
 	// refusal can still say so; pruneSignedIn bounds both.
 	signedMu sync.Mutex
+	// capMu makes a sign-in's count of its user's sessions and the evictions
+	// that follow one step.
+	capMu    sync.Mutex
 	signedIn map[string]time.Time
 	timedOut map[string]struct{}
 	// reapKick restarts reapLoop's wait after a timeout change; reaped is
 	// closed when the loop has ended.
 	reapKick chan struct{}
 	reaped   chan struct{}
-	tls      *serve.Certificate
+	// sweepListed, in tests, runs when a sweep has listed the sessions and
+	// has not yet decided on any.
+	sweepListed func()
+	tls         *serve.Certificate
 
 	sim       *Simulator
 	issuer    *signon.Issuer
@@ -1153,8 +1160,10 @@ func (h *handler) expireSOAPSession(r *http.Request) {
 		return
 	}
 	for _, session := range h.soapSessions() {
-		if session.Key == cookie.Value && time.Since(h.lastActive(session)) >= timeout {
-			h.endSOAPSession(session, true)
+		if session.Key == cookie.Value {
+			if h.idle(session, timeout, true) {
+				h.endSOAPSession(session, true)
+			}
 			return
 		}
 	}
