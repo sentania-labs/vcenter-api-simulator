@@ -1320,7 +1320,8 @@ func invalidTicket(w http.ResponseWriter) {
 	fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><soapenv:Fault><faultcode>ServerFaultCode</faultcode><faultstring>The session ticket is invalid.</faultstring><detail><InvalidTicketFault xmlns="urn:vim25" xsi:type="InvalidTicket"></InvalidTicketFault></detail></soapenv:Fault></soapenv:Body></soapenv:Envelope>`)
 }
 
-// A read-only user may query inventory, create ephemeral views and log out;
+// A read-only user may query inventory, create and edit the views of its own
+// session and log out;
 // unrecognized operations are refused until classified as safe.
 func (h *handler) readOnlyRequest(r *http.Request, body []byte) bool {
 	if h.role == nil {
@@ -1349,7 +1350,7 @@ func (h *handler) readOnlyRequest(r *http.Request, body []byte) bool {
 		}
 	}
 	switch op {
-	case "DataProviderQuery", "Login", "LoginByToken", "Logout", "CurrentTime", "SessionIsActive", "ContinueRetrievePropertiesEx", "CancelRetrievePropertiesEx", "CreateContainerView", "DestroyView", "WaitForUpdates", "WaitForUpdatesEx", "CancelWaitForUpdates", "CreateFilter", "CreatePropertyCollector", "DestroyPropertyFilter", "DestroyPropertyCollector", "CreateCollectorForEvents", "CreateCollectorForTasks", "ReadNextEvents", "ReadNextTasks", "ReadPreviousEvents", "ReadPreviousTasks", "DestroyCollector", "ResetCollector", "RewindCollector", "SetCollectorPageSize":
+	case "DataProviderQuery", "Login", "LoginByToken", "Logout", "CurrentTime", "SessionIsActive", "ContinueRetrievePropertiesEx", "CancelRetrievePropertiesEx", "CreateContainerView", "CreateListView", "ModifyListView", "ResetListView", "DestroyView", "WaitForUpdates", "WaitForUpdatesEx", "CancelWaitForUpdates", "CreateFilter", "CreatePropertyCollector", "DestroyPropertyFilter", "DestroyPropertyCollector", "CreateCollectorForEvents", "CreateCollectorForTasks", "ReadNextEvents", "ReadNextTasks", "ReadPreviousEvents", "ReadPreviousTasks", "DestroyCollector", "ResetCollector", "RewindCollector", "SetCollectorPageSize":
 		return false
 	}
 	return true
