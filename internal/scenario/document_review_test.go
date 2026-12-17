@@ -52,12 +52,21 @@ func TestDocumentAliasProblemsAtTheirUse(t *testing.T) {
 	}
 }
 
+// quick runs f, whose own checks hold in every build, and fails when it
+// took too long. Two seconds is the speed check, on an ordinary build only:
+// the race detector's instrumentation makes the same work several times
+// slower, so under it only a watchdog is left, for work that is no longer
+// bounded at all (#108).
 func quick(t *testing.T, name string, f func()) {
 	t.Helper()
+	limit := 2 * time.Second
+	if raceEnabled {
+		limit = time.Minute
+	}
 	start := time.Now()
 	f()
-	if d := time.Since(start); d > 2*time.Second {
-		t.Errorf("%s took %v", name, d)
+	if d := time.Since(start); d > limit {
+		t.Errorf("%s took %v, over %v", name, d, limit)
 	}
 }
 

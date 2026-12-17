@@ -43,6 +43,18 @@ type waitAnswer struct {
 	set       *types.UpdateSet
 }
 
+// within is how long a wait may take before a test fails it. On an ordinary
+// build that is d, the speed check. The race detector's instrumentation
+// slows the server several times over, so under it what a wait answers is
+// still checked but its time only against a watchdog: the waits these tests
+// guard against ran for minutes (#108).
+func within(d time.Duration) time.Duration {
+	if raceEnabled {
+		return time.Minute
+	}
+	return d
+}
+
 func waitFor(t *testing.T, c *vim25.Client, pc types.ManagedObjectReference, version string, maxWait int32) waitAnswer {
 	t.Helper()
 	a, err := tryWait(c, pc, version, maxWait)
@@ -183,7 +195,7 @@ func TestWaitCostUnrelatedRenames(t *testing.T) {
 		rename(t, o.client, o.sim.Clusters[5].VMs[i], fmt.Sprintf("wait-cost-%d", i))
 	}
 	a := waitFor(t, o.client, o.pc, o.version, 3)
-	if !a.none || a.elapsed > 3500*time.Millisecond {
+	if !a.none || a.elapsed > within(3500*time.Millisecond) {
 		t.Fatalf("wait after 20 unrelated renames: none %v after %v, want no returnval within 3.5 s: %v", a.none, a.elapsed, o.objects(a))
 	}
 	t.Logf("wait after 20 unrelated renames: no returnval after %v", a.elapsed.Round(time.Millisecond))
@@ -199,7 +211,7 @@ func TestWaitCostViewMemberRename(t *testing.T) {
 	// merges them (not changed here). Count objects and the name change.
 	got := distinct(o.objects(a))
 	want := []string{"vm/modify/" + vm.Value}
-	if fmt.Sprint(got) != fmt.Sprint(want) || a.elapsed > 3500*time.Millisecond {
+	if fmt.Sprint(got) != fmt.Sprint(want) || a.elapsed > within(3500*time.Millisecond) {
 		t.Fatalf("after renaming a member: %v after %v, want %v within 3.5 s", got, a.elapsed, want)
 	}
 	t.Logf("member rename delivered after %v", a.elapsed.Round(time.Millisecond))
@@ -260,7 +272,7 @@ func TestWaitCostListViewAdd(t *testing.T) {
 	got := o.objects(a)
 	sort.Strings(got)
 	sort.Strings(want)
-	if fmt.Sprint(got) != fmt.Sprint(want) || a.elapsed > 3500*time.Millisecond {
+	if fmt.Sprint(got) != fmt.Sprint(want) || a.elapsed > within(3500*time.Millisecond) {
 		t.Fatalf("after adding %d VMs: %v after %v, want %v", len(added), got, a.elapsed, want)
 	}
 	if a := waitFor(t, o.client, o.pc, a.version, 1); !a.none {
@@ -297,7 +309,7 @@ func TestWaitCostChangeAtDeadline(t *testing.T) {
 			if a.none && seen > 0 {
 				break
 			}
-			if a.elapsed > 3500*time.Millisecond {
+			if a.elapsed > within(3500*time.Millisecond) {
 				t.Fatalf("rename at %v: a wait took %v", at, a.elapsed)
 			}
 			if a.none {
@@ -328,7 +340,7 @@ func TestWaitCostCancel(t *testing.T) {
 		_, _ = methods.CancelWaitForUpdates(context.Background(), o.client, &types.CancelWaitForUpdates{This: o.pc})
 	}()
 	a, err := tryWait(o.client, o.pc, o.version, 20)
-	if err == nil || !soap.IsSoapFault(err) || a.elapsed > 1500*time.Millisecond {
+	if err == nil || !soap.IsSoapFault(err) || a.elapsed > within(1500*time.Millisecond) {
 		t.Fatalf("cancelled wait: %v after %v, want RequestCanceled within 1.5 s", err, a.elapsed)
 	}
 	if _, ok := soap.ToSoapFault(err).VimFault().(types.RequestCanceled); !ok {
