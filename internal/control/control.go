@@ -175,7 +175,10 @@ type Controller struct {
 	lifeSeq   int64     // the engine's last log id that was seen
 	lifeDirty bool      // there is something to save
 	lifeSaved time.Time // when life.json was last written
-	lifeStop  chan struct{}
+	// lifeUnsaved is why life.json could not be written, while it cannot:
+	// Activity's state is saved apart from the rest, so it is told apart
+	lifeUnsaved string
+	lifeStop    chan struct{}
 
 	drainMu  sync.Mutex // guards the two below
 	draining map[*sim.Simulator]bool

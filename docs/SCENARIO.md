@@ -89,7 +89,7 @@ serial it was first given. Serials are never reused.
 | add clusters, hosts or VMs | existing ones unchanged; new ones get new serials | existing ones unchanged; new objects are created last (VMs that rebalance onto a new host keep their MoRef: they are created in their own order and moved afterwards) |
 | add devices to an existing host | existing ones unchanged | existing ones unchanged; each new local datastore takes MoRefs from fresh space past every reservation |
 | remove entities | the rest unchanged; a removed cluster, host, VM or device keeps its serial for a later re-add | the rest unchanged; a removed object's references stay reserved for it |
-| change `seed` | refused at start unless `-regenerate` is given; then every identity changes | all change |
+| change `seed` | refused at start unless `-regenerate` is given; then every uuid changes | not necessarily: MoRefs do not depend on the seed. The same topology built again from an empty registry is numbered in the same order, so its objects can get the same MoRefs as before (`vm-NN`, `host-NN`, ...) under their new uuids |
 | change `telemetrySeed` | unchanged (every metric value changes) | unchanged |
 | change `domain` | unchanged | unchanged (host and guest names change; ids do not) |
 
@@ -101,7 +101,10 @@ their MoRefs across applies and restarts. A cluster, host, VM or device
 removed and later added back under the same seed and name gets its previous
 UUIDs and MoRefs back, unless its registry entries were retired by an
 explicit regeneration. `-regenerate` discards the registry; the same seed
-reproduces the same identities, so change the seed to mint new ones.
+reproduces the same identities, so change the seed to mint new UUIDs. A new
+seed does not mint new MoRefs: references are counter values reserved in
+creation order, whatever the seed, so a client that must see a different
+vCenter should key on the instance uuid, not on a MoRef having changed.
 
 ## Reference
 
@@ -486,7 +489,7 @@ resumes unless the scenario file changed since, in which case the file wins.
 | Add hosts, Change host hardware | the cluster's entry under `clusters:` | kept; new hosts and VMs get new serials |
 | Remove hosts | `removedHosts` on the cluster's entry: the host numbers left out | the other hosts keep their names and serials; a removed number is not reused |
 | Remove a cluster | the key under `removed:` | the cluster's serials remain reserved |
-| Activity adds a VM, or removes one | `addedVMs` and `removedVMs` on the cluster's entry: the VM numbers added beyond the ones its hosts generate, and the numbers left out. `vmHigh` is the highest VM number the cluster has used, written when hosts are removed after Activity was started so that those hosts' VM numbers are not given to new VMs. The lists only grow: a number stays reserved. | every other VM keeps its name and serials; a number is never used twice, and a rebuild makes an added VM again with the same identities. The vCenter is not rebuilt. |
+| Activity adds a VM, or removes one | `addedVMs` and `removedVMs` on the cluster's entry: the VM numbers added beyond the ones its hosts generate, and the numbers left out. `vmHigh` is the highest VM number the cluster has used, written when hosts are removed after Activity was started so that those hosts' VM numbers are not given to new VMs. The lists only grow: a number stays reserved. A VM number is at most 1,000,000,000; a cluster that has used that one gets no further VM. | every other VM keeps its name and serials; a number is never used twice, and a rebuild makes an added VM again with the same identities. The vCenter is not rebuilt. |
 | A tool resizes a VM (a rightsizing action) | `vmSizes` on the cluster's entry: the VM's vCPUs and memory, by VM number, while they differ from what its role builds it with | none; the vCenter is not rebuilt |
 | Replace everything with a new environment | replaces `datacenters`, `defaults`, `vary`, `clusters`, `removed` and `seed` | a new registry: every identity is replaced (the same layout name and sizes build the same identities again) |
 | Storage | `nfs:` and `iscsi:` under the datacenter | unchanged datastores keep theirs |

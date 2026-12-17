@@ -213,6 +213,10 @@ func (c *Controller) Home() *HomeView {
 		add(Attention{K: "bad", T: "The simulator could not save what was changed",
 			D: "The changes are live, but they will be lost if the simulator restarts. The machine it runs on may be out of disk space; once there is room, the next change saves everything.", Label: "See what was changed", Href: "/home/history"})
 	}
+	if c.lifeUnsaved != "" {
+		add(Attention{K: "bad", T: "Activity could not be saved",
+			D: "What Activity was last told and has done is live, but a restart goes back to what was saved before: Activity that was stopped can be running again. The machine the simulator runs on may be out of disk space; the simulator keeps trying, and this goes away once it has saved.", Label: "Go to Activity", Href: "/activity"})
+	}
 	if f := c.failure; f != nil {
 		add(Attention{K: "bad", T: "A change failed at " + timeToken(f.At), D: f.What + " Nothing was changed.", Label: "Try again", Act: "retry"})
 	}

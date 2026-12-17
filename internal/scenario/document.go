@@ -243,11 +243,10 @@ func ReadDocumentRefusing(b []byte, refuse map[string]string) (*Scenario, *Doc, 
 		return nil, nil, []Problem{{Line: 1, Msg: "The document is empty. It needs at least seed: and datacenters:."}}
 	}
 	// one document only: a second one, readable or not, is a mistake here
-	var more yaml.Node
-	switch err := first.Decode(&more); {
-	case err == nil:
-		return nil, nil, []Problem{{Line: max(more.Line, 1), Msg: "This is a second document (after ---). Give one document only."}}
-	case !errors.Is(err, io.EOF):
+	switch line, err := secondDocument(first); {
+	case line > 0:
+		return nil, nil, []Problem{{Line: line, Msg: "This is a second document (after ---). Give one document only."}}
+	case err != nil:
 		p := syntaxProblem(err, b)
 		p.Msg = "After ---, a second document starts, and it cannot be read. Give one document only. " + p.Msg
 		return nil, nil, []Problem{p}

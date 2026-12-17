@@ -312,7 +312,7 @@ func TestRemoveHostsUsesStorageKindReason(t *testing.T) {
 			}
 			dc := &topology.Datacenter{Clusters: []*topology.Cluster{cl}}
 			c := &Controller{}
-			c.cur.Store(&running{topo: &topology.Topology{Datacenters: []*topology.Datacenter{dc}}})
+			c.cur.Store(&running{sc: &scenario.Scenario{}, topo: &topology.Topology{Datacenters: []*topology.Datacenter{dc}}})
 			p, err := planRemoveHosts(c, params(t, map[string]any{"cluster": cl.Key, "pick": []string{"esx01"}}), Caller{})
 			if err != nil {
 				t.Fatal(err)
