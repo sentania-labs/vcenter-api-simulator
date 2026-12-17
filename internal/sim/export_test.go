@@ -17,6 +17,13 @@ func SetEmptyWaitCap(d time.Duration) func() {
 	return func() { emptyWaitCap.Store(old) }
 }
 
+// SetWaitCeiling shortens the ceiling on waits for changes for a test and
+// returns a func that restores it.
+func SetWaitCeiling(d time.Duration) func() {
+	old := waitCeiling.Swap(int64(d))
+	return func() { waitCeiling.Store(old) }
+}
+
 // SetFilterWakeHook runs f in a parked wait after it chose a filter wake and
 // before it takes the snapshot again, and returns a func that removes it.
 func SetFilterWakeHook(f func()) func() {
