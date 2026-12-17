@@ -64,7 +64,9 @@ With no flags the simulator builds one cluster of 4 hosts and 4 VMs, listens on
 
 Everything the simulator keeps is in `-data`, so a volume mounted there keeps
 the environment across restarts. Only one serving simulator can use a data
-directory at a time.
+directory at a time. Stop the existing instance before starting its replacement
+on the same volume. The Helm chart uses the Kubernetes `Recreate` strategy for
+this reason. Use the same strategy for a custom Deployment with a shared volume.
 
 | File | What it holds |
 |---|---|
@@ -80,9 +82,12 @@ directory at a time.
 | `query-log.jsonl`, `query-log.N.jsonl.gz` | The full request log, when capture is on |
 | `last-signin.json` | When tools last signed in, for Home |
 
-When upgrading from v0.7.1, keep both `console.json` and `registry.json` in
-the data directory. The first successful save combines the scenario and
-registry in `console.json`.
+Back up the data directory before upgrading from v0.7.1. Keep both
+`console.json` and `registry.json` in the data directory. The first successful
+save combines the scenario and registry in `console.json`. The legacy
+`registry.json` then reflects the pre-upgrade registry. Restore the full
+pre-upgrade backup before starting an older version to keep its scenario and
+registry in sync.
 
 If the volume is full, the simulator keeps serving from memory and says so in
 its log and on Home. The environment may be lost at the next restart, and a
@@ -91,6 +96,8 @@ certificate that could not be saved changes then.
 If `console.json` is damaged, stop the simulator and keep a copy of the
 damaged file before restoring `console.json.previous` as `console.json`. A
 backup from the initial upgrade may still need its original `registry.json`.
+The previous file keeps one generation. Ordinary saves, including updates
+to history and VM sizes, advance the recovery window.
 
 ## Accounts and the console password
 

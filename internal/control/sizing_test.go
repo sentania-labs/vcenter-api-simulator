@@ -192,6 +192,49 @@ func TestLegacyStateKeepsRegistryOnMigration(t *testing.T) {
 	}
 }
 
+func TestDamagedConsoleRegistryPointsToPreviousGeneration(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "console.json")
+	state := []byte(`{"format":1,"registry":{"version":1,"entries":null}}`)
+	if err := os.WriteFile(path, state, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(Options{Scenario: scenario.Phase1("saved-layout"), DataDir: dir, Regenerate: true})
+	if c != nil {
+		c.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "null entries") || !strings.Contains(err.Error(), "console.json.previous") {
+		t.Fatalf("startup error did not explain recovery: %v", err)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, state) {
+		t.Fatalf("startup changed the damaged state: %v", err)
+	}
+}
+
+func TestStartupRemovesAbandonedStateTemps(t *testing.T) {
+	dir := t.TempDir()
+	staged := []string{".console-42.tmp", ".console-42.tmp.previous"}
+	nearby := ".console-manual.tmp"
+	for _, name := range append(staged, nearby) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("placeholder"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := New(Options{Scenario: scenario.Phase1("saved-layout"), DataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for _, name := range staged {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("staging file %s remains after startup: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, nearby)); err != nil {
+		t.Fatalf("startup removed the nearby file: %v", err)
+	}
+}
+
 func obstructPreviousState(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "console.json.previous")

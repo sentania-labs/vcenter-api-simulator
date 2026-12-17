@@ -1197,6 +1197,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/xml; charset=UTF-8")
 		fmt.Fprint(w, h.cat.VsanServiceVersions)
 	default:
+		next := http.Handler(h.mux)
 		if r.Method == http.MethodPost && (strings.HasPrefix(r.URL.Path, "/sdk") || strings.HasPrefix(r.URL.Path, "/vsanHealth")) {
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -1262,8 +1263,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if d := h.env.Knobs.SDKDelay(); d != nil {
 					time.Sleep(d.Duration(rand.Float64()))
 				}
-				if (r.URL.Path == "/sdk" || r.URL.Path == "/sdk/vimService") && h.serveVMResize(w, r, body) {
-					return
+				if r.URL.Path == "/sdk" || r.URL.Path == "/sdk/vimService" {
+					next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if !h.serveVMResize(w, r, body) {
+							h.mux.ServeHTTP(w, r)
+						}
+					})
 				}
 			default:
 				if hold := h.env.Hold(body); hold > 0 {
@@ -1272,10 +1277,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/sdk") && predates90(r) {
-			serveBefore90(w, r, h.mux)
+			serveBefore90(w, r, next)
 			return
 		}
-		h.mux.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 	}
 }
 

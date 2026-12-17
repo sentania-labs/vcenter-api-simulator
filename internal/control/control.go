@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -207,6 +208,9 @@ func New(opts Options) (_ *Controller, retErr error) {
 			c.dataLock.Close()
 		}
 	}()
+	if err := removeAbandonedStateTemps(opts.DataDir); err != nil {
+		log.Printf("control: could not remove abandoned console save files: %v", err)
+	}
 	if opts.PrepareCertificate != nil {
 		c.opts.Certificate, err = opts.PrepareCertificate()
 		if err != nil {
@@ -301,8 +305,11 @@ func New(opts Options) (_ *Controller, retErr error) {
 	}
 	if st != nil && (st.Format != 0 || st.Registry != nil) {
 		c.reg, err = registry.Decode(st.Registry, sc.Seed, opts.Regenerate)
-		if err != nil {
+		if errors.Is(err, registry.ErrSeedChanged) {
 			return nil, fmt.Errorf("control: registry in %s: %w", c.statePath(), err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("control: registry in %s: %w (keep a copy of the damaged file, then restore console.json.previous or a data directory backup)", c.statePath(), err)
 		}
 	} else {
 		// Older installations stored the registry separately.
@@ -752,6 +759,25 @@ func loadState(path string) (*persisted, error) {
 		return nil, fmt.Errorf("control: %s: unknown state format %d", path, p.Format)
 	}
 	return &p, nil
+}
+
+var stateTempName = regexp.MustCompile(`^\.console-[0-9]+\.tmp(\.previous)?$`)
+
+// removeAbandonedStateTemps discards staging left by a crash. The data
+// directory lock is held, so no other writer can be using these files.
+func removeAbandonedStateTemps(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && stateTempName.MatchString(entry.Name()) {
+			if removeErr := os.Remove(filepath.Join(dir, entry.Name())); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+	}
+	return err
 }
 
 // persist publishes the scenario, history and registry as one generation. Called with
