@@ -89,10 +89,10 @@ func TestRequiredGapsCheckerSeesAMissingField(t *testing.T) {
 }
 
 // No inventory object the simulator sends lacks a field the schema requires,
-// the distributed switch included. (Hosts have their own check, the option definition test.)
+// the distributed switch included.
 func TestInventoryObjectsCarryTheirRequiredFields(t *testing.T) {
 	e := start(t, "required")
-	for _, typ := range []string{"Datastore", "DistributedVirtualPortgroup", "ResourcePool", "Network", "Folder", "Datacenter", "ClusterComputeResource", "VirtualMachine", "DistributedVirtualSwitch"} {
+	for _, typ := range []string{"HostSystem", "Datastore", "DistributedVirtualPortgroup", "ResourcePool", "Network", "Folder", "Datacenter", "ClusterComputeResource", "VirtualMachine", "DistributedVirtualSwitch"} {
 		n, gaps := requiredGaps(t, e, typ)
 		if n == 0 {
 			t.Errorf("no %s to check", typ)
