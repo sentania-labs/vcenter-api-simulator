@@ -313,19 +313,22 @@ func TestConfigLicensingURLRules(t *testing.T) {
 }
 
 // quickly runs f, whose own checks hold in every build, and fails when it
-// took too long. Three seconds is the speed check, on an ordinary build
-// only: the race detector's instrumentation makes the same work several
-// times slower, so under it only a watchdog is left, for work that is no
-// longer bounded at all (#108).
+// took too long. Three seconds is the speed check, on an ordinary build only:
+// the race detector's instrumentation makes the same work several times
+// slower, so under it only the watchdog is left, for work that is no longer
+// bounded at all (#108). The watchdog is active in both builds: f that has
+// not returned by then fails the test there and is not waited for.
 func quickly(t *testing.T, name string, f func()) {
 	t.Helper()
 	limit := 3 * time.Second
 	if raceEnabled {
-		limit = time.Minute
+		limit = watchdog
 	}
-	start := time.Now()
-	f()
-	if d := time.Since(start); d > limit {
+	d, done := finishes(watchdog, f)
+	if !done {
+		t.Fatalf("%s had not returned after %v", name, d)
+	}
+	if d > limit {
 		t.Errorf("%s took %v, over %v", name, d, limit)
 	}
 }

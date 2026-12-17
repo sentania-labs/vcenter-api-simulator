@@ -50,7 +50,7 @@ type waitAnswer struct {
 // guard against ran for minutes (#108).
 func within(d time.Duration) time.Duration {
 	if raceEnabled {
-		return time.Minute
+		return waitWatchdog
 	}
 	return d
 }
@@ -64,9 +64,15 @@ func waitFor(t *testing.T, c *vim25.Client, pc types.ManagedObjectReference, ver
 	return a
 }
 
-func tryWait(c *vim25.Client, pc types.ManagedObjectReference, version string, maxWait int32) (waitAnswer, error) {
+// waitWatchdog is how long past its own maxWaitSeconds a wait may run
+// before its call is given up on.
+const waitWatchdog = time.Minute
+
+func tryWait(c soap.RoundTripper, pc types.ManagedObjectReference, version string, maxWait int32) (waitAnswer, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(maxWait)*time.Second+waitWatchdog)
+	defer cancel()
 	start := time.Now()
-	r, err := methods.WaitForUpdatesEx(context.Background(), c, &types.WaitForUpdatesEx{This: pc, Version: version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(maxWait), MaxObjectUpdates: 300}})
+	r, err := methods.WaitForUpdatesEx(ctx, c, &types.WaitForUpdatesEx{This: pc, Version: version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(maxWait), MaxObjectUpdates: 300}})
 	a := waitAnswer{elapsed: time.Since(start)}
 	if err != nil {
 		return a, err
