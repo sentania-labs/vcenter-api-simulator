@@ -143,7 +143,7 @@ func (h *handler) serveSms(w http.ResponseWriter, r *http.Request) bool {
 	}
 	body, err := serve.Body(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		serve.BodyError(w, err)
 		return true
 	}
 	var req smsAboutRequest

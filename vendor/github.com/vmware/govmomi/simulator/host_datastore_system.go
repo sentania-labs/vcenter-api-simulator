@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -199,6 +200,12 @@ func (dss *HostDatastoreSystem) createVsanDatastore(ctx *Context) types.BaseMeth
 	home := ctx.Map.OptionManager().find("vcsim.home").Value
 	dc := ctx.Map.getEntityDatacenter(dss.Host)
 	url := fmt.Sprintf("%s/%s-%s", home, dc.Name, ds.Name)
+	if ctx.Map.FileRoot != "" {
+		// vcsimulator local change: the directory is one name under
+		// FileRoot, whatever the datacenter is called or vcsim.home says
+		name := strings.ReplaceAll(fmt.Sprintf("%s-%s", dc.Name, ds.Name), "/", "_")
+		url = ctx.Map.confine(path.Join(ctx.Map.FileRoot, "datastore-files", "vsan", path.Clean("/"+name)))
+	}
 	if err := os.MkdirAll(url, 0700); err != nil {
 		return ctx.Map.FileManager().fault(url, err, new(types.CannotAccessFile))
 	}

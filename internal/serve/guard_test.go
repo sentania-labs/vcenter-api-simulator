@@ -167,3 +167,89 @@ func TestGuardRefusesOversizedAndDeepBodies(t *testing.T) {
 		t.Error("an unserved path reached the handler")
 	}
 }
+
+// Concurrent bodies under the size limit share a byte budget: no more than
+// MaxBodiesInFlight of them are held at once, and a request that cannot get
+// its share in time is answered 503 instead of being read.
+func TestGuardBoundsBodiesInFlight(t *testing.T) {
+	old := budgetWait
+	budgetWait = 300 * time.Millisecond
+	t.Cleanup(func() { budgetWait = old })
+	release := make(chan struct{})
+	var inside, most atomic.Int64
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := Body(r)
+		n := inside.Add(int64(len(data)))
+		for {
+			m := most.Load()
+			if n <= m || most.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		<-release
+		inside.Add(-int64(len(data)))
+	})
+	srv := httptest.NewServer(Guard(h))
+	t.Cleanup(srv.Close)
+	size := MaxRequestBody - 1
+	body := strings.Repeat("x", size)
+	const clients = 20
+	statuses := make(chan int, clients)
+	for i := 0; i < clients; i++ {
+		go func() {
+			res, err := http.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(body))
+			if err != nil {
+				statuses <- 0
+				return
+			}
+			res.Body.Close()
+			statuses <- res.StatusCode
+		}()
+	}
+	busy, answered := 0, 0
+	deadline := time.After(10 * time.Second)
+wait:
+	for answered < clients-MaxBodiesInFlight/MaxRequestBody {
+		select {
+		case s := <-statuses:
+			answered++
+			if s == http.StatusServiceUnavailable {
+				busy++
+			}
+		case <-deadline:
+			break wait
+		}
+	}
+	close(release)
+	for ; answered < clients; answered++ {
+		<-statuses
+	}
+	if most.Load() > MaxBodiesInFlight {
+		t.Errorf("%d MiB of bodies were held at once, want at most %d MiB", most.Load()>>20, MaxBodiesInFlight>>20)
+	}
+	if busy == 0 {
+		t.Error("no request was turned away while the budget was full")
+	}
+}
+
+// An end tag with no start does not hide nesting from the depth check.
+func TestTooDeepCountsUnmatchedEnds(t *testing.T) {
+	body := strings.Repeat("</a>", 1000) + strings.Repeat("<a>", 1000) + strings.Repeat("</a>", 1000)
+	if !tooDeep([]byte(body), MaxRequestDepth) {
+		t.Error("unmatched end tags let a 1,000-deep body through")
+	}
+}
+
+// A handler reached without Guard still answers an oversized body 413.
+func TestBodyErrorIsTooLarge(t *testing.T) {
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/sdk", strings.NewReader(strings.Repeat("x", MaxRequestBody+1)))
+	if _, err := Body(r); err == nil {
+		t.Fatal("an oversized body was read")
+	} else {
+		BodyError(rec, err)
+	}
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("an oversized body: %d, want 413", rec.Code)
+	}
+}

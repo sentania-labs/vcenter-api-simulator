@@ -116,13 +116,15 @@ func (ds *Datastore) resolve(ctx *Context, p string, remove ...bool) string {
 // join places the datastore relative path p under the datastore's directory.
 //
 // vcsimulator local change: p never leaves that directory (a leading ".."
-// stops at its root), and a directory that is not an absolute local path,
-// such as a display URL ds:///vmfs/volumes/<id>/, is placed under the
-// registry's FileRoot instead of the process working directory.
+// stops at its root). With the registry's FileRoot set, every datastore
+// directory is inside it: one that is not (a display URL such as
+// ds:///vmfs/volumes/<id>/, or any other path) is placed under
+// FileRoot/datastore-files instead of the working directory or wherever it
+// points.
 func (ds *Datastore) join(ctx *Context, p string) string {
-	root := ds.Summary.Url
-	if !path.IsAbs(root) && ctx != nil && ctx.Map != nil && ctx.Map.FileRoot != "" {
-		root = path.Join(ctx.Map.FileRoot, path.Clean("/"+root))
+	root := path.Clean(ds.Summary.Url)
+	if ctx != nil && ctx.Map != nil && ctx.Map.FileRoot != "" {
+		root = ctx.Map.confine(root)
 	}
 	return path.Join(root, path.Clean("/"+p))
 }
@@ -188,3 +190,7 @@ func (ds *Datastore) DestroyTask(ctx *Context, req *types.Destroy_Task) soap.Has
 		},
 	}
 }
+
+// DatastoreDir is the directory ds keeps its files under (vcsimulator local
+// change, for tests that check confinement).
+func DatastoreDir(ctx *Context, ds *Datastore) string { return ds.join(ctx, "") }

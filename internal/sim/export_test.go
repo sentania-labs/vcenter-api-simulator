@@ -89,3 +89,15 @@ func SetExtraConfigDirect(s *Simulator, vm types.ManagedObjectReference, key, va
 		obj.Config.ExtraConfig = append(obj.Config.ExtraConfig, &types.OptionValue{Key: key, Value: value})
 	})
 }
+
+// DatastoreRoots is the directory each datastore's files resolve under.
+func DatastoreRoots(s *Simulator) []string {
+	ctx := s.model.Service.Context
+	var roots []string
+	for _, obj := range ctx.Map.All("Datastore") {
+		if ds, ok := obj.(*simulator.Datastore); ok {
+			roots = append(roots, simulator.DatastoreDir(ctx, ds))
+		}
+	}
+	return roots
+}

@@ -270,18 +270,30 @@ folder-traversal sequence in `internal/sim/testdata/wait_cost_sequence.txt` was
 recorded on the unpatched code) and the `TestVersions` and `TestListView` tests.
 
 The fourth keeps vcsim's files inside the instance's temporary directory, in
-`simulator/datastore.go`, `simulator/registry.go` and `simulator/simulator.go`.
+`simulator/datastore.go`, `simulator/registry.go`, `simulator/virtual_machine.go`,
+`simulator/host_datastore_system.go` and `simulator/simulator.go`. The simulator
+sets the new `Registry.FileRoot` to the instance's temporary directory.
 `Datastore.resolve` joins every datastore path through `Datastore.join`, which
-cleans the path from the datastore's root, so a `..` stops at the root instead
-of climbing out of it. The simulator shows each datastore's `summary.url` in the
-form a vCenter reports (`ds:///vmfs/volumes/<id>/`), and vcsim uses that field
-as the directory; a root that is not an absolute local path now goes under the
-new `Registry.FileRoot` (the simulator sets `<instance temp dir>/datastore-files`)
-instead of the working directory. Searching a generated datastore still
-answers `FileNotFound`, as before. The new `Service.NoFileRoutes` leaves
-vcsim's unauthenticated `/folder`, `/guestFile`, `/nfc` and `/about` routes off
-its mux, on its loopback listener as well. On an upgrade, reapply these and
-run `TestDatastorePathStaysInsideDatastore` and `TestUnservedPathsAreNotFound`.
+cleans the path from the datastore's root, so a `..` stops at the root, and
+`Registry.confine` places a root outside `FileRoot` under
+`FileRoot/datastore-files`. That covers the display form the simulator shows
+in `summary.url` (`ds:///vmfs/volumes/<id>/`, which vcsim uses as the
+directory and upstream resolves against the working directory) and any
+directory a datastore is given later. `VirtualMachine.createFile` cleans the
+file name it joins (made from the VM's name, which a client sets), and
+`createVsanDatastore` makes its directory under `FileRoot` whatever the
+datacenter is called or `vcsim.home` says. `DatastoreDir` exposes a
+datastore's directory to tests. Searching a generated datastore still answers
+`FileNotFound`, as before. The new `Service.NoFileRoutes` leaves vcsim's
+unauthenticated `/folder`, `/guestFile`, `/nfc` and `/about` routes off its
+mux, and `Service.ConfigureServer` lets the simulator give vcsim's loopback
+listener the API listener's guard and timeouts. `Registry.HandlerFaultString`
+gives a fault from the dispatch hook the text a vCenter sends with it. On an
+upgrade, reapply these, list every `os.` call in `simulator/` that takes a
+path and check each is built from `Datastore.resolve`, a confined name or a
+startup path, and run `TestDatastorePathStaysInsideDatastore`,
+`TestEntityNamesStayInsideDatastore`, `TestUnservedPathsAreNotFound`,
+`TestLoopbackListenerLimits` and `TestRefusalsAnswerAsVCenter`.
 
 The fifth is in `simulator/container.go`: container backing is off unless the
 environment sets `VCSIM_CONTAINER_BACKING=1`. Until then `create`,
@@ -295,10 +307,12 @@ The simulator refuses the rest in vcsim's own dispatch hook, the upstream
 `Registry.Handler` field, which needs no local change: `internal/sim/deny.go`
 refuses the passwordless logins (`LoginByToken`, `LoginBySSPI`, the extension
 logins and `ImpersonateUser`), the file, virtual disk, vStorage, NFC lease,
-guest operations and datastore-creation methods, and any option a client
-sends whose key begins `RUN.` or `guestinfo.`. On an upgrade, compare the
-method lists there with vcsim's new methods and run
-`TestPasswordlessLoginsRefused` and `TestFileManagersRefused`.
+OVF, guest operations, datastore-creation and host-adding methods, and any
+option a client sends whose key begins `RUN.`, `guestinfo.` or `vcsim.`. A call
+without a session is left to vcsim, which answers `NotAuthenticated`. On an
+upgrade, compare the method lists there with vcsim's new methods and run
+`TestPasswordlessLoginsRefused`, `TestFileManagersRefused`,
+`TestOvfManagerRefused` and `TestAddHostRefused`.
 
 View re-entry (a ListView filter still collects its whole view when the view
 changes) and XML copy reduction remain separate follow-ups.

@@ -484,7 +484,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Body != nil {
 		var err error
 		if body, err = serve.Body(r); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			serve.BodyError(w, err)
 			return
 		}
 		if soapSurface {
@@ -510,7 +510,8 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if soapSurface && len(body) > 0 {
 		safeBody := querylog.Redact(body)
-		call.Body = safeBody[:min(len(safeBody), activity.MaxBody)]
+		// a copy: a cut of safeBody would keep all of it alive in the log
+		call.Body = strings.Clone(safeBody[:min(len(safeBody), activity.MaxBody)])
 	}
 	if c.paused.Load() {
 		call.Reason = activity.ReasonPaused

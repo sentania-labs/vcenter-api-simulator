@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/sentania/vcenter-api-simulator/internal/activity"
 	"github.com/sentania/vcenter-api-simulator/internal/querylog"
 	"github.com/sentania/vcenter-api-simulator/internal/scenario"
+	"github.com/sentania/vcenter-api-simulator/internal/serve"
 )
 
 // A change that is live is never called "not made" because the state file
@@ -408,4 +410,33 @@ func TestShrinkClusterDropsGoneVMRolesPins(t *testing.T) {
 			t.Fatalf("remaining pins = %v, want {2: idle}", pins)
 		}
 	})
+}
+
+// The activity log keeps the first 2 KB of each SOAP request, and only
+// that: a stored record does not hold on to the rest of a large body.
+func TestActivityKeepsOnlyTheHeadOfABody(t *testing.T) {
+	c := newCtl(t, small(t), "", "t")
+	pad := "<!--" + strings.Repeat("x", 1<<20) + "-->"
+	body := `<?xml version="1.0"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body>` + pad +
+		`<RetrieveServiceContent xmlns="urn:vim25"><_this type="ServiceInstance">ServiceInstance</_this></RetrieveServiceContent></soapenv:Body></soapenv:Envelope>`
+	h := serve.Guard(c)
+	var before runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	const n = 40
+	for i := 0; i < n; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/sdk", strings.NewReader(body))
+		req.Header.Set("Content-Type", "text/xml")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	var after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if len(c.Log.All()) < n {
+		t.Fatalf("only %d calls were logged", len(c.Log.All()))
+	}
+	if grew := int64(after.HeapAlloc) - int64(before.HeapAlloc); grew > 8<<20 {
+		t.Errorf("logging %d calls of 1 MiB kept %d MiB live", n, grew>>20)
+	}
+	runtime.KeepAlive(c)
 }

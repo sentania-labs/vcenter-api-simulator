@@ -209,8 +209,17 @@ func New(opts Options) (*Simulator, error) {
 	// would place under the working directory go under this instance's own
 	// temporary directory
 	m.Service.NoFileRoutes = true
+	// vcsim's own loopback listener gets the API listener's guard and
+	// timeouts: no other path, no larger or deeper body
+	m.Service.ConfigureServer = func(srv *http.Server) {
+		srv.Handler = serve.Guard(srv.Handler)
+		srv.ReadHeaderTimeout = 30 * time.Second
+		srv.ReadTimeout = serve.ReadTimeout
+		srv.IdleTimeout = serve.IdleTimeout
+	}
 	m.Service.Context.Map.Handler = denyMethod
-	m.Service.Context.Map.FileRoot = filepath.Join(s.home, "datastore-files")
+	m.Service.Context.Map.HandlerFaultString = faultString
+	m.Service.Context.Map.FileRoot = s.home
 	creds := opts.Credentials
 	if opts.Username != "" {
 		// Fold the single user into a copy of the map (the caller's stays
@@ -1205,7 +1214,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && (strings.HasPrefix(r.URL.Path, "/sdk") || strings.HasPrefix(r.URL.Path, "/vsanHealth")) {
 			body, err := serve.Body(r)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				serve.BodyError(w, err)
 				return
 			}
 			if strings.HasPrefix(r.URL.Path, "/sdk") && bytes.Contains(body, []byte("SessionManager")) {

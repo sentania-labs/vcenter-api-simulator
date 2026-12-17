@@ -2,6 +2,7 @@ package serve
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 )
 
 // MaxRequestBody is the largest request body the API listener reads. The
@@ -16,6 +18,22 @@ import (
 // are under 2 kB; a performance query or property spec over the large
 // inventory is of the same order. Four MiB leaves an order of magnitude.
 const MaxRequestBody = 4 << 20
+
+// MaxBodiesInFlight is the most request-body bytes the API listener holds at
+// once, across every request in flight: a request takes its share before its
+// body is read (its declared length, or MaxRequestBody until it has been read
+// when the length is not declared) and keeps it until it is answered. A body
+// byte costs about sixteen live heap bytes by the time vcsim has decoded it,
+// and the collector lets the heap reach twice what is live, so this keeps the
+// process under about 250 MiB however many clients send at once (measured
+// with 40 to 200 clients sending bodies just under MaxRequestBody). It still holds about fifty of the
+// largest request a client sends (330 kB), and a long WaitForUpdatesEx holds
+// only its own few hundred bytes.
+const MaxBodiesInFlight = 16 << 20
+
+// budgetWait is how long a request waits for its share of MaxBodiesInFlight
+// before it is answered 503.
+var budgetWait = 30 * time.Second
 
 // MaxRequestDepth is the deepest element or value nesting the API listener
 // accepts in a request body. Captured and tested requests nest at most 10
@@ -54,6 +72,7 @@ func APIPath(p string) bool {
 // nested deeper than MaxRequestDepth with 400 before anything parses it; and
 // reads the body once, so the layers behind it share one copy (Body).
 func Guard(next http.Handler) http.Handler {
+	inFlight := newBudget(MaxBodiesInFlight)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !APIPath(r.URL.Path) {
 			http.NotFound(w, r)
@@ -67,6 +86,19 @@ func Guard(next http.Handler) http.Handler {
 			tooLarge(w)
 			return
 		}
+		share := r.ContentLength
+		if share < 0 {
+			share = MaxRequestBody
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), budgetWait)
+		err := inFlight.acquire(ctx, share)
+		cancel()
+		if err != nil {
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "too many request bodies in flight", http.StatusServiceUnavailable)
+			return
+		}
+		defer func() { inFlight.release(share) }()
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBody))
 		if err != nil {
 			var maxErr *http.MaxBytesError
@@ -76,6 +108,10 @@ func Guard(next http.Handler) http.Handler {
 			}
 			http.Error(w, "cannot read request body", http.StatusBadRequest)
 			return
+		}
+		if extra := share - int64(len(data)); extra > 0 {
+			inFlight.release(extra)
+			share = int64(len(data))
 		}
 		if tooDeep(data, MaxRequestDepth) {
 			http.Error(w, "request body is nested too deeply", http.StatusBadRequest)
@@ -126,6 +162,16 @@ func Body(r *http.Request) ([]byte, error) {
 	return data, nil
 }
 
+// BodyError answers a request whose body Body could not read: 413 for one
+// over MaxRequestBody, 400 otherwise.
+func BodyError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrBodyTooLarge) {
+		tooLarge(w)
+		return
+	}
+	http.Error(w, err.Error(), http.StatusBadRequest)
+}
+
 // SetBody makes data the request body, readable from the start and handed
 // on by Body without a copy.
 func SetBody(r *http.Request, data []byte) {
@@ -157,7 +203,10 @@ func tooDeep(data []byte, limit int) bool {
 					return true
 				}
 			case xml.EndElement:
-				depth--
+				// an end with no start is not XML any parser here accepts
+				if depth--; depth < 0 {
+					return true
+				}
 			}
 		}
 	case '{', '[':
@@ -175,7 +224,9 @@ func tooDeep(data []byte, limit int) bool {
 						return true
 					}
 				default:
-					depth--
+					if depth--; depth < 0 {
+						return true
+					}
 				}
 			}
 		}

@@ -73,6 +73,11 @@ type Service struct {
 	// RegisterEndpoints will initialize any endpoints added via RegisterEndpoint
 	RegisterEndpoints bool
 
+	// ConfigureServer, when set, may change the http.Server NewServer
+	// starts (its handler and timeouts) before it starts (vcsimulator local
+	// change).
+	ConfigureServer func(*http.Server)
+
 	// NoFileRoutes leaves the unauthenticated datastore, guest file, NFC
 	// and /about routes off the server's mux (vcsimulator local change).
 	NoFileRoutes bool
@@ -190,7 +195,11 @@ func (s *Service) call(ctx *Context, method *Method) soap.HasFault {
 	if ctx.Map.Handler != nil {
 		h, fault := ctx.Map.Handler(ctx, method)
 		if fault != nil {
-			return &serverFaultBody{Reason: Fault("", fault)}
+			msg := ""
+			if ctx.Map.HandlerFaultString != nil {
+				msg = ctx.Map.HandlerFaultString(fault)
+			}
+			return &serverFaultBody{Reason: Fault(msg, fault)}
 		}
 		if h != nil {
 			handler = h
@@ -836,6 +845,10 @@ func (s *Service) NewServer() *Server {
 		} else {
 			s.ServeMux.HandleFunc(f.pattern, f.handler)
 		}
+	}
+
+	if s.ConfigureServer != nil {
+		s.ConfigureServer(ts.Config)
 	}
 
 	if s.TLS != nil {

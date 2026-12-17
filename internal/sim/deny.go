@@ -41,6 +41,7 @@ var refusedManagers = map[string]bool{
 	"guestaliasmanager":            true,
 	"guestwindowsregistrymanager":  true,
 	"datastorenamespacemanager":    true,
+	"ovfmanager":                   true,
 }
 
 // refusedMethods are the file, disk, lease, guest and datastore-creation
@@ -68,6 +69,8 @@ func init() {
 		CreateLocalDatastore CreateNasDatastore CreateVmfsDatastore CreateVvolDatastore
 		ExpandVmfsDatastore ExtendVmfsDatastore
 		ConvertNamespacePathToUuidPath
+		CreateImportSpec ParseDescriptor ValidateHost CreateDescriptor
+		AddHost AddStandaloneHost
 	`) {
 		refusedMethods[methodKey(name)] = true
 	}
@@ -96,6 +99,11 @@ func denyMethod(ctx *simulator.Context, m *simulator.Method) (mo.Reference, type
 	if refusedLogins[name] {
 		return nil, new(types.InvalidLogin)
 	}
+	if ctx != nil && ctx.Session == nil && !anonymous[name] {
+		// vcsim answers NotAuthenticated, as a vCenter does, before
+		// anything else about the call
+		return nil, nil
+	}
 	if refusedManagers[strings.ToLower(m.This.Type)] || refusedMethods[name] || refusedObject(ctx, m.This) {
 		return nil, &types.NotSupported{}
 	}
@@ -103,6 +111,26 @@ func denyMethod(ctx *simulator.Context, m *simulator.Method) (mo.Reference, type
 		return nil, &types.InvalidArgument{InvalidProperty: key}
 	}
 	return nil, nil
+}
+
+// anonymous are the methods vcsim answers without a session.
+var anonymous = map[string]bool{
+	"login": true, "retrieveservicecontent": true, "retrieveinternalcontent": true,
+	"pbmretrieveservicecontent": true, "fetch": true, "retrieveproperties": true, "retrievepropertiesex": true,
+	"list": true, "gettrustedcertificates": true, "clonesession": true,
+}
+
+// faultString is the text a vCenter gives with each fault denyMethod returns.
+func faultString(f types.BaseMethodFault) string {
+	switch f := f.(type) {
+	case *types.InvalidLogin:
+		return "Cannot complete login due to an incorrect user name or password."
+	case *types.NotSupported:
+		return "The operation is not supported on the object."
+	case *types.InvalidArgument:
+		return "A specified parameter was not correct: " + f.InvalidProperty
+	}
+	return ""
 }
 
 // refusedObject reports whether ref names one of the refused managers,
@@ -115,14 +143,15 @@ func refusedObject(ctx *simulator.Context, ref types.ManagedObjectReference) boo
 	switch ctx.Map.Get(ref).(type) {
 	case *simulator.FileManager, *simulator.VirtualDiskManager, *simulator.VcenterVStorageObjectManager,
 		*simulator.HttpNfcLease, *simulator.GuestOperationsManager, *simulator.GuestFileManager,
-		*simulator.GuestProcessManager, *simulator.DatastoreNamespaceManager:
+		*simulator.GuestProcessManager, *simulator.DatastoreNamespaceManager, *simulator.OvfManager:
 		return true
 	}
 	return false
 }
 
-// runOption finds an option value whose key begins RUN. or guestinfo.
-// anywhere in a decoded request: a VM's extraConfig in a create, clone,
+// runOption finds an option value whose key begins RUN. or guestinfo., or
+// vcsim. (vcsim's own settings, such as the directory it makes vSAN
+// datastores in), anywhere in a decoded request: a VM's extraConfig in a create, clone,
 // reconfigure or instant clone spec, a host's advanced options, or any other
 // option list. The walk is bounded; a body nested past the bound is refused.
 func runOption(v reflect.Value, depth int) (string, bool) {
@@ -138,7 +167,7 @@ func runOption(v reflect.Value, depth int) (string, bool) {
 	case reflect.Struct:
 		if v.Type() == reflect.TypeOf(types.OptionValue{}) {
 			key := strings.ToLower(strings.TrimSpace(v.FieldByName("Key").String()))
-			if strings.HasPrefix(key, "run.") || strings.HasPrefix(key, "guestinfo.") {
+			if strings.HasPrefix(key, "run.") || strings.HasPrefix(key, "guestinfo.") || strings.HasPrefix(key, "vcsim.") {
 				return v.FieldByName("Key").String(), true
 			}
 		}

@@ -442,3 +442,190 @@ func TestFileManagersRefused(t *testing.T) {
 		}
 	}
 }
+
+// escapeName is an entity name that climbs from wherever vcsim joins it to
+// dir.
+func escapeName(dir, last string) string {
+	return strings.Repeat("../", 40) + strings.TrimPrefix(filepath.ToSlash(dir), "/") + "/" + last
+}
+
+// Names a client gives a VM, a datacenter or vcsim's own settings cannot
+// put a file or directory outside the instance's temporary directory: not
+// through a snapshot, a new disk, a VM's own files or a vSAN datastore made
+// when vSAN is turned on or a host is added.
+func TestEntityNamesStayInsideDatastore(t *testing.T) {
+	canary := t.TempDir()
+	e := startWith(t, topology.Phase1("names"), sim.Options{})
+	if err := e.login("administrator@vsphere.local", "VMware1!"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	f := find.NewFinder(e.client, true)
+	dc, err := f.DefaultDatacenter(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetDatacenter(dc)
+	vms, err := f.VirtualMachineList(ctx, "*")
+	if err != nil || len(vms) < 2 {
+		t.Fatalf("VMs: %v", err)
+	}
+	wait := func(task *object.Task, err error) error {
+		if err != nil {
+			return err
+		}
+		return task.Wait(ctx)
+	}
+
+	// a renamed VM, then a snapshot and a new disk named after it
+	vm := vms[0]
+	_ = wait(vm.Rename(ctx, escapeName(canary, "snap-escape")))
+	_ = wait(vm.CreateSnapshot(ctx, "s1", "", false, false))
+	// a VM renamed by reconfigure, then a disk added (its file is named after the VM)
+	other := vms[1]
+	devices, err := other.Device(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scsi, err := devices.FindSCSIController("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := devices.CreateDisk(scsi, types.ManagedObjectReference{}, "")
+	disk.CapacityInKB = 1024
+	_ = wait(other.Reconfigure(ctx, types.VirtualMachineConfigSpec{Name: escapeName(canary, "disk-escape"),
+		DeviceChange: []types.BaseVirtualDeviceConfigSpec{&types.VirtualDeviceConfigSpec{Operation: types.VirtualDeviceConfigSpecOperationAdd, FileOperation: types.VirtualDeviceConfigSpecFileOperationCreate, Device: disk}}}))
+	_ = wait(other.CreateSnapshot(ctx, "s2", "", false, false))
+	// a new VM named to climb out of its datastore
+	folders, _ := dc.Folders(ctx)
+	pool, _ := f.DefaultResourcePool(ctx)
+	_ = wait(folders.VmFolder.CreateVM(ctx, types.VirtualMachineConfigSpec{Name: escapeName(canary, "vm-escape"), GuestId: "otherGuest", Files: &types.VirtualMachineFileInfo{VmPathName: "[cluster-01-vsanDatastore]"}}, pool, nil))
+
+	// vcsim's own home setting is not a client's to change
+	vpx := object.NewOptionManager(e.client, *e.client.ServiceContent.Setting)
+	if err := vpx.Update(ctx, []types.BaseOptionValue{&types.OptionValue{Key: "vcsim.home", Value: canary + "/vsan-escape"}}); err == nil || !fault.Is(err, &types.InvalidArgument{}) {
+		t.Errorf("setting vcsim.home: %v, want InvalidArgument", err)
+	}
+	// a datacenter renamed to climb out, then vSAN turned on and a host added
+	_ = wait(dc.Rename(ctx, escapeName(canary, "dc-escape")))
+	clusters, err := f.ClusterComputeResourceList(ctx, "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cl := range clusters {
+		_ = wait(cl.Reconfigure(ctx, &types.ClusterConfigSpecEx{VsanConfig: &types.VsanClusterConfigInfo{Enabled: types.NewBool(true)}}, true))
+	}
+	folder := object.NewFolder(e.client, e.client.ServiceContent.RootFolder)
+	_, _ = folder.CreateDatacenter(ctx, escapeName(canary, "newdc-escape"))
+
+	if got := listFiles(t, canary); len(got) != 0 {
+		t.Fatalf("files or directories appeared outside the simulator: %v", got)
+	}
+	// every datastore vcsim knows keeps its files under the instance's
+	// temporary directory
+	for _, root := range sim.DatastoreRoots(e.sim) {
+		if rel, err := filepath.Rel(sim.Home(e.sim), root); err != nil || strings.HasPrefix(rel, "..") {
+			t.Errorf("a datastore keeps its files at %s, outside %s", root, sim.Home(e.sim))
+		}
+	}
+}
+
+// Adding a host is refused: the scenario decides the hosts, and vcsim's
+// AddHost task panics outside any request, which ends the process.
+func TestAddHostRefused(t *testing.T) {
+	e := startWith(t, topology.Phase1("addhost"), sim.Options{})
+	if err := e.login("administrator@vsphere.local", "VMware1!"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	f := find.NewFinder(e.client, true)
+	dc, err := f.DefaultDatacenter(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetDatacenter(dc)
+	clusters, err := f.ClusterComputeResourceList(ctx, "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := types.HostConnectSpec{HostName: "added.example.invalid", UserName: "root", Password: "x"}
+	if _, err := clusters[0].AddHost(ctx, spec, true, nil, nil); err == nil || !fault.Is(err, &types.NotSupported{}) {
+		t.Errorf("AddHost_Task: %v, want NotSupported", err)
+	}
+	folders, err := dc.Folders(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := folders.HostFolder.AddStandaloneHost(ctx, spec, true, nil, nil); err == nil || !fault.Is(err, &types.NotSupported{}) {
+		t.Errorf("AddStandaloneHost_Task: %v, want NotSupported", err)
+	}
+}
+
+// vcsim's own loopback listener refuses what the API listener refuses: an
+// oversized or deeply nested body never reaches vcsim's decoder.
+func TestLoopbackListenerLimits(t *testing.T) {
+	e := startWith(t, topology.Phase1("loopback"), sim.Options{})
+	base := sim.InternalURL(e.sim)
+	status, _, _ := rawPost(t, base+"/sdk", strings.Repeat("x", 10<<20))
+	if status != http.StatusRequestEntityTooLarge {
+		t.Errorf("a 10 MiB body on the loopback listener: %d, want 413", status)
+	}
+	status, _, _ = rawPost(t, base+"/sdk", strings.Repeat("<a>", 50_000)+strings.Repeat("</a>", 50_000))
+	if status != http.StatusBadRequest {
+		t.Errorf("a 50,000-deep body on the loopback listener: %d, want 400", status)
+	}
+	// and still serves what it served
+	status, body, _ := rawPost(t, base+"/sdk", `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><RetrieveServiceContent xmlns="urn:vim25"><_this type="ServiceInstance">ServiceInstance</_this></RetrieveServiceContent></soapenv:Body></soapenv:Envelope>`)
+	if status != http.StatusOK || !bytes.Contains(body, []byte("RetrieveServiceContentResponse")) {
+		t.Errorf("RetrieveServiceContent on the loopback listener: %d %.200s", status, body)
+	}
+}
+
+// The OVF manager is refused like the import and export it serves: its
+// descriptor parser has no depth limit and panics on a minimal descriptor.
+func TestOvfManagerRefused(t *testing.T) {
+	e := startWith(t, topology.Phase1("ovf"), sim.Options{})
+	if err := e.login("administrator@vsphere.local", "VMware1!"); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{
+		`<CreateImportSpec xmlns="urn:vim25"><_this type="OvfManager">OvfManager</_this><ovfDescriptor>&lt;Envelope/&gt;</ovfDescriptor><resourcePool type="ResourcePool">resgroup-1</resourcePool><datastore type="Datastore">datastore-1</datastore><cisp><locale></locale><deploymentOption></deploymentOption><entityName>x</entityName></cisp></CreateImportSpec>`,
+		`<ParseDescriptor xmlns="urn:vim25"><_this type="OvfManager">OvfManager</_this><ovfDescriptor>&lt;Envelope/&gt;</ovfDescriptor><pdp><locale></locale><deploymentOption></deploymentOption></pdp></ParseDescriptor>`,
+	} {
+		status, body := e.post("/sdk", `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body>`+op+`</soapenv:Body></soapenv:Envelope>`)
+		if status != http.StatusInternalServerError || !bytes.Contains(body, []byte("NotSupported")) {
+			t.Errorf("%.40s: %d %.300s, want NotSupported", op, status, body)
+		}
+	}
+}
+
+// A refused call answers with the fault and text a vCenter gives, and a
+// call without a session is answered NotAuthenticated first. Without the
+// listener in front, an oversized body is still 413.
+func TestRefusalsAnswerAsVCenter(t *testing.T) {
+	e := startWith(t, topology.Phase1("faults"), sim.Options{Credentials: map[string]string{"u": "p"}})
+	envelope := func(op string) string {
+		return `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body>` + op + `</soapenv:Body></soapenv:Envelope>`
+	}
+	mkdir := envelope(`<MakeDirectory xmlns="urn:vim25"><_this type="FileManager">FileManager</_this><name>[x] y</name></MakeDirectory>`)
+	reconfig := envelope(`<ReconfigVM_Task xmlns="urn:vim25"><_this type="VirtualMachine">vm-1</_this><spec><extraConfig><key>RUN.container</key><value xsi:type="xsd:string" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">x</value></extraConfig></spec></ReconfigVM_Task>`)
+	for name, req := range map[string]string{"MakeDirectory": mkdir, "ReconfigVM_Task": reconfig} {
+		_, body, _ := rawPost(t, e.srv.URL+"/sdk", req)
+		if !bytes.Contains(body, []byte("NotAuthenticated")) {
+			t.Errorf("%s without a session: %.300s, want NotAuthenticated", name, body)
+		}
+	}
+	_, body, _ := rawPost(t, e.srv.URL+"/sdk", envelope(`<LoginByToken xmlns="urn:vim25"><_this type="SessionManager">SessionManager</_this></LoginByToken>`))
+	if !bytes.Contains(body, []byte("<faultstring>Cannot complete login due to an incorrect user name or password.</faultstring>")) {
+		t.Errorf("LoginByToken: %.300s", body)
+	}
+	if err := e.login("u", "p"); err != nil {
+		t.Fatal(err)
+	}
+	if _, body := e.post("/sdk", mkdir); !bytes.Contains(body, []byte("<faultstring>The operation is not supported on the object.</faultstring>")) {
+		t.Errorf("MakeDirectory: %.300s", body)
+	}
+	if status, _ := e.post("/sdk", strings.Repeat("x", serve.MaxRequestBody+1)); status != http.StatusRequestEntityTooLarge {
+		t.Errorf("an oversized body straight to the handler: %d, want 413", status)
+	}
+}

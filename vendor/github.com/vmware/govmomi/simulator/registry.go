@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"reflect"
 	"slices"
 	"strconv"
@@ -74,9 +75,13 @@ type Registry struct {
 	Handler   func(*Context, *Method) (mo.Reference, types.BaseMethodFault)
 	Cookie    func(*Context) string
 
-	// FileRoot, when set, is the directory under which a datastore whose
-	// URL is not an absolute local path keeps its files (vcsimulator local
-	// change; upstream uses the working directory).
+	// HandlerFaultString, when set, gives the fault string sent with a fault
+	// Handler returns (vcsimulator local change; upstream sends none).
+	HandlerFaultString func(types.BaseMethodFault) string
+
+	// FileRoot, when set, is the directory every datastore keeps its files
+	// under (vcsimulator local change; upstream uses the datastore URL as
+	// given, relative to the working directory when it is not absolute).
 	FileRoot string
 
 	tagManager tagManager
@@ -725,3 +730,14 @@ type nopLocker struct{}
 
 func (*nopLocker) Lock()   {}
 func (*nopLocker) Unlock() {}
+
+// confine returns dir if it is inside FileRoot, and otherwise the same path
+// placed under FileRoot/datastore-files (vcsimulator local change).
+func (r *Registry) confine(dir string) string {
+	root := path.Clean(r.FileRoot)
+	dir = path.Clean(dir)
+	if dir == root || strings.HasPrefix(dir, root+"/") {
+		return dir
+	}
+	return path.Join(root, "datastore-files", path.Clean("/"+dir))
+}
