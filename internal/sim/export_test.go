@@ -69,3 +69,12 @@ func HandlerType(s *Simulator, ref types.ManagedObjectReference) string {
 	}
 	return ""
 }
+
+// HandlerCount is the number of update listeners in vcsim's registry.
+func HandlerCount(s *Simulator) int {
+	reg := reflect.ValueOf(s.model.Service.Context.Map).Elem()
+	lock := (*sync.Mutex)(unsafe.Pointer(reg.FieldByName("m").UnsafeAddr()))
+	lock.Lock()
+	defer lock.Unlock()
+	return reg.FieldByName("handlers").Len()
+}

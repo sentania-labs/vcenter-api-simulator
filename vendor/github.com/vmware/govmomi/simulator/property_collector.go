@@ -41,6 +41,41 @@ func NewPropertyCollector(ref types.ManagedObjectReference) object.Reference {
 	return s
 }
 
+// collectorListener is a collector as the registry's update listener.
+// Local change: every session has its own instance of the default collector
+// under one reference, and the registry keys listeners by reference, so the
+// last of them to listen replaced the others. The default collector's
+// listener is keyed by its session as well.
+type collectorListener struct {
+	*PropertyCollector
+	key types.ManagedObjectReference
+}
+
+func (l collectorListener) Reference() types.ManagedObjectReference { return l.key }
+
+// collectorListenerKey is the listener key of the collector self in the
+// session with the given key.
+func collectorListenerKey(m *Registry, session string, self types.ManagedObjectReference) types.ManagedObjectReference {
+	if session != "" && self == m.content().PropertyCollector {
+		self.Value += "@" + session
+	}
+	return self
+}
+
+func (pc *PropertyCollector) listener(ctx *Context) collectorListener {
+	session := ""
+	if ctx.Session != nil {
+		session = ctx.Session.Key
+	}
+	return collectorListener{pc, collectorListenerKey(ctx.Map, session, pc.Self)}
+}
+
+// Listen registers pc for the inventory's creates, changes and removals.
+func (pc *PropertyCollector) Listen(ctx *Context) { ctx.Map.AddHandler(pc.listener(ctx)) }
+
+// Unlisten removes the listener of pc's reference and session.
+func (pc *PropertyCollector) Unlisten(ctx *Context) { ctx.Map.RemoveHandler(pc.listener(ctx)) }
+
 var errMissingField = errors.New("missing field")
 var errEmptyField = errors.New("empty field")
 var errInvalidField = errors.New("invalid field")
@@ -603,7 +638,7 @@ func (pc *PropertyCollector) DestroyPropertyCollector(ctx *Context, c *types.Des
 		ctx.Session.Remove(ctx, ref)
 	}
 
-	ctx.Map.RemoveHandler(pc)
+	pc.Unlisten(ctx)
 	ctx.Session.Remove(ctx, c.This)
 
 	body.Res = &types.DestroyPropertyCollectorResponse{}
@@ -930,9 +965,9 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 	}
 
 	if r.Version == "" {
-		ctx.Map.AddHandler(pc) // Listen for create, update, delete of managed objects
-		apply()                // Collect current state
-		set.Version = "-"      // Next request with Version set will wait via loop below
+		pc.Listen(ctx)    // Listen for create, update, delete of managed objects
+		apply()           // Collect current state
+		set.Version = "-" // Next request with Version set will wait via loop below
 		if body.Res != nil {
 			pc.pending = pageUpdateSet(body.Res.Returnval, maxObject)
 		}

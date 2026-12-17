@@ -72,7 +72,7 @@ func (p *propertyCollector) restartSnapshot(ctx *simulator.Context) {
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
 	filters := append([]types.ManagedObjectReference(nil), p.delegate().Filter...)
-	ctx.Map.RemoveHandler(p.delegate())
+	p.delegate().Unlisten(ctx)
 	p.active = &simulator.PropertyCollector{PropertyCollector: mo.PropertyCollector{Self: p.Self}}
 	for _, ref := range filters {
 		old, ok := ctx.Session.Get(ref).(*simulator.PropertyFilter)
@@ -454,7 +454,7 @@ func (p *propertyCollector) park(ctx *simulator.Context, req *types.WaitForUpdat
 			if p.destroyed {
 				// Destroy removed the listener before vcsim's snapshot
 				// added it back.
-				ctx.Map.RemoveHandler(delegate)
+				delegate.Unlisten(ctx)
 			}
 			fault := p.wakeOutcome(req, wake)
 			p.waitMu.Unlock()

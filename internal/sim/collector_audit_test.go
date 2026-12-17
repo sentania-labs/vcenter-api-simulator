@@ -4,15 +4,19 @@ import (
 	"context"
 	"testing"
 
+	"github.com/vmware/govmomi/session"
+	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/types"
+
+	"github.com/sentania/vcenter-api-simulator/internal/sim"
 )
 
 // Tests for the collector findings of the v0.7.1 correctness audit.
 
-func createFilter(t *testing.T, e *env, pc types.ManagedObjectReference, spec types.PropertyFilterSpec) types.ManagedObjectReference {
+func createFilter(t *testing.T, c *vim25.Client, pc types.ManagedObjectReference, spec types.PropertyFilterSpec) types.ManagedObjectReference {
 	t.Helper()
-	f, err := methods.CreateFilter(context.Background(), e.client, &types.CreateFilter{This: pc, Spec: spec})
+	f, err := methods.CreateFilter(context.Background(), c, &types.CreateFilter{This: pc, Spec: spec})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,11 +55,11 @@ func TestNewListViewFilterIsCollected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	createFilter(t, e, pc, vmNameSpec(types.ObjectSpec{Obj: a}))
+	createFilter(t, e.client, pc, vmNameSpec(types.ObjectSpec{Obj: a}))
 	version, got := waitOnce(t, e.client, pc, "")
 	wantKinds(t, "snapshot", got, a, types.ObjectUpdateKindEnter)
 
-	createFilter(t, e, pc, vmNameSpec(throughListView(view.Returnval)))
+	createFilter(t, e.client, pc, vmNameSpec(throughListView(view.Returnval)))
 	version, got = waitOnce(t, e.client, pc, version)
 	wantKinds(t, "new filter", got, b, types.ObjectUpdateKindEnter)
 	if len(got) != 1 {
@@ -65,4 +69,64 @@ func TestNewListViewFilterIsCollected(t *testing.T) {
 	rename(t, e.client, b, "audit-renamed")
 	_, got = waitOnce(t, e.client, pc, version)
 	wantKinds(t, "rename", got, b, types.ObjectUpdateKindModify)
+}
+
+// #78: every session has its own instance of the default collector under one
+// reference. Each keeps receiving changes whichever of them synchronized
+// last, and a session's listener goes with its logout.
+func TestDefaultCollectorsListenPerSession(t *testing.T) {
+	e := start(t, "audit-two-sessions")
+	listeners := sim.HandlerCount(e.sim)
+	other, _ := secondSession(t, e)
+	pc := e.client.ServiceContent.PropertyCollector
+	vms := e.cl().VMs[:4]
+	var objects []types.ObjectSpec
+	for _, vm := range vms {
+		objects = append(objects, types.ObjectSpec{Obj: vm})
+	}
+	clients := []*vim25.Client{e.client, other}
+	versions := make([]string, len(clients))
+	snapshot := func(i int) {
+		t.Helper()
+		version, got := waitOnce(t, clients[i], pc, "")
+		for _, vm := range vms {
+			wantKinds(t, "snapshot", got, vm, types.ObjectUpdateKindEnter)
+		}
+		versions[i] = version
+	}
+	renamed := 0
+	bothSeeRename := func(label string) {
+		t.Helper()
+		renamed++
+		rename(t, e.client, vms[0], "audit-two-"+string(rune('a'+renamed)))
+		for i, c := range clients {
+			version, got := waitOnce(t, c, pc, versions[i])
+			wantKinds(t, label+", session "+string(rune('A'+i)), got, vms[0], types.ObjectUpdateKindModify)
+			versions[i] = version
+		}
+	}
+	for i, c := range clients {
+		createFilter(t, c, pc, vmNameSpec(objects...))
+		snapshot(i)
+	}
+	bothSeeRename("after both snapshots")
+	snapshot(0)
+	bothSeeRename("after A resynchronized")
+	snapshot(1)
+	bothSeeRename("after B resynchronized")
+	snapshot(0)
+	bothSeeRename("after A resynchronized again")
+
+	if err := session.NewManager(other).Logout(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rename(t, e.client, vms[0], "audit-two-last")
+	_, got := waitOnce(t, e.client, pc, versions[0])
+	wantKinds(t, "after B logged out", got, vms[0], types.ObjectUpdateKindModify)
+	if err := session.NewManager(e.client).Logout(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := sim.HandlerCount(e.sim); n > listeners {
+		t.Fatalf("%d update listeners after both sessions logged out, want the %d from before", n, listeners)
+	}
 }

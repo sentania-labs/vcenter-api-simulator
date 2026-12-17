@@ -205,6 +205,10 @@ func (s *SessionManager) Logout(ctx *Context, _ *types.Logout) soap.HasFault {
 		}
 	}
 
+	// Local change: the session's default collector listens under a key of
+	// its own (see collectorListener); it ends with the session.
+	ctx.Map.RemoveHandler(collectorListener{key: collectorListenerKey(ctx.Map, session.Key, pc)})
+
 	ctx.postEvent(&types.UserLogoutSessionEvent{
 		IpAddress: session.IpAddress,
 		UserAgent: session.UserAgent,
@@ -228,6 +232,8 @@ func (s *SessionManager) TerminateSession(ctx *Context, req *types.TerminateSess
 			return body
 		}
 		s.delSession(id)
+		// Local change: as in Logout.
+		ctx.Map.RemoveHandler(collectorListener{key: collectorListenerKey(ctx.Map, id, ctx.Map.content().PropertyCollector)})
 	}
 
 	body.Res = new(types.TerminateSessionResponse)

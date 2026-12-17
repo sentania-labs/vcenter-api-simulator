@@ -279,6 +279,15 @@ reapply each if upstream still needs it and run the tests it names:
   `applyFilter` once a collection succeeds. The wait loop runs a round when a
   filter is uncollected, even with no inventory change, and collects that
   filter whatever `mayGain` says. Test: `TestNewListViewFilterIsCollected`.
+- **Each session's default collector listens for itself**
+  (`simulator/property_collector.go`, `simulator/session_manager.go`). Every
+  session has its own instance of the default collector under one reference,
+  and the registry keys update listeners by reference, so the last session to
+  synchronize took the listener from the others. A collector now registers
+  through `Listen` and `Unlisten` as a `collectorListener`, whose key for the
+  default collector also carries the session key. `Logout` and
+  `TerminateSession` remove that listener. Test:
+  `TestDefaultCollectorsListenPerSession`.
 
 View re-entry (a ListView filter still collects its whole view when the view
 changes) and XML copy reduction remain separate follow-ups.
