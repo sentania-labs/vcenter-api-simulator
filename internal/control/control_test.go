@@ -1431,6 +1431,30 @@ func TestStartupRefusesSavedNoVSANScenario(t *testing.T) {
 	}
 }
 
+func TestHistoryKeepsLatest500AcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	clk := &clock{t: time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)}
+	c := newCtlAt(t, small(t), dir, "history", clk.now)
+	for i := range 506 {
+		clk.add(time.Second)
+		c.SetPaused(i%2 == 0)
+	}
+	before := c.History()
+	if len(before) != 500 || c.Home().HistoryCount != 500 {
+		t.Fatalf("live history has %d entries, want 500", len(before))
+	}
+	if !before[0].At.Equal(clk.now()) || !before[499].At.Equal(clk.now().Add(-499*time.Second)) {
+		t.Fatal("live history did not keep the newest entries")
+	}
+	c.Close()
+
+	clk.add(time.Second)
+	after := newCtlAt(t, small(t), dir, "history", clk.now).History()
+	if len(after) != 500 || !after[0].At.Equal(clk.now()) || after[1] != before[0] || after[499] != before[498] {
+		t.Fatal("restarted history did not keep the newest entries and add the startup event")
+	}
+}
+
 // What was changed survives a restart; what was only scheduled does not,
 // and the history says so.
 func TestStateSurvivesRestart(t *testing.T) {

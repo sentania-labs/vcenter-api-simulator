@@ -208,7 +208,11 @@ func New(opts Options) (*Controller, error) {
 	}
 	fromFile := true
 	if st != nil {
-		c.timeline = st.Timeline
+		timeline := st.Timeline
+		if len(timeline) > historyLimit {
+			timeline = timeline[len(timeline)-historyLimit:]
+		}
+		c.timeline = append([]TimelineEntry(nil), timeline...)
 		c.seq = st.Seq
 		if st.Source == opts.SourceHash && st.Scenario != nil {
 			restored, err := decodeScenarioJSON(st.Scenario, opts.Scenario)
@@ -285,10 +289,10 @@ func New(opts Options) (*Controller, error) {
 	if st != nil && fromFile {
 		started = "The scenario file was changed, so the simulator started again from the file. It has " + plural(cl, "cluster") + ", " + plural(h, "host") + " and " + plural(v, "VM") + "."
 	}
-	c.timeline = append(c.timeline, TimelineEntry{At: c.now(), Text: started})
+	c.addHistory(started)
 	if st != nil {
 		for _, s := range st.Scheduled {
-			c.timeline = append(c.timeline, TimelineEntry{At: c.now(), Text: fmt.Sprintf("Not done: the change scheduled for %s (%s) was dropped because the simulator restarted.", timeToken(s.At), lower1(s.Text))})
+			c.addHistory(fmt.Sprintf("Not done: the change scheduled for %s (%s) was dropped because the simulator restarted.", timeToken(s.At), lower1(s.Text)))
 		}
 	}
 	c.save()
@@ -703,16 +707,12 @@ func (c *Controller) persist() error {
 	if err != nil {
 		return err
 	}
-	tl := c.timeline
-	if len(tl) > 500 {
-		tl = tl[len(tl)-500:]
-	}
 	var waiting []persistedSchedule
 	for _, s := range c.sched {
 		waiting = append(waiting, persistedSchedule{At: s.At, Text: s.Text})
 	}
 	out, err := json.MarshalIndent(persisted{Version: r.version, AppliedAt: r.at, Source: c.opts.SourceHash,
-		Scenario: b, Seq: c.seq, Scheduled: waiting, Timeline: tl}, "", " ")
+		Scenario: b, Seq: c.seq, Scheduled: waiting, Timeline: c.timeline}, "", " ")
 	if err != nil {
 		return err
 	}

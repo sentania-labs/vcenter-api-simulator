@@ -114,9 +114,17 @@ func whyFailed(err error) (why, fix string) {
 	return upper1(strings.TrimSuffix(msg, ".")) + ".", "Nothing was changed. Check the values, then try again."
 }
 
-// addHistory appends one line to the history. c.mu is held.
+const historyLimit = 500
+
+// addHistory appends one line to the history. c.mu is held, or the caller is New.
 func (c *Controller) addHistory(text string) {
-	c.timeline = append(c.timeline, TimelineEntry{At: c.now(), Text: text})
+	entry := TimelineEntry{At: c.now(), Text: text}
+	if len(c.timeline) == historyLimit {
+		copy(c.timeline, c.timeline[1:])
+		c.timeline[historyLimit-1] = entry
+		return
+	}
+	c.timeline = append(c.timeline, entry)
 }
 
 // SetPaused stops (true) or resumes (false) the simulated vCenter: while
