@@ -1431,6 +1431,45 @@ func TestStartupRefusesSavedNoVSANScenario(t *testing.T) {
 	}
 }
 
+func TestDataDirectoryAllowsOneWriter(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{Scenario: small(t), SourceHash: "writer", DataDir: dir}
+	first, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	other := opts
+	other.DataDir = alias
+	second, err := New(other)
+	if second != nil {
+		second.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("second controller with the same data directory: %v", err)
+	}
+
+	first.Close()
+	second, err = New(other)
+	if err != nil {
+		t.Fatalf("start after the first controller closed: %v", err)
+	}
+	defer second.Close()
+	first.Close() // Cleanup may call Close after another controller took over.
+	third, err := New(opts)
+	if third != nil {
+		third.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("second Close released the new controller's lock: %v", err)
+	}
+}
+
 func TestHistoryKeepsLatest500AcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	clk := &clock{t: time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)}

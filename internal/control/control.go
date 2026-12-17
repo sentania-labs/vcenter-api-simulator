@@ -68,6 +68,9 @@ type Options struct {
 	SessionTimeout time.Duration
 	AnyLogin       bool
 	Certificate    *serve.Certificate
+	// PrepareCertificate configures the API certificate and may start the
+	// discovery listener after the data directory is locked.
+	PrepareCertificate func() (*serve.Certificate, error)
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 
@@ -102,6 +105,8 @@ const DefaultReportURL = "https://github.com/sentania-labs/vcenter-api-simulator
 // set-up gives it a password; nothing accepts it before then.
 const DefaultUsername = "administrator@vsphere.local"
 
+var errDataDirectoryInUse = errors.New("data directory is already in use")
+
 // running is one built vCenter.
 type running struct {
 	version int
@@ -123,12 +128,15 @@ type Controller struct {
 	cat  *catalog.Catalog
 	now  func() time.Time
 
-	cur    atomic.Pointer[running]
-	paused atomic.Bool
-	Log    *activity.Log
-	auth   *credentials.Store
-	tools  *toolbook
-	trust  *sim.TrustSource
+	cur       atomic.Pointer[running]
+	paused    atomic.Bool
+	Log       *activity.Log
+	auth      *credentials.Store
+	tools     *toolbook
+	trust     *sim.TrustSource
+	dataLock  *os.File
+	closeOnce sync.Once
+	stopping  atomic.Bool
 
 	// Capture is the request capture, when the process has one. The
 	// Requests screen and Home read it.
@@ -174,7 +182,7 @@ type Controller struct {
 }
 
 // New builds the simulated vCenter and the control plane around it.
-func New(opts Options) (*Controller, error) {
+func New(opts Options) (_ *Controller, retErr error) {
 	cat, err := catalog.Load()
 	if err != nil {
 		return nil, err
@@ -187,6 +195,24 @@ func New(opts Options) (*Controller, error) {
 	}
 	now := opts.Now
 	c := &Controller{opts: opts, cat: cat, now: func() time.Time { return now().UTC() }, base: opts.Scenario, signins: map[string]time.Time{}}
+	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
+		return nil, err
+	}
+	c.dataLock, err = lockDataDirectory(opts.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("control: lock data directory %s: %w", opts.DataDir, err)
+	}
+	defer func() {
+		if retErr != nil {
+			c.dataLock.Close()
+		}
+	}()
+	if opts.PrepareCertificate != nil {
+		c.opts.Certificate, err = opts.PrepareCertificate()
+		if err != nil {
+			return nil, err
+		}
+	}
 	c.started = c.now()
 	c.tools = newToolbook()
 	if opts.LookupTrustFile != "" {
@@ -387,8 +413,17 @@ func dropVanishedHostVersions(sc *scenario.Scenario) {
 
 // Close stops the running vCenter and every scheduled change.
 func (c *Controller) Close() {
-	c.closeLife()
+	c.closeOnce.Do(c.close)
+}
+
+func (c *Controller) close() {
 	c.mu.Lock()
+	c.stopping.Store(true)
+	if c.lifeStop != nil {
+		close(c.lifeStop)
+		c.lifeStop = nil
+	}
+	c.saveLife(true)
 	for _, s := range c.sched {
 		if s.timer != nil {
 			s.timer.Stop()
@@ -412,6 +447,7 @@ func (c *Controller) Close() {
 	for s := range left {
 		s.Close()
 	}
+	c.dataLock.Close()
 }
 
 // drain lets a replaced vCenter keep answering the requests that were in
@@ -472,6 +508,9 @@ func (c *Controller) Probe() http.Handler {
 // records each request with the reason it was answered as it was, keeps the
 // list of connected tools, and refuses every connection while paused.
 func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if c.stopping.Load() {
+		panic(http.ErrAbortHandler)
+	}
 	cur := c.cur.Load()
 	if r.UserAgent() == checkAgent {
 		if c.paused.Load() {
@@ -760,6 +799,9 @@ func (c *Controller) loadSignins() {
 func (c *Controller) noteSignin(user string, at time.Time) {
 	c.signMu.Lock()
 	defer c.signMu.Unlock()
+	if c.stopping.Load() {
+		return
+	}
 	c.signins[user] = at
 	c.saveSignins(false)
 }

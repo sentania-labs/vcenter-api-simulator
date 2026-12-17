@@ -88,6 +88,9 @@ func (c *Controller) regPath() string { return c.opts.DataDir + "/registry.json"
 // or called a failure because it could not be saved: Home says that the
 // state is unsaved until a later save succeeds.
 func (c *Controller) save() {
+	if c.stopping.Load() {
+		return
+	}
 	// The scenario may name a new seed. Never persist it until its matching
 	// identities are durable, even if the smaller scenario write would fit.
 	err := c.reg.Save()
