@@ -150,6 +150,11 @@ type Controller struct {
 	// deployment, so it cannot be changed here.
 	ConsoleManaged func() bool
 
+	// answers kept for retried submissions (TaskSubmit); subMu is taken
+	// before mu, never under it
+	subMu     sync.Mutex
+	submitted []submission
+
 	mu       sync.Mutex // guards everything below
 	reg      *registry.Registry
 	base     *scenario.Scenario

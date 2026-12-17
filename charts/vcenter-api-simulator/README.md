@@ -63,7 +63,10 @@ refuses `admin.ingress.enabled` without the Service and without a host. Add the
 name the console is reached by to `admin.allowedHosts`, and use TLS
 (`admin.ingress.tls.enabled` and `admin.ingress.tls.secretName`). Set
 `admin.existingSecret` (a Secret with key `password`) to supply the console
-password yourself.
+password yourself. Without it, a console exposed with `admin.service.enabled`
+or `admin.exposeToPodNetwork` asks its first visitor for a claim code before a
+password can be chosen: read it from the pod's log (`kubectl logs`, the line
+that says `claim code`).
 
 ## Certificates
 

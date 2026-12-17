@@ -119,7 +119,12 @@ account is the only way to sign in.
 
 **The console has its own password**, separate from the vCenter accounts. The
 first visit asks for it (at least 8 characters). It is kept as a hash in
-`console-password`, and can be changed on Security. Set `VCSIM_ADMIN_PASSWORD`
+`console-password`, and can be changed on Security. When the console listens
+beyond loopback (`-admin` on any other address, as in the container image) and
+has no password yet, the first visit also asks for a claim code, so that the
+console does not belong to whichever client reaches it first. The simulator
+prints the code to its log at start (the line says `claim code`), anew at each
+start until a password is chosen. Set `VCSIM_ADMIN_PASSWORD`
 (the chart's `admin.existingSecret`) to supply it instead. A supplied password
 wins: if it differs from the stored one, the stored one is replaced at the next
 start, console sessions end and one log line (never the value) says so. The

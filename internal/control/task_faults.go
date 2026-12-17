@@ -157,9 +157,8 @@ func planFault(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 			}
 			cond.To = &to
 		}
-		c.seq++
-		cond.ID = c.seq
 		next := clone(c.applied().sc)
+		cond.ID = c.newConditionID(next.Conditions)
 		next.Conditions = append(next.Conditions, cond)
 		if _, err := c.applyScenario(next, false); err != nil {
 			return nil, err

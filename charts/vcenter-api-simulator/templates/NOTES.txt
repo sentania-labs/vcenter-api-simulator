@@ -21,6 +21,10 @@ Control console (password protected; {{ if .Values.admin.service.enabled }}the S
   kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "vcsim.fullname" . }} {{ .Values.admin.port }}:{{ .Values.admin.port }}
   open http://127.0.0.1:{{ .Values.admin.port }}/
   Claim the console on first access, or supply admin.existingSecret (its password is applied at every start). Use TLS when exposing it beyond loopback.
+{{- if and (or .Values.admin.service.enabled .Values.admin.exposeToPodNetwork) (not .Values.admin.existingSecret) }}
+  It is reachable on the pod network, so the first access asks for a claim code. It is in the pod's log:
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "vcsim.fullname" . }} | grep "claim code"
+{{- end }}
 {{- if .Values.admin.ingress.enabled }}
   ingress: {{ if .Values.admin.ingress.tls.enabled }}https{{ else }}http{{ end }}://{{ .Values.admin.ingress.host }}/
   {{- if .Values.admin.ingress.tls.enabled }}

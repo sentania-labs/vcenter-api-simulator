@@ -2,10 +2,13 @@ package admin
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,6 +36,12 @@ const (
 	// minPassword is the shortest console password a person may choose. A
 	// password supplied by the deployment is taken as it is.
 	minPassword = 8
+	// perClientFailures is how many wrong passwords one address may send
+	// in a minute before it is told to wait. allFailures is the ceiling
+	// for every address together, so that guessing from many addresses is
+	// still bounded; it also bounds what is remembered.
+	perClientFailures = 5
+	allFailures       = 50
 )
 
 var writeFile = (*os.File).Write
@@ -47,8 +56,13 @@ type consoleAuth struct {
 	sessions     map[string]consoleSession
 	managed      bool
 	volatileHash []byte
-	failures     []time.Time
-	now          func() time.Time
+	// claimCode, when set, must be given to claim the console. It is set
+	// before the console serves and never changed.
+	claimCode string
+	// failures is when each sender last sent wrong passwords, by address
+	// (behind a proxy every client shares the proxy's).
+	failures map[string][]time.Time
+	now      func() time.Time
 	// accountNeeded reports whether first-run set-up still has a second
 	// step: choosing the password tools sign in with.
 	accountNeeded func() bool
@@ -78,6 +92,31 @@ func newConsoleAuth(dir, seed string) (*consoleAuth, error) {
 		}
 	}
 	return a, nil
+}
+
+// requireClaimCode makes claiming need a code, when there is still a claim
+// to make: the deployment supplied no password and nobody has chosen one.
+// The code is printed to the log, which only whoever runs the simulator can
+// read, and is made anew at each start until the console is claimed.
+func (a *consoleAuth) requireClaimCode() error {
+	if claimed, err := a.claimed(); err != nil || claimed || a.managed {
+		return err
+	}
+	var raw [10]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return err
+	}
+	code := base32.StdEncoding.EncodeToString(raw[:]) // 16 letters and digits
+	a.claimCode = code
+	log.Printf("console: nobody has chosen the console password yet, and the console can be reached from other machines. Its Welcome page asks for this claim code: %s-%s-%s-%s", code[:4], code[4:8], code[8:12], code[12:])
+	return nil
+}
+
+// rightClaimCode reports whether typed is the claim code, however it was
+// typed: in either case, with or without the hyphens.
+func (a *consoleAuth) rightClaimCode(typed string) bool {
+	typed = strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(typed))
+	return subtle.ConstantTimeCompare([]byte(typed), []byte(a.claimCode)) == 1
 }
 
 func (a *consoleAuth) replace(password string) error {
@@ -112,15 +151,9 @@ func (a *consoleAuth) change(current, next, keep string) error {
 	if len([]rune(next)) < minPassword {
 		return errShort
 	}
-	now := a.now()
-	recent := a.failures[:0]
-	for _, t := range a.failures {
-		if now.Sub(t) < time.Minute {
-			recent = append(recent, t)
-		}
-	}
-	a.failures = recent
-	if len(recent) >= 5 {
+	// counted against the session that asks, not against sign-in
+	now, who := a.now(), "session "+keep
+	if a.limited(who, now) {
 		return errRateLimited
 	}
 	hash, err := a.readHash()
@@ -128,9 +161,10 @@ func (a *consoleAuth) change(current, next, keep string) error {
 		return err
 	}
 	if bcrypt.CompareHashAndPassword(hash, []byte(current)) != nil {
-		a.failures = append(a.failures, now)
+		a.failed(who, now)
 		return control.ErrWrongConsolePassword
 	}
+	delete(a.failures, who)
 	if err := a.replace(next); err != nil {
 		return err
 	}
@@ -202,18 +236,44 @@ func (a *consoleAuth) claim(password string) error {
 	return nil
 }
 
-func (a *consoleAuth) login(password string) (string, error) {
+// limited forgets wrong passwords older than a minute, then reports whether
+// client has sent too many since, or everyone together has. a.mu is held.
+func (a *consoleAuth) limited(client string, now time.Time) bool {
+	all := 0
+	for who, times := range a.failures {
+		recent := times[:0]
+		for _, t := range times {
+			if now.Sub(t) < time.Minute {
+				recent = append(recent, t)
+			}
+		}
+		if len(recent) == 0 {
+			delete(a.failures, who)
+			continue
+		}
+		a.failures[who] = recent
+		all += len(recent)
+	}
+	return len(a.failures[client]) >= perClientFailures || all >= allFailures
+}
+
+// failed counts a wrong password against client. a.mu is held.
+func (a *consoleAuth) failed(client string, now time.Time) {
+	if a.failures == nil {
+		a.failures = map[string][]time.Time{}
+	}
+	a.failures[client] = append(a.failures[client], now)
+}
+
+func (a *consoleAuth) login(password string) (string, error) { return a.loginFrom("", password) }
+
+// loginFrom signs in the client at an address. Wrong passwords are counted
+// against that address, so one client guessing does not keep another out.
+func (a *consoleAuth) loginFrom(client, password string) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
-	recent := a.failures[:0]
-	for _, t := range a.failures {
-		if now.Sub(t) < time.Minute {
-			recent = append(recent, t)
-		}
-	}
-	a.failures = recent
-	if len(recent) >= 5 {
+	if a.limited(client, now) {
 		return "", errRateLimited
 	}
 	hash, err := a.readHash()
@@ -221,10 +281,10 @@ func (a *consoleAuth) login(password string) (string, error) {
 		return "", err
 	}
 	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil {
-		a.failures = append(a.failures, now)
+		a.failed(client, now)
 		return "", errCredentials
 	}
-	a.failures = nil
+	delete(a.failures, client)
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
@@ -232,6 +292,17 @@ func (a *consoleAuth) login(password string) (string, error) {
 	token := base64.RawURLEncoding.EncodeToString(raw[:])
 	a.sessions[token] = consoleSession{started: now, active: now}
 	return token, nil
+}
+
+// clientAddr is the address a request came from, without its port. It is
+// the connection's own address: a forwarding header is the sender's to
+// write, so it is not believed.
+func clientAddr(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 func (a *consoleAuth) valid(token string, activity bool) bool {
@@ -279,20 +350,31 @@ func (a *consoleAuth) protectConsole(next http.Handler, secureProxy ...bool) htt
 			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]bool{"claimed": claimed, "authenticated": authenticated, "managed": a.managed,
+				"claimCode":     !claimed && a.claimCode != "",
 				"accountNeeded": a.accountNeeded != nil && a.accountNeeded()})
 			return
 		}
 		if (path == "/api/auth/claim" || path == "/api/auth/login") && r.Method == http.MethodPost {
 			var input struct {
 				Password string `json:"password"`
+				Code     string `json:"code"`
 			}
-			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&input); err != nil {
+			if err := oneJSON(http.MaxBytesReader(w, r.Body, 4096), &input); err != nil {
 				http.Error(w, "invalid request", http.StatusBadRequest)
 				return
 			}
 			if path == "/api/auth/claim" {
+				// a claimed console is refused first: hashing a password
+				// costs work that anyone could ask for
 				err := errShort
-				if len([]rune(input.Password)) >= minPassword {
+				if claimed, statErr := a.claimed(); statErr != nil {
+					err = statErr
+				} else if claimed {
+					err = errClaimed
+				} else if a.claimCode != "" && !a.rightClaimCode(input.Code) {
+					http.Error(w, "claim code required", http.StatusForbidden)
+					return
+				} else if len([]rune(input.Password)) >= minPassword {
 					err = a.claim(input.Password)
 				}
 				if err != nil {
@@ -306,7 +388,7 @@ func (a *consoleAuth) protectConsole(next http.Handler, secureProxy ...bool) htt
 					return
 				}
 			}
-			token, err := a.login(input.Password)
+			token, err := a.loginFrom(clientAddr(r), input.Password)
 			if err != nil {
 				status := http.StatusUnauthorized
 				if errors.Is(err, errRateLimited) {

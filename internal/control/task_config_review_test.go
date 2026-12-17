@@ -32,8 +32,8 @@ func cut(doc, from string) string {
 }
 
 // A document that removes something asks once, when it is scheduled. Once
-// confirmed it runs at its time as it is then, without asking again, also
-// when the inventory changed in between.
+// confirmed it runs at its time as it is then, without asking again, as
+// long as it removes no more than was agreed to.
 func TestScheduledConfigRunsAtItsTime(t *testing.T) {
 	ck := &clock{t: time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)}
 	c := newCtlAt(t, small(t), "", "t", ck.now)

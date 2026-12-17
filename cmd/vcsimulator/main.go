@@ -299,7 +299,7 @@ func run() error {
 			fmt.Printf("vcsimulator: control console not started: %v (set -admin to another address)\n", err)
 			*adminAddr = ""
 		default:
-			adminHandler, err := admin.ProtectedHandler(ctl, strings.Split(*adminHosts, ","), *dataDir, os.Getenv("VCSIM_ADMIN_PASSWORD"), *adminSecure)
+			adminHandler, err := admin.ProtectedHandler(ctl, strings.Split(*adminHosts, ","), *dataDir, os.Getenv("VCSIM_ADMIN_PASSWORD"), *adminSecure, !loopback(ln.Addr().String()))
 			if err != nil {
 				return err
 			}
@@ -378,9 +378,16 @@ func endpointName(names string) string {
 	return "localhost"
 }
 
-func adminNote(addr string) string {
+// loopback reports whether a listen address can only be reached from this
+// host.
+func loopback(addr string) bool {
 	host, _, _ := net.SplitHostPort(addr)
-	if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+	ip := net.ParseIP(host)
+	return host == "localhost" || (ip != nil && ip.IsLoopback())
+}
+
+func adminNote(addr string) string {
+	if loopback(addr) {
 		return "loopback only"
 	}
 	return "reachable beyond this host: use TLS when accessing remotely"

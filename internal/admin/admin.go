@@ -103,11 +103,15 @@ func Handler(c *control.Controller, allowedHosts []string) http.Handler {
 			Params    json.RawMessage `json:"params"`
 			At        *time.Time      `json:"at"`
 			Confirmed bool            `json:"confirmed"`
+			// Submission names this press of the button. A retry that
+			// sends the same name gets the first answer again instead of
+			// making the change a second time. Optional.
+			Submission string `json:"submission"`
 		}
 		if err := decode(r, &req); err != nil {
 			return nil, err
 		}
-		return c.TaskRun(r.PathValue("kind"), req.Params, req.At, req.Confirmed, caller(r))
+		return c.TaskSubmit(req.Submission, r.PathValue("kind"), req.Params, req.At, req.Confirmed, caller(r))
 	})
 	send("POST", "/api/scheduled/{id}/now", func(r *http.Request) (any, error) {
 		id, _ := strconv.Atoi(r.PathValue("id"))
@@ -250,7 +254,7 @@ func Handler(c *control.Controller, allowedHosts []string) http.Handler {
 		out := csv.NewWriter(w)
 		_ = out.Write([]string{"Time", "Asked by", "What was asked for", "Name tools use", "Cluster", "What happened", "Took (ms)"})
 		for _, row := range c.RequestLog() {
-			_ = out.Write([]string{row.Time.Format(time.RFC3339), row.Who, row.T, row.Tech, row.Cluster, row.Label, strconv.FormatFloat(row.Ms, 'f', 1, 64)})
+			_ = out.Write([]string{row.Time.Format(time.RFC3339), csvCell(row.Who), csvCell(row.T), csvCell(row.Tech), csvCell(row.Cluster), csvCell(row.Label), strconv.FormatFloat(row.Ms, 'f', 1, 64)})
 		}
 		out.Flush()
 	})
@@ -297,6 +301,17 @@ func Handler(c *control.Controller, allowedHosts []string) http.Handler {
 	return guard(mux, allowedHosts)
 }
 
+// csvCell is text for a spreadsheet cell. Operation and user names come from
+// whatever called the simulator, and a spreadsheet runs a cell that starts
+// with =, +, - or @ (or a tab or return before one) as a formula, so such a
+// cell gets a leading quote, which a spreadsheet reads as "this is text".
+func csvCell(s string) string {
+	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
+		return "'" + s
+	}
+	return s
+}
+
 // download sets the headers of a file the browser should save, named with
 // today's date.
 func download(w http.ResponseWriter, contentType, name, ext string) {
@@ -319,10 +334,20 @@ func caller(r *http.Request) control.Caller {
 
 // ProtectedHandler requires a console session and keeps host and origin checks
 // on the authentication routes as well as the rest of the console.
-func ProtectedHandler(c *control.Controller, hosts []string, dir, seed string, secureCookie bool) (http.Handler, error) {
+//
+// exposed says the console listens beyond loopback. An exposed console that
+// nobody has claimed, and whose password the deployment does not supply,
+// would belong to the first client to reach it, so it asks for a claim code
+// that is printed to the log (see requireClaimCode).
+func ProtectedHandler(c *control.Controller, hosts []string, dir, seed string, secureCookie, exposed bool) (http.Handler, error) {
 	a, err := newConsoleAuth(dir, seed)
 	if err != nil {
 		return nil, err
+	}
+	if exposed {
+		if err := a.requireClaimCode(); err != nil {
+			return nil, err
+		}
 	}
 	c.ConsolePassword = func(current, next, session string) error {
 		switch err := a.change(current, next, session); {
@@ -357,9 +382,21 @@ func decode(r *http.Request, v any) error {
 	if len(strings.TrimSpace(string(b))) == 0 {
 		return nil
 	}
-	dec := json.NewDecoder(strings.NewReader(string(b)))
-	if err := dec.Decode(v); err != nil {
+	if err := oneJSON(strings.NewReader(string(b)), v); err != nil {
 		return &control.Invalid{Msg: "The console sent something the simulator could not read. Reload the page and try again."}
+	}
+	return nil
+}
+
+// oneJSON reads a body that is one JSON value and nothing else: text after
+// the value is an error, not something to ignore.
+func oneJSON(r io.Reader, v any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("text after the JSON value")
 	}
 	return nil
 }
@@ -405,6 +442,12 @@ func hostName(hostport string) string {
 	return strings.ToLower(h)
 }
 
+// contentPolicy is what a browser may load and run on a console page: only
+// what the console itself serves. Scripts are files of the console's own,
+// never inline. Styles may be inline because the screens set a few on their
+// elements; the empty favicon is a data: address.
+const contentPolicy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
 // guard refuses requests that were not addressed to the console by a name the
 // operator chose (a DNS-rebinding page arrives under its own name), and
 // cross-site writes: a state-changing request must be JSON (which a browser
@@ -419,7 +462,9 @@ func guard(next http.Handler, allowedHosts []string) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", contentPolicy)
 		if !allowed[hostName(r.Host)] {
 			http.Error(w, `{"error":"host not allowed; add it to -admin-allowed-hosts"}`, http.StatusForbidden)
 			return
