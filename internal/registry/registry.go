@@ -44,6 +44,9 @@ type Registry struct {
 	dirty bool
 	doc   document
 	ns    uuid.UUID
+	// repaired and repairedBuilt count the reservations Repair moved, and
+	// of those the ones a build was about to make.
+	repaired, repairedBuilt int
 }
 
 type document struct {
@@ -150,23 +153,19 @@ func (r *Registry) validate() error {
 		}
 		seen[serial] = true
 	}
-	ranges := make([]MorefRange, 0, len(d.Ranges))
+	// Ranges may overlap: builds before v0.6.0 wrote overlapping ones, and
+	// a build makes from each the references it made before (see Repair).
+	var high int64
 	for serial, span := range d.Ranges {
 		// A retired serial can still hold a reservation.
 		if serial < 1 || serial >= d.NextSerial || span.Start < 0 || span.End <= span.Start {
 			return fmt.Errorf("invalid MoRef range for serial %d", serial)
 		}
-		ranges = append(ranges, span)
+		high = max(high, span.End)
 	}
-	sort.Slice(ranges, func(i, j int) bool { return ranges[i].Start < ranges[j].Start })
-	var high int64
-	for _, span := range ranges {
-		if span.Start < high {
-			return errors.New("overlapping MoRef ranges")
-		}
-		high = span.End
-	}
-	if d.MorefHigh != high || high == math.MaxInt64 {
+	// The mark can stand above every range (a build before v0.6.0 could
+	// move a reservation down), never below one.
+	if d.MorefHigh < high || d.MorefHigh == math.MaxInt64 {
 		return errors.New("invalid MoRef high-water mark")
 	}
 	return nil
@@ -297,3 +296,69 @@ func (r *Registry) Retire(clusterKey string) int {
 	}
 	return n
 }
+
+// kinds maps each serial in use to the kind of entity it belongs to ("vm",
+// "host", ...), from its key. A retired serial has none.
+func (r *Registry) kinds() map[int]string {
+	out := make(map[int]string, len(r.doc.Entries))
+	for key, serial := range r.doc.Entries {
+		kind, _, _ := strings.Cut(key, "/")
+		out[serial] = kind
+	}
+	return out
+}
+
+// Repair gives a fresh range above MorefHigh to every reservation that
+// would make the same references as another: two of one kind of entity
+// reserved from the same start. Builds before v0.6.0 wrote such pairs
+// (Activity added VMs while the reference counter sat below reservations
+// that were kept); a build that made both would make one VM reference
+// twice. Of each pair the entity built is kept (built reports it); when
+// neither or both are, the lower serial is. Ranges that only overlap are
+// left alone: their entities get the references they always had, which
+// differ in type where their numbers meet. It returns how many it moved.
+func (r *Registry) Repair(built func(serial int) bool) int {
+	kinds := r.kinds()
+	type at struct {
+		kind  string
+		start int64
+	}
+	groups := map[at][]int{}
+	for serial, span := range r.doc.Ranges {
+		if kind := kinds[serial]; kind != "" {
+			groups[at{kind, span.Start}] = append(groups[at{kind, span.Start}], serial)
+		}
+	}
+	var moved []int
+	for _, serials := range groups {
+		if len(serials) < 2 {
+			continue
+		}
+		sort.Ints(serials)
+		keep := 0
+		for i, serial := range serials {
+			if built(serial) {
+				keep = i
+				break
+			}
+		}
+		moved = append(moved, serials[:keep]...)
+		moved = append(moved, serials[keep+1:]...)
+	}
+	sort.Ints(moved)
+	for _, serial := range moved {
+		span := r.doc.Ranges[serial]
+		start := r.doc.MorefHigh
+		r.SetMorefRange(serial, MorefRange{Start: start, End: start + span.End - span.Start})
+		r.repaired++
+		if built(serial) {
+			r.repairedBuilt++
+		}
+	}
+	return len(moved)
+}
+
+// Repaired reports how many reservations Repair moved since the registry
+// was loaded, and how many of those belong to entities that were built and
+// so got new references.
+func (r *Registry) Repaired() (moved, built int) { return r.repaired, r.repairedBuilt }
