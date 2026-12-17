@@ -1027,9 +1027,11 @@ type handler struct {
 	license     licenseSessions
 	// signedIn holds the keys of sessions an /sdk answer set as the login
 	// cookie: Login, LoginByToken and CloneSession. A clone ticket is never
-	// one of them, though govmomi keeps it in the same session list.
+	// one of them, though govmomi keeps it in the same session list. The
+	// value is when a storage service last answered the session, which
+	// vcsim's own last-active time does not see; zero if never.
 	signedMu sync.Mutex
-	signedIn map[string]struct{}
+	signedIn map[string]time.Time
 	tls      *serve.Certificate
 
 	sim       *Simulator
@@ -1138,7 +1140,7 @@ func (h *handler) expireSOAPSession(r *http.Request) {
 	probe := &simulator.Session{Map: h.registry, Registry: simulator.NewRegistry()}
 	view := probe.Get(sm.Reference()).(*simulator.SessionManager)
 	for _, session := range view.SessionList {
-		if session.Key == cookie.Value && time.Since(session.LastActiveTime) >= timeout {
+		if session.Key == cookie.Value && time.Since(h.lastActive(session)) >= timeout {
 			sm.TerminateSession(&simulator.Context{Session: &simulator.Session{}, Map: h.registry}, &types.TerminateSession{SessionId: []string{session.Key}})
 			return
 		}
@@ -1283,9 +1285,11 @@ func (h *handler) noteLogins(w http.ResponseWriter) {
 		if c.Name == soap.SessionCookieName && c.Value != "" {
 			h.signedMu.Lock()
 			if h.signedIn == nil {
-				h.signedIn = map[string]struct{}{}
+				h.signedIn = map[string]time.Time{}
 			}
-			h.signedIn[c.Value] = struct{}{}
+			if _, ok := h.signedIn[c.Value]; !ok {
+				h.signedIn[c.Value] = time.Time{}
+			}
 			if len(h.signedIn) > 4096 {
 				h.pruneSignedIn()
 			}
