@@ -275,7 +275,12 @@ func Handler(c *control.Controller, allowedHosts []string) http.Handler {
 			// one request per line; a plain text file is what the project's
 			// issue page takes as an attachment
 			download(w, "text/plain; charset=utf-8", "vcsim-"+kind+"-requests", "txt")
-			_ = c.Capture.WriteJSONL(w, kind == "unanswered")
+			if err := c.Capture.WriteJSONL(w, kind == "unanswered"); err != nil {
+				// part of the log did not go out. The answer has begun and
+				// cannot say so any more; cutting the connection is what
+				// tells the client its file is not whole.
+				panic(http.ErrAbortHandler)
+			}
 		})
 	}
 
