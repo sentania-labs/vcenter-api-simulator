@@ -217,3 +217,83 @@ func TestConcurrentFirstWaits(t *testing.T) {
 		wantKinds(t, "after concurrent first waits", got, vm, types.ObjectUpdateKindModify)
 	}
 }
+
+// #101: a set that fills its last page exactly ends there. No page says
+// truncated unless objects remain, and no page is empty, also when the
+// boundary falls between two filters.
+func TestFullLastPageEndsTheSet(t *testing.T) {
+	e := start(t, "audit-full-page")
+	ctx := context.Background()
+	vms := e.cl().VMs[:4]
+	spec := func(refs ...types.ManagedObjectReference) types.PropertyFilterSpec {
+		var objects []types.ObjectSpec
+		for _, ref := range refs {
+			objects = append(objects, types.ObjectSpec{Obj: ref})
+		}
+		return vmNameSpec(objects...)
+	}
+	for _, tc := range []struct {
+		name    string
+		filters []types.PropertyFilterSpec
+		max     int32
+		pages   []int // objects on each page
+	}{
+		{"one page", []types.PropertyFilterSpec{spec(vms...)}, 4, []int{4}},
+		{"two pages", []types.PropertyFilterSpec{spec(vms...)}, 2, []int{2, 2}},
+		{"not a multiple", []types.PropertyFilterSpec{spec(vms...)}, 3, []int{3, 1}},
+		{"two filters, one page", []types.PropertyFilterSpec{spec(vms[:2]...), spec(vms[2:]...)}, 4, []int{4}},
+		{"two filters, boundary between them", []types.PropertyFilterSpec{spec(vms[:2]...), spec(vms[2:]...)}, 2, []int{2, 2}},
+		{"two filters, boundary inside the second", []types.PropertyFilterSpec{spec(vms[:1]...), spec(vms[1:]...)}, 2, []int{2, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			created, err := methods.CreatePropertyCollector(ctx, e.client, &types.CreatePropertyCollector{This: e.client.ServiceContent.PropertyCollector})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pc := created.Returnval
+			for _, f := range tc.filters {
+				createFilter(t, e.client, pc, f)
+			}
+			version := ""
+			entered := map[types.ManagedObjectReference]int{}
+			for i, want := range tc.pages {
+				r, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{This: pc, Version: version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(1), MaxObjectUpdates: tc.max}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				set := r.Returnval
+				if set == nil {
+					t.Fatalf("page %d: no returnval", i+1)
+				}
+				n := 0
+				for _, f := range set.FilterSet {
+					if len(f.ObjectSet) == 0 {
+						t.Errorf("page %d: an empty update for filter %s", i+1, f.Filter)
+					}
+					for _, o := range f.ObjectSet {
+						entered[o.Obj]++
+						n++
+					}
+				}
+				last := i == len(tc.pages)-1
+				if truncated := set.Truncated != nil && *set.Truncated; n != want || truncated == last {
+					t.Fatalf("page %d: %d objects, truncated %v, version %q; want %d objects, truncated %v", i+1, n, truncated, set.Version, want, !last)
+				}
+				version = set.Version
+			}
+			if version != "1" {
+				t.Errorf("the set ended at version %q, want \"1\"", version)
+			}
+			for _, vm := range vms {
+				if entered[vm] != 1 {
+					t.Errorf("%s entered %d times, want once", vm, entered[vm])
+				}
+			}
+			// Nothing is left: the next wait is idle.
+			r, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{This: pc, Version: version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(0), MaxObjectUpdates: tc.max}})
+			if err != nil || r.Returnval != nil {
+				t.Fatalf("after the set: got %+v (err %v), want no returnval", r.Returnval, err)
+			}
+		})
+	}
+}

@@ -940,31 +940,34 @@ func (pc *PropertyCollector) applyFilter(ctx *Context, update *types.UpdateSet, 
 
 // pageUpdateSet limits the given UpdateSet to max number of object updates.
 // nil is returned when not truncated, otherwise the remaining UpdateSet.
+// Local change: the set is split only when updates remain (a set that filled
+// its page exactly was called truncated and left an empty remainder), and a
+// page that is full at a filter boundary does not carry the next filter
+// with no objects.
 func pageUpdateSet(update *types.UpdateSet, max int) *types.UpdateSet {
 	for i := range update.FilterSet {
 		set := update.FilterSet[i].ObjectSet
-		n := len(set)
-		if n+1 > max {
-			update.Truncated = types.NewBool(true)
-			f := types.PropertyFilterUpdate{
-				Filter:    update.FilterSet[i].Filter,
-				ObjectSet: update.FilterSet[i].ObjectSet[max:],
-			}
-			update.FilterSet[i].ObjectSet = update.FilterSet[i].ObjectSet[:max]
-
-			pending := &types.UpdateSet{
-				Version:   "P",
-				FilterSet: []types.PropertyFilterUpdate{f},
-			}
-
-			if len(update.FilterSet) > i {
-				pending.FilterSet = append(pending.FilterSet, update.FilterSet[i+1:]...)
-				update.FilterSet = update.FilterSet[:i+1]
-			}
-
-			return pending
+		if len(set) <= max {
+			max -= len(set)
+			continue
 		}
-		max -= n
+		update.Truncated = types.NewBool(true)
+		pending := &types.UpdateSet{Version: "P"}
+		keep := i
+		if max > 0 {
+			pending.FilterSet = append(pending.FilterSet, types.PropertyFilterUpdate{
+				Filter:    update.FilterSet[i].Filter,
+				ObjectSet: set[max:],
+			})
+			update.FilterSet[i].ObjectSet = set[:max]
+			keep = i + 1
+		} else {
+			pending.FilterSet = append(pending.FilterSet, update.FilterSet[i])
+		}
+		pending.FilterSet = append(pending.FilterSet, update.FilterSet[i+1:]...)
+		update.FilterSet = update.FilterSet[:keep]
+
+		return pending
 	}
 	return nil
 }

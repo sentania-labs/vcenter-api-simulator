@@ -301,6 +301,12 @@ reapply each if upstream still needs it and run the tests it names:
   registers its own cancel (`addCancel`), and `CancelWaitForUpdates` cancels
   all of them. Tests, with `-race`: `TestReviewConcurrentCollectorRace`,
   `TestConcurrentContinuationsShareNoPage`, `TestConcurrentFirstWaits`.
+- **A full last page ends the set** (`simulator/property_collector.go`,
+  `pageUpdateSet`). A set whose objects filled a page exactly was answered
+  as truncated, and the next wait got a page with no objects. The set is now
+  split only when objects remain, and a page that is full at a filter
+  boundary does not carry the next filter with no objects. Tests:
+  `TestFullLastPageEndsTheSet`, `TestVersions`.
 
 View re-entry (a ListView filter still collects its whole view when the view
 changes) and XML copy reduction remain separate follow-ups.
