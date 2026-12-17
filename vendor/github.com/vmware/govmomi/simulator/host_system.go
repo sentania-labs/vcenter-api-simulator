@@ -73,12 +73,14 @@ func NewHostSystem(ctx *Context, host mo.HostSystem) *HostSystem {
 	}
 
 	cfg := new(types.HostConfigInfo)
-	deepCopy(hs.Config, cfg)
+	copyDirect(hs.Config, cfg)
 	hs.Config = cfg
 
 	// copy over the reference advanced options so each host can have it's own, allowing hosts to be configured for
 	// container backing individually
-	deepCopy(esx.AdvancedOptions, &cfg.Option)
+	var option []types.BaseOptionValue
+	copyDirect(esx.AdvancedOptions, &option)
+	cfg.Option = append(cfg.Option, option...)
 
 	// add a supported option to the AdvancedOption manager
 	simOption := types.OptionDef{ElementDescription: types.ElementDescription{Key: advOptContainerBackingImage}}
