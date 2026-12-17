@@ -269,7 +269,7 @@ func TestConsoleRefusesFraming(t *testing.T) {
 		if got := res.Header.Get("X-Frame-Options"); got != "DENY" {
 			t.Errorf("%s X-Frame-Options = %q, want DENY", path, got)
 		}
-		if got := res.Header.Get("Content-Security-Policy"); got != "frame-ancestors 'none'" {
+		if got := res.Header.Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") {
 			t.Errorf("%s Content-Security-Policy = %q", path, got)
 		}
 	}
@@ -335,7 +335,7 @@ func protectedConsole(t *testing.T, sc *scenario.Scenario, seed string) (*client
 		t.Fatal(err)
 	}
 	c.Capture = capture
-	protected, err := ProtectedHandler(c, nil, dir, seed, false)
+	protected, err := ProtectedHandler(c, nil, dir, seed, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,7 +501,7 @@ func TestConsoleClaimRoutesAndRestart(t *testing.T) {
 	}
 	defer ctl.Close()
 	makeServer := func() *httptest.Server {
-		handler, err := ProtectedHandler(ctl, nil, dir, "", false)
+		handler, err := ProtectedHandler(ctl, nil, dir, "", false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -618,5 +618,35 @@ func TestConfigurationAsYAMLOverHTTP(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("form post: %d", res.StatusCode)
+	}
+}
+
+// A log download that fails part way does not end like a whole one: the
+// connection is cut, so the client knows its file is short.
+func TestCaptureDownloadThatFailsIsCutOff(t *testing.T) {
+	password := testPassword()
+	cl, _, capture := protectedConsole(t, withUser(t), password)
+	body, _ := json.Marshal(map[string]string{"password": password})
+	if code, _ := cl.call("POST", "/api/auth/login", string(body)); code != http.StatusNoContent {
+		t.Fatalf("login: %d", code)
+	}
+	if code, out := cl.call("PUT", "/api/capture", `{"kind":"full","on":true}`); code != http.StatusOK {
+		t.Fatalf("turn full capture on: %d %s", code, out)
+	}
+	capture.Wrap(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/sdk", strings.NewReader(`<Envelope><Body><Fetch><_this type="PropertyCollector">pc</_this><pathSet>config.product</pathSet></Fetch></Body></Envelope>`)))
+	// an archive that cannot be read
+	archive := strings.TrimSuffix(capture.State().Path, ".jsonl") + ".1.jsonl.gz"
+	if err := os.WriteFile(archive, []byte("not an archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := http.NewRequest("GET", cl.srv.URL+"/api/capture/all", nil)
+	r.AddCookie(cl.cookie)
+	out, err := http.DefaultClient.Do(r)
+	if err == nil {
+		defer out.Body.Close()
+		var b []byte
+		if b, err = io.ReadAll(out.Body); err == nil {
+			t.Fatalf("a download that failed ended as a whole one: %d %q", out.StatusCode, b)
+		}
 	}
 }

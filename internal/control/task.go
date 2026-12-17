@@ -1,6 +1,7 @@
 package control
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -72,6 +73,10 @@ type Plan struct {
 	text  string // the change in a few words, for the scheduled bar and the history
 	dest  string // the screen to land on
 	apply func() (*Outcome, error)
+	// gone is the ids of the inventory the change removes, when the task
+	// can say which (a configuration document). A scheduled change may
+	// remove no more than this when its time comes.
+	gone []string
 }
 
 func (p *Plan) bad(field, format string, a ...any) {
@@ -212,6 +217,9 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, co
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.stopping.Load() {
+		return nil, invalid("The simulator is stopping.")
+	}
 	c.sweep()
 	p, err := t.plan(c, raw, who)
 	if err != nil {
@@ -238,7 +246,7 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, co
 			return &RunResult{Confirm: &box}, nil
 		}
 		c.seq++
-		s := &Scheduled{ID: c.seq, At: at.UTC(), Text: p.text, kind: kind, params: raw, who: who}
+		s := &Scheduled{ID: c.seq, At: at.UTC(), Text: p.text, kind: kind, params: raw, who: who, asked: p.Confirm != nil, agreed: p.gone}
 		s.timer = time.AfterFunc(at.Sub(now), func() { c.fire(s.ID) })
 		c.sched = append(c.sched, s)
 		sort.SliceStable(c.sched, func(i, j int) bool { return c.sched[i].At.Before(c.sched[j].At) })
@@ -259,6 +267,65 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, co
 		return &RunResult{Failed: true, Dest: p.dest}, nil
 	}
 	return &RunResult{Outcome: out, Dest: out.Dest}, nil
+}
+
+// maxSubmissions is how many answers are kept for retries; maxSubmissionName
+// is the longest name a submission may have.
+const (
+	maxSubmissions    = 64
+	maxSubmissionName = 100
+)
+
+// TaskSubmit is TaskRun for a press of the button that the sender named.
+// The answer to a submission that made, scheduled or tried a change is
+// kept, and a later one of the same task with the same name gets that
+// answer again and changes nothing: a retry after a lost answer, or the
+// same request sent twice at once. The name belongs to the values and the
+// time it was kept with: other ones under it are refused, not answered as
+// if they had been applied. An answer that changed nothing (values to fix,
+// a question to confirm) is not kept, so the next press goes through. An
+// empty name is a plain TaskRun. Kept answers do not survive a restart.
+func (c *Controller) TaskSubmit(name, kind string, raw json.RawMessage, at *time.Time, confirmed bool, who Caller) (*RunResult, error) {
+	if name == "" {
+		return c.TaskRun(kind, raw, at, confirmed, who)
+	}
+	if len(name) > maxSubmissionName {
+		return nil, invalid("The submission name is too long. Use at most %d characters.", maxSubmissionName)
+	}
+	key := kind + "\x00" + name
+	what := sha256.New()
+	what.Write(raw)
+	if at != nil {
+		fmt.Fprintf(what, "\x00%d", at.UnixNano())
+	}
+	sum := [sha256.Size]byte(what.Sum(nil))
+	// held over the whole change, so that the second of two at once waits
+	// for the first one's answer
+	c.subMu.Lock()
+	defer c.subMu.Unlock()
+	for _, s := range c.submitted {
+		if s.key == key {
+			if s.sum != sum {
+				return nil, invalid("Another change was already sent under this submission name, so this one was not made. Load the page again to see how things stand.")
+			}
+			return s.result, nil
+		}
+	}
+	r, err := c.TaskRun(kind, raw, at, confirmed, who)
+	if err == nil && (r.Outcome != nil || r.Scheduled != nil || r.Failed) {
+		if len(c.submitted) >= maxSubmissions {
+			c.submitted = c.submitted[1:]
+		}
+		c.submitted = append(c.submitted, submission{key, sum, r})
+	}
+	return r, err
+}
+
+// submission is the answer kept for one named press of a task's button.
+type submission struct {
+	key    string
+	sum    [sha256.Size]byte // of the values and the time
+	result *RunResult
 }
 
 // fieldError is a value that only turned out to be wrong when the change
@@ -363,6 +430,31 @@ type Scheduled struct {
 	params json.RawMessage
 	who    Caller
 	timer  *time.Timer
+	// asked: the change removes things and got its yes when it was
+	// scheduled. agreed is what it was then going to remove (Plan.gone).
+	asked  bool
+	agreed []string
+}
+
+// unreviewed says why a scheduled change, planned again now, is no longer
+// the one that was looked at when it was scheduled: it would remove things
+// and was never asked about, or it would remove more than was agreed to.
+// Empty when it is still that change.
+func (s *Scheduled) unreviewed(p *Plan) string {
+	const again = "Open it again, check what it would remove, and apply it"
+	if p.Confirm != nil && !s.asked {
+		return "Since this was scheduled the configuration has changed, and it would now remove inventory, which it did not when it was scheduled. " + again
+	}
+	agreed := map[string]bool{}
+	for _, id := range s.agreed {
+		agreed[id] = true
+	}
+	for _, id := range p.gone {
+		if !agreed[id] {
+			return "Since this was scheduled the configuration has changed, and it would now remove more inventory than was agreed to then. " + again
+		}
+	}
+	return ""
 }
 
 // ScheduledView is a scheduled change as the console shows it.
@@ -392,6 +484,9 @@ func (c *Controller) take(id int) *Scheduled {
 func (c *Controller) fire(id int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.stopping.Load() {
+		return
+	}
 	if s := c.take(id); s != nil {
 		_, _ = c.runScheduled(s)
 	}
@@ -414,6 +509,11 @@ func (c *Controller) runScheduled(s *Scheduled) (*Outcome, error) {
 	if err == nil && p.apply == nil {
 		err = invalid("By the time it was due there was nothing left to change")
 	}
+	if err == nil {
+		if why := s.unreviewed(p); why != "" {
+			err = invalid("%s", why)
+		}
+	}
 	if err != nil {
 		c.fail(s.Text, err, s.kind, s.params, taskRoute(s.kind, s.params))
 		return nil, err
@@ -423,7 +523,8 @@ func (c *Controller) runScheduled(s *Scheduled) (*Outcome, error) {
 }
 
 // ScheduledNow makes a scheduled change at once. One that needed a yes got
-// it when it was scheduled, so it is not asked for again.
+// it when it was scheduled, so it is not asked for again, unless it would
+// now remove what it would not have removed then (see unreviewed).
 func (c *Controller) ScheduledNow(id int) (*RunResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

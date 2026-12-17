@@ -63,14 +63,18 @@ With no flags the simulator builds one cluster of 4 hosts and 4 VMs, listens on
 ## The data directory
 
 Everything the simulator keeps is in `-data`, so a volume mounted there keeps
-the environment across restarts.
+the environment across restarts. Only one serving simulator can use a data
+directory at a time. Stop the existing instance before starting its replacement
+on the same volume. The Helm chart uses the Kubernetes `Recreate` strategy for
+this reason. Use the same strategy for a custom Deployment with a shared volume.
 
 | File | What it holds |
 |---|---|
-| `registry.json` | Every identity the simulator has handed out. Never reused |
+| `registry.json` | Legacy identity registry, read when upgrading an older data directory |
 | `tls/` | The self-signed certificate, made once |
 | `sign-on-key.json` | The key sign-on tokens are signed with. Made when first needed, and kept while the seed stays the same |
-| `console.json` | The environment as the console last changed it. Resumed at the next start, unless the scenario file changed, in which case the file wins |
+| `console.json` | The served scenario, its identity registry and the latest 500 history entries, saved together. On restart an edited scenario file takes precedence |
+| `console.json.previous` | The previous saved generation of `console.json` |
 | `vcenter-users.json` | Accounts made in the console, as password hashes |
 | `console-password` | The console password, as a hash |
 | `life.json` | Activity's dials and where it has put things |
@@ -78,9 +82,22 @@ the environment across restarts.
 | `query-log.jsonl`, `query-log.N.jsonl.gz` | The full request log, when capture is on |
 | `last-signin.json` | When tools last signed in, for Home |
 
+Back up the data directory before upgrading from v0.7.1. Keep both
+`console.json` and `registry.json` in the data directory. The first successful
+save combines the scenario and registry in `console.json`. The legacy
+`registry.json` then reflects the pre-upgrade registry. Restore the full
+pre-upgrade backup before starting an older version to keep its scenario and
+registry in sync.
+
 If the volume is full, the simulator keeps serving from memory and says so in
 its log and on Home. The environment may be lost at the next restart, and a
 certificate that could not be saved changes then.
+
+If `console.json` is damaged, stop the simulator and keep a copy of the
+damaged file before restoring `console.json.previous` as `console.json`. A
+backup from the initial upgrade may still need its original `registry.json`.
+The previous file keeps one generation. Ordinary saves, including updates
+to history and VM sizes, advance the recovery window.
 
 ## Accounts and the console password
 
@@ -102,7 +119,12 @@ account is the only way to sign in.
 
 **The console has its own password**, separate from the vCenter accounts. The
 first visit asks for it (at least 8 characters). It is kept as a hash in
-`console-password`, and can be changed on Security. Set `VCSIM_ADMIN_PASSWORD`
+`console-password`, and can be changed on Security. When the console listens
+beyond loopback (`-admin` on any other address, as in the container image) and
+has no password yet, the first visit also asks for a claim code, so that the
+console does not belong to whichever client reaches it first. The simulator
+prints the code to its log at start (the line says `claim code`), anew at each
+start until a password is chosen. Set `VCSIM_ADMIN_PASSWORD`
 (the chart's `admin.existingSecret`) to supply it instead. A supplied password
 wins: if it differs from the stored one, the stored one is replaced at the next
 start, console sessions end and one log line (never the value) says so. The

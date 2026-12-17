@@ -1,6 +1,7 @@
 package querylog
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"io"
@@ -120,7 +121,7 @@ func (c *Capture) Set(s Settings) error {
 	if !s.Full && c.settings.Full {
 		// Turning full capture off is the one switch that discards: what it
 		// captured goes with it. Unanswered requests are kept until deleted.
-		if err = os.Truncate(c.path, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err = c.rot.empty(); err != nil {
 			return err
 		}
 		c.full = nil
@@ -233,7 +234,27 @@ func (c *Capture) Records(unanswered bool) []record {
 
 // WriteJSONL downloads the retained full log or the bounded unanswered list.
 // The full log is read across its rotated and gzipped files, oldest line first.
+//
+// The download is of the log as it stood when it began. Only that moment is
+// taken under the capture's lock: the files are opened and the active file's
+// length noted, and the lock is released before anything goes to w, so a
+// client that reads slowly, or not at all, holds up no request. The opened
+// files stay as they were through a rotation or a clearing of the log, so
+// the download has every line the log held when it began. An error means
+// the download is not whole, and the caller has to let its client know. When w is
+// an HTTP answer, a write the client does not take within downloadStall
+// ends the download.
 func (c *Capture) WriteJSONL(w io.Writer, unanswered bool) error {
+	if rw, ok := w.(http.ResponseWriter); ok {
+		rc := http.NewResponseController(rw)
+		defer rc.SetWriteDeadline(time.Time{})
+		w = writerFunc(func(p []byte) (int, error) {
+			// not every writer has a deadline to set; one that has none is
+			// written to as before
+			_ = rc.SetWriteDeadline(time.Now().Add(downloadStall))
+			return rw.Write(p)
+		})
+	}
 	if unanswered {
 		records := c.Records(true)
 		enc := json.NewEncoder(w)
@@ -245,15 +266,35 @@ func (c *Capture) WriteJSONL(w io.Writer, unanswered bool) error {
 		return nil
 	}
 	c.mu.Lock()
-	err := c.rot.readChronological(w)
+	files, err := c.rot.pin(&c.mu)
 	c.mu.Unlock()
-	return err
+	defer func() {
+		for _, f := range files {
+			f.Close()
+		}
+	}()
+	if err != nil {
+		return err
+	}
+	// the answer is handed over in pieces of this size, so the deadline is
+	// set once for each of them and not for every line
+	out := bufio.NewWriterSize(w, 64<<10)
+	for _, f := range files {
+		if err := f.writeLines(out); err != nil {
+			return err
+		}
+	}
+	return out.Flush()
 }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 func (c *Capture) Clear() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := os.Truncate(c.path, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := c.rot.empty(); err != nil {
 		return err
 	}
 	for _, f := range c.rot.state {
@@ -268,3 +309,7 @@ func (c *Capture) Clear() error {
 	c.unanswered = nil
 	return nil
 }
+
+// downloadStall is how long a download waits for a client that takes
+// nothing before it gives up.
+var downloadStall = 30 * time.Second
