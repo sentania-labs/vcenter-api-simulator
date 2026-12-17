@@ -254,7 +254,9 @@ func (c *Controller) recordVM(cluster string, number int, added bool) {
 func (c *Controller) lifeStep() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.life == nil || c.stopping.Load() {
+	// while a change builds a new vCenter, nothing moves: what Activity does
+	// to this one would not be on that one. The minutes are played after it.
+	if c.life == nil || c.stopping.Load() || c.changing != nil {
 		return
 	}
 	r := c.applied()
@@ -1189,6 +1191,9 @@ func (c *Controller) ActivityDoNow(cluster, b string, confirmed bool) (*ActDone,
 	}
 	if !c.life.Settings.Running || c.paused.Load() {
 		return nil, &Invalid{"Activity is not running, so nothing can be done now. Start it first."}
+	}
+	if err := c.busy(); err != nil {
+		return nil, err
 	}
 	if !confirmed {
 		what := map[string][2]string{

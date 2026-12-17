@@ -113,7 +113,7 @@ const main = {
       ${h.activity ? html`<p style="margin-top:8px;font-size:13.5px">${rich(h.activity.line)} ${link(h.activity.state === 'none' ? 'Make it lively' : 'See Activity', '/activity')}</p>` : ''}`);
 
     const s = h.scheduled;
-    const sched = s.length ? html`<ul class="m-list">${s.map((x) => html`<li><span class="m-dot info"></span><div class="grow"><div class="t">${x.text}</div><div class="d">Scheduled for ${timeText(x.at)} today. Nothing has changed yet.</div></div>${btn('Do it now', 'schedNow', '', { id: x.id })}${btn('Cancel it', 'schedCancel', '', { id: x.id })}</li>`)}</ul>`
+    const sched = s.length ? html`<ul class="m-list">${s.map((x) => html`<li><span class="m-dot info"></span><div class="grow"><div class="t">${x.text}</div><div class="d">${x.due ? `It was due at ${timeText(x.at)} and runs as soon as the change being made is finished.` : `Scheduled for ${timeText(x.at)} today. Nothing has changed yet.`}</div></div>${btn('Do it now', 'schedNow', '', { id: x.id })}${btn('Cancel it', 'schedCancel', '', { id: x.id })}</li>`)}</ul>`
       : html`<p class="m-muted">Nothing is scheduled. To schedule a change, start one that has a "When should this happen?" box (adding or changing clusters, storage, versions, users, the certificate, slowness and faults) and choose "Later today". Removing a cluster, a datastore or a user, pausing and "Accept anyone" always happen when you press the button.</p>`;
     const recent = html`<ul class="m-list">${h.recent.map((x) => html`<li><span class="m-small" style="width:64px;flex:none">${timeText(x.at)}</span><div class="grow t">${rich(x.text)}</div></li>`)}</ul>`;
     const top = fresh ? html`${connect}${who}${att}` : html`${att}${who}${connect}`;

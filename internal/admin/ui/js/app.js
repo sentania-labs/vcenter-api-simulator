@@ -6,7 +6,7 @@
 //
 // One request, /api/home, tells the shell everything it shows on every
 // screen, so the header, the tabs and Home can never disagree.
-import { api, polling, html, raw, join, esc, badge, btn, lbtn, rich, plain, plural, timeText, newPassword, unknownToolAddress } from './lib.js';
+import { api, polling, html, raw, join, esc, badge, btn, lbtn, rich, plain, plural, num, timeText, newPassword, unknownToolAddress } from './lib.js';
 import home from './home.js';
 import clusters from './clusters.js';
 import storage from './storage.js';
@@ -30,6 +30,8 @@ export const ctx = {
   go(path) { const h = '#' + path; if (location.hash === h) navigate(); else location.hash = h; },
   rerender() { render(); },
   async reload() { await Promise.all([loadHome(), loadScreen()]); render(); },
+  // refreshHome reads Home again soon, so a change just sent shows its bar
+  refreshHome(ms = 600) { setTimeout(async () => { await loadHome(); render(); }, ms); },
   // say shows a green (or warning) line at the top of the current screen
   say(tone, text) { ctx.flash = { tone, text, route: ctx.route.path }; scrollTop = true; },
   mark(type, id) { const m = ctx.marks.find((x) => x.type === type && x.id === id); return m ? m.tag : ''; },
@@ -133,12 +135,32 @@ function bars() {
   if (!h) return '';
   const out = [];
   const onHome = ctx.route.parts[0] === 'home' && !ctx.route.parts[1];
+  const ch = h.change;
+  if (ch) {
+    const since = Math.max(0, Math.round((Date.parse(h.now) - Date.parse(ch.started)) / 1000));
+    out.push(html`<div class="m-topbar info" role="status" id="changebar"><span><b>A change is being made:</b> ${ch.what.charAt(0).toLowerCase() + ch.what.slice(1)}. Started at ${timeText(ch.started)}, ${since < 2 ? 'just now' : `${num(since)} seconds ago`}.${ch.lastBuildMs ? ` The last build of the vCenter took ${secondsText(ch.lastBuildMs)}.` : ''} Tools are answered from the current vCenter until it is done. Other changes can be made once it is finished.</span></div>`);
+  }
   if (!h.running) out.push(html`<div class="m-topbar warn" role="status"><span><b>The simulator is paused.</b> It refuses every connection until you resume. Nothing has been lost.</span><span class="acts">${btn('Resume', 'resume', 'lat-btn--primary')}</span></div>`);
   if (h.failure) out.push(html`<div class="m-topbar bad" role="alert"><span><b>${h.failure.what}</b> ${h.failure.why} ${h.failure.fix}</span><span class="acts">${btn('Try again', 'retry', 'lat-btn--primary')}${btn('Hide this', 'dismissFailure')}</span></div>`);
   const s = h.scheduled;
   if (s.length === 1 && !onHome) out.push(html`<div class="m-topbar info" role="status"><span><b>Scheduled for ${timeText(s[0].at)}:</b> ${s[0].text}. Nothing has changed yet.</span><span class="acts">${btn('Do it now', 'schedNow', '', { id: s[0].id })}${btn('Cancel it', 'schedCancel', '', { id: s[0].id })}</span></div>`);
   else if (s.length > 1 && !onHome) out.push(html`<div class="m-topbar info" role="status"><span><b>${s.length} changes are scheduled.</b> The next is at ${timeText(s[0].at)}: ${s[0].text.charAt(0).toLowerCase() + s[0].text.slice(1)}. Nothing has changed yet.</span><span class="acts">${lbtn('See them all on Home', '/home')}</span></div>`);
   return join(out);
+}
+
+const secondsText = (ms) => (ms < 1000 ? 'under a second' : ms < 10000 ? `${(ms / 1000).toFixed(1)} s` : `${num(ms / 1000)} s`);
+
+// what makes a change: greyed out while another change is being made
+const CHANGES = new Set(['taskGo', 'yApply', 'schedNow', 'condOff', 'removeCluster', 'removeStore', 'removeUser', 'reconnect', 'anyLogin', 'actNow']);
+const WAIT = 'A change is being made. This can be used once it is finished.';
+function holdChanges(app) {
+  if (!(ctx.home && ctx.home.change)) return;
+  for (const el of app.querySelectorAll('[data-act]')) {
+    if (!CHANGES.has(el.dataset.act)) continue;
+    el.disabled = true;
+    el.setAttribute('aria-disabled', 'true');
+    el.title = WAIT;
+  }
 }
 
 function flashLine() {
@@ -192,6 +214,7 @@ function render() {
     // its text, cursor and undo, while its data-keep value stays the same
     const kept = [...app.querySelectorAll('[data-keep][id]')];
     app.innerHTML = out;
+    holdChanges(app);
     for (const old of kept) {
       const now = document.getElementById(old.id);
       if (now && now !== old && now.dataset.keep === old.dataset.keep) { const top = old.scrollTop; now.replaceWith(old); old.scrollTop = top; }
@@ -308,7 +331,7 @@ function handler(name) { return (ctx.screen && ctx.screen.actions && ctx.screen.
 document.addEventListener('click', (ev) => {
   const el = ev.target.closest('[data-act]');
   if (!el) { if (ev.target.id === 'overlay') { if (current) closeDialog(false); else if (ctx.menu) { ctx.menu = false; render(); } } return; }
-  if (el.disabled) return;
+  if (el.disabled || el.getAttribute('aria-disabled') === 'true') return;
   const fn = handler(el.dataset.act);
   if (!fn) return;
   if (el.tagName === 'A' || el.tagName === 'BUTTON') ev.preventDefault();
@@ -348,15 +371,20 @@ function typing() {
   const a = document.activeElement;
   return a && document.getElementById('app').contains(a) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(a.tagName);
 }
+// every 4 seconds, and every second while a change is being made, so its bar
+// counts and goes away without a reload
+let ticks = 0;
 setInterval(async () => {
+  ticks++;
   if (document.hidden || !ctx.screen) return;
+  if (ticks % 4 && !(ctx.home && ctx.home.change)) return;
   polling.active = true;
   try {
     await loadHome();
     if (ctx.screen.poll && !typing() && !current) await loadScreen();
     render();
   } finally { polling.active = false; }
-}, 4000);
+}, 1000);
 
 navigate();
 export { esc, plain };

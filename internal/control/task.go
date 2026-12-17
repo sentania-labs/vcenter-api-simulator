@@ -220,6 +220,11 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, co
 	if c.stopping.Load() {
 		return nil, invalid("The simulator is stopping.")
 	}
+	// a change in progress is not queued behind: the console says so and
+	// the person decides what to do once it is finished
+	if err := c.busy(); err != nil {
+		return &RunResult{Errors: map[string]string{"_": err.Error()}}, nil
+	}
 	c.sweep()
 	p, err := t.plan(c, raw, who)
 	if err != nil {
@@ -263,6 +268,9 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, co
 	if errors.As(err, &wrong) {
 		return &RunResult{Errors: map[string]string{wrong.field: wrong.msg}}, nil
 	}
+	if isBusy(err) {
+		return &RunResult{Errors: map[string]string{"_": err.Error()}}, nil
+	}
 	if err != nil {
 		return &RunResult{Failed: true, Dest: p.dest}, nil
 	}
@@ -299,19 +307,43 @@ func (c *Controller) TaskSubmit(name, kind string, raw json.RawMessage, at *time
 		fmt.Fprintf(what, "\x00%d", at.UnixNano())
 	}
 	sum := [sha256.Size]byte(what.Sum(nil))
-	// held over the whole change, so that the second of two at once waits
-	// for the first one's answer
+	c.subMu.Lock()
+	for {
+		var kept *submission
+		for i := range c.submitted {
+			if c.submitted[i].key == key {
+				kept = &c.submitted[i]
+			}
+		}
+		if kept != nil && kept.sum != sum {
+			c.subMu.Unlock()
+			return nil, invalid("Another change was already sent under this submission name, so this one was not made. Load the page again to see how things stand.")
+		}
+		if kept != nil {
+			c.subMu.Unlock()
+			return kept.result, nil
+		}
+		// the second of two at once with this name waits for the first
+		// one's answer; other names are not held up by it
+		wait, running := c.inFlight[key]
+		if !running {
+			break
+		}
+		c.subMu.Unlock()
+		<-wait
+		c.subMu.Lock()
+	}
+	if c.inFlight == nil {
+		c.inFlight = map[string]chan struct{}{}
+	}
+	done := make(chan struct{})
+	c.inFlight[key] = done
+	c.subMu.Unlock()
+	r, err := c.TaskRun(kind, raw, at, confirmed, who)
 	c.subMu.Lock()
 	defer c.subMu.Unlock()
-	for _, s := range c.submitted {
-		if s.key == key {
-			if s.sum != sum {
-				return nil, invalid("Another change was already sent under this submission name, so this one was not made. Load the page again to see how things stand.")
-			}
-			return s.result, nil
-		}
-	}
-	r, err := c.TaskRun(kind, raw, at, confirmed, who)
+	delete(c.inFlight, key)
+	close(done)
 	if err == nil && (r.Outcome != nil || r.Scheduled != nil || r.Failed) {
 		if len(c.submitted) >= maxSubmissions {
 			c.submitted = c.submitted[1:]
@@ -338,9 +370,11 @@ func (e *fieldError) Error() string { return e.msg }
 // carryOut applies a planned change and writes the history line, or records
 // the failure. c.mu is held.
 func (c *Controller) carryOut(kind string, raw json.RawMessage, p *Plan) (*Outcome, error) {
+	c.applying = p.text
 	out, err := p.apply()
+	c.applying = ""
 	var wrong *fieldError
-	if errors.As(err, &wrong) {
+	if errors.As(err, &wrong) || isBusy(err) {
 		return nil, err
 	}
 	if err != nil {
@@ -434,6 +468,9 @@ type Scheduled struct {
 	// scheduled. agreed is what it was then going to remove (Plan.gone).
 	asked  bool
 	agreed []string
+	// due: its time came while another change was being made, so it runs
+	// as soon as that one is finished
+	due bool
 }
 
 // unreviewed says why a scheduled change, planned again now, is no longer
@@ -462,9 +499,13 @@ type ScheduledView struct {
 	ID   int       `json:"id"`
 	At   time.Time `json:"at"`
 	Text string    `json:"text"`
+	// Due: its time has come, and it waits for the change being made.
+	Due bool `json:"due,omitempty"`
 }
 
-func (s *Scheduled) view() ScheduledView { return ScheduledView{ID: s.ID, At: s.At, Text: s.Text} }
+func (s *Scheduled) view() ScheduledView {
+	return ScheduledView{ID: s.ID, At: s.At, Text: s.Text, Due: s.due}
+}
 
 // take removes a scheduled change from the list. c.mu is held.
 func (c *Controller) take(id int) *Scheduled {
@@ -480,15 +521,57 @@ func (c *Controller) take(id int) *Scheduled {
 	return nil
 }
 
-// fire makes a scheduled change when its time has come.
+// fire makes a scheduled change when its time has come. One that comes due
+// while another change is being made stays listed, marked due, and runs
+// once that change is finished (runDue).
 func (c *Controller) fire(id int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopping.Load() {
 		return
 	}
+	if c.changing != nil {
+		for _, s := range c.sched {
+			if s.ID == id {
+				s.due = true
+			}
+		}
+		return
+	}
 	if s := c.take(id); s != nil {
 		_, _ = c.runScheduled(s)
+	}
+}
+
+// runDueLater starts running the scheduled changes that came due during a
+// change, when there are any. c.mu is held.
+func (c *Controller) runDueLater() {
+	for _, s := range c.sched {
+		if s.due {
+			go c.runDue()
+			return
+		}
+	}
+}
+
+// runDue runs the scheduled changes that came due during a change, in the
+// order they were due. Each is taken off the list before it runs, so it
+// runs once however many times this is started.
+func (c *Controller) runDue() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for !c.stopping.Load() && c.changing == nil {
+		var s *Scheduled
+		for _, x := range c.sched {
+			if x.due {
+				s = x
+				break
+			}
+		}
+		if s == nil {
+			return
+		}
+		_, _ = c.runScheduled(c.take(s.ID))
 	}
 }
 
@@ -519,7 +602,13 @@ func (c *Controller) runScheduled(s *Scheduled) (*Outcome, error) {
 		return nil, err
 	}
 	p.text = s.Text
-	return c.carryOut(s.kind, s.params, p)
+	out, err := c.carryOut(s.kind, s.params, p)
+	if isBusy(err) {
+		// cannot happen while it holds c.mu, but a scheduled change is never
+		// dropped without a word
+		c.fail(s.Text, err, s.kind, s.params, taskRoute(s.kind, s.params))
+	}
+	return out, err
 }
 
 // ScheduledNow makes a scheduled change at once. One that needed a yes got
@@ -528,6 +617,9 @@ func (c *Controller) runScheduled(s *Scheduled) (*Outcome, error) {
 func (c *Controller) ScheduledNow(id int) (*RunResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.busy(); err != nil {
+		return nil, err
+	}
 	s := c.take(id)
 	if s == nil {
 		return nil, invalid("That change is no longer scheduled. It may have happened already.")

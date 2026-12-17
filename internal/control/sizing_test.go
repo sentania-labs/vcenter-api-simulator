@@ -17,13 +17,34 @@ import (
 	"github.com/sentania/vcenter-api-simulator/internal/topology"
 )
 
+// The estimate follows what a change was measured to peak at (issue 116),
+// within 30% at every size measured.
+func TestMemoryEstimateMatchesMeasurements(t *testing.T) {
+	for _, m := range []struct {
+		hosts, vms int
+		peakMB     float64 // peak RSS during one add-cluster
+	}{
+		{40, 40, 82}, {200, 200, 156}, {400, 400, 257}, {1200, 1200, 596},
+		{100, 5000, 455}, {200, 20000, 1356}, {400, 60000, 4104},
+	} {
+		p := &Projection{Hosts: m.hosts, VMs: m.vms}
+		got := float64(changePeak(p)) / 1e6
+		if off := got/m.peakMB - 1; off < -0.3 || off > 0.3 {
+			t.Errorf("%d hosts, %d VMs: estimate %.0f MB, measured %.0f MB (%+.0f%%)", m.hosts, m.vms, got, m.peakMB, off*100)
+		}
+		if need := MemoryRequired(p); float64(need) < got*1e6 {
+			t.Errorf("%d hosts, %d VMs: allows %d MiB, less than a change needs", m.hosts, m.vms, need/mib)
+		}
+	}
+}
+
 func TestMemoryPlanning(t *testing.T) {
 	small := &Projection{Hosts: 4, VMs: 4}
 	large := &Projection{Hosts: 215, VMs: 5009, NVMe: 2580, LocalDisks: 215}
-	if MemoryRequired(small) != 256*mib || MemoryRequired(large) != 2048*mib {
-		t.Fatalf("budgets %d %d", MemoryRequired(small), MemoryRequired(large))
+	if MemoryRequired(small) != 128*mib || MemoryRequired(large) != 1024*mib {
+		t.Fatalf("budgets %d %d", MemoryRequired(small)/mib, MemoryRequired(large)/mib)
 	}
-	if !strings.Contains(memoryLine(large, 512*mib).T, "will not fit") || !strings.Contains(memoryLine(large, 512*mib).T, "2048 MiB") {
+	if !strings.Contains(memoryLine(large, 512*mib).T, "will not fit") || !strings.Contains(memoryLine(large, 512*mib).T, "1024 MiB") {
 		t.Fatal(memoryLine(large, 512*mib))
 	}
 	if strings.Contains(memoryLine(large, 0).T, "limit") {
@@ -117,7 +138,7 @@ func TestClusterPreviewShowsMemoryBeforeApply(t *testing.T) {
 	}
 	found := false
 	for _, item := range p.Sum {
-		if strings.Contains(item.T, "1792 MiB") && strings.Contains(item.T, "4,213 VMs") {
+		if strings.Contains(item.T, "896 MiB") && strings.Contains(item.T, "4,213 VMs") {
 			found = true
 		}
 	}

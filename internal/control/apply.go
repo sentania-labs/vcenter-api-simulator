@@ -2,6 +2,7 @@ package control
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -31,12 +32,62 @@ type Failure struct {
 	Route string `json:"route"`
 }
 
+// changeRun is a change whose new vCenter is being built.
+type changeRun struct {
+	What    string
+	Started time.Time
+}
+
+// errBusy is a change refused because another one is being made. It is
+// not a change that failed: nothing was tried.
+type errBusy struct{ *Invalid }
+
+func (e *errBusy) Unwrap() error { return e.Invalid }
+
+// busy refuses a change while another is being made, in words that say
+// which and since when; nil when no change is being made. c.mu is held.
+func (c *Controller) busy() error {
+	ch := c.changing
+	if ch == nil {
+		return nil
+	}
+	return &errBusy{&Invalid{fmt.Sprintf("Another change is being made (%s, started %s), so this one was not made. Wait until it is finished, then try again.", lower1(ch.What), agoText(c.now().Sub(ch.Started)))}}
+}
+
+// agoText says how long ago something started, in whole seconds or minutes.
+func agoText(d time.Duration) string {
+	switch s := int(d.Seconds()); {
+	case s < 2:
+		return "just now"
+	case s < 120:
+		return fmt.Sprintf("%d seconds ago", s)
+	default:
+		return fmt.Sprintf("%d minutes ago", s/60)
+	}
+}
+
+// isBusy reports whether err is a change refused by busy.
+func isBusy(err error) bool {
+	var b *errBusy
+	return errors.As(err, &b)
+}
+
 // applyScenario makes next the served scenario. A change to clusters, hosts,
 // storage or versions builds a new vCenter beside the running one and swaps
 // them, which ends the sessions of connected tools; a change to slowness and
 // faults alone swaps the knobs in place. On error nothing has changed.
-// c.mu is held.
+//
+// c.mu is held, and is held again on return, but not while a new vCenter is
+// built: the console, Activity's settings and everything that only reads stay
+// usable. For that time the change is in progress (c.changing): every other
+// change is refused (busy), Activity's clock waits and catches up after, a
+// scheduled change that comes due runs after it, and tools cannot resize VMs.
+// The swap happens only if the running vCenter is still the one the change
+// was planned against.
 func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) (rebuilt bool, err error) {
+	if err := c.busy(); err != nil {
+		return false, err
+	}
 	old := c.applied()
 	next = clone(next)
 	dropVanishedHostVersions(next)
@@ -67,27 +118,81 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 			old = saved
 		}
 	}
+	fresh := freshRegistry || next.Seed != old.sc.Seed
 	var newReg *registry.Registry
-	if freshRegistry || next.Seed != old.sc.Seed {
+	if fresh {
 		newReg = registry.InMemory(next.Seed)
 	} else {
 		newReg = c.reg.Clone()
 	}
-	nr, err := c.build(next, newReg, old.version+1)
+
+	what := c.applying
+	if what == "" {
+		what = "A change to the environment"
+	}
+	c.changing = &changeRun{What: what, Started: c.now()}
+	c.mu.Unlock()
+	nr, took, err := c.build(next, newReg, old.version+1)
+	c.mu.Lock()
+	c.changing = nil
+	// what fell due while it was built runs now, after it, each once
+	defer c.runDueLater()
 	if err != nil {
 		return false, err
 	}
+	c.buildMs = took.Milliseconds()
+	if c.stopping.Load() {
+		nr.sim.Close()
+		return false, errors.New("the simulator was stopped before the change was finished")
+	}
+	cur := c.applied()
+	if cur != old {
+		// only a tool's license marker can move while a change is built
+		// (Activity waits, resizes are held back, other changes are
+		// refused); anything else would be undone by the swap
+		if !onlyLicenseMarkerMoved(old.sc, cur.sc) {
+			nr.sim.Close()
+			return false, errors.New("the environment changed while the new one was being built, so it was not swapped in")
+		}
+		next.Licensing.Manager = cur.sc.Licensing.Manager
+		nr.sim.SetLicensing(next.Licensing)
+	}
 	dropUnusedVMSizes(nr)
 	c.reg = newReg
-	c.carryLife(old, nr, newReg != nil && (freshRegistry || next.Seed != old.sc.Seed))
+	c.carryLife(cur, nr, fresh)
 	c.cur.Store(nr)
 	c.syncConditions(nr)
 	c.armExpiry()
-	c.drain(old.sim)
+	c.drain(cur.sim)
 	c.save()
 	// at once: what is saved must never be what was done to the old vCenter
 	c.saveLife(true)
 	return true, nil
+}
+
+// onlyLicenseMarkerMoved reports whether was and now differ in the license
+// marker a tool set, and in nothing else.
+func onlyLicenseMarkerMoved(was, now *scenario.Scenario) bool {
+	a, b := Strip(was), Strip(now)
+	b.Licensing.Manager = a.Licensing.Manager
+	return configJSON(a) == configJSON(b)
+}
+
+// ChangeView is the change being made, for Home and every screen's bar.
+type ChangeView struct {
+	What    string    `json:"what"`
+	Started time.Time `json:"started"`
+	// LastBuildMs is how long the last build of a vCenter took, a guide to
+	// how long this one will.
+	LastBuildMs int64 `json:"lastBuildMs"`
+}
+
+// changeView is the change in progress, or nil. c.mu is held.
+func (c *Controller) changeView() *ChangeView {
+	if c.changing == nil {
+		return nil
+	}
+	return &ChangeView{What: c.changing.What, Started: c.changing.Started, LastBuildMs: c.buildMs}
 }
 
 // save writes the state file. A change that is already live is not undone

@@ -224,6 +224,10 @@ func (c *Controller) sweep() {
 		c.pruneEnded()
 		return
 	}
+	if c.changing != nil {
+		// cleared after the change in progress, which arms the timer again
+		return
+	}
 	next := clone(r.sc)
 	next.Conditions = keep
 	if _, err := c.applyScenario(next, false); err != nil {

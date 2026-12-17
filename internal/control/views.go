@@ -139,6 +139,8 @@ type HomeView struct {
 	// Build says which simulator is running; Stats how busy it has been.
 	Build BuildView `json:"build"`
 	Stats StatsView `json:"stats"`
+	// Change is the change being made, while it is; other changes wait.
+	Change *ChangeView `json:"change,omitempty"`
 }
 
 // Home assembles Home.
@@ -150,7 +152,8 @@ func (c *Controller) Home() *HomeView {
 	now := c.now()
 	v := &HomeView{Now: now, Running: !c.paused.Load(), Address: c.shownAddress(), VCenter: scenario.VersionLabel(r.topo.VCenterVersion),
 		Tools: []HomeTool{}, Attention: []Attention{}, Scheduled: c.scheduledViews(), Failure: c.failure, AccountNeeded: c.AccountNeeded(),
-		Build: BuildView{Version: c.opts.Version, Commit: c.opts.Commit, VCenter: scenario.VersionLabel(r.topo.VCenterVersion)}, Stats: c.Stats()}
+		Build: BuildView{Version: c.opts.Version, Commit: c.opts.Commit, VCenter: scenario.VersionLabel(r.topo.VCenterVersion)}, Stats: c.Stats(),
+		Change: c.changeView()}
 	if !v.Running {
 		at := c.pausedAt
 		v.PausedAt = &at

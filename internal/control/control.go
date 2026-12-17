@@ -149,10 +149,11 @@ type Controller struct {
 	// deployment, so it cannot be changed here.
 	ConsoleManaged func() bool
 
-	// answers kept for retried submissions (TaskSubmit); subMu is taken
-	// before mu, never under it
+	// answers kept for retried submissions (TaskSubmit), and the names
+	// being carried out now; subMu is never held while mu is taken
 	subMu     sync.Mutex
 	submitted []submission
+	inFlight  map[string]chan struct{}
 
 	mu       sync.Mutex // guards everything below
 	reg      *registry.Registry
@@ -160,8 +161,13 @@ type Controller struct {
 	timeline []TimelineEntry
 	started  time.Time
 	pausedAt time.Time // when the API last stopped serving
-	buildMs  int64
-	seq      int // ids of scheduled changes and conditions
+	buildMs  int64     // how long the last build of a vCenter took
+	seq      int       // ids of scheduled changes and conditions
+	// changing is the change whose new vCenter is being built, while it is
+	// built: c.mu is not held then, and every other change is refused.
+	changing *changeRun
+	// applying is the words of the change being carried out, for changing.
+	applying string
 	sched    []*Scheduled
 	failure  *Failure
 	unsaved  string // why the state file could not be written, while it cannot
@@ -325,10 +331,11 @@ func New(opts Options) (_ *Controller, retErr error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := c.build(sc, c.reg, version)
+	r, took, err := c.build(sc, c.reg, version)
 	if err != nil {
 		return nil, err
 	}
+	c.buildMs = took.Milliseconds()
 	c.cur.Store(r)
 	c.syncConditions(r)
 	c.initLife(r)
@@ -350,12 +357,23 @@ func New(opts Options) (_ *Controller, retErr error) {
 
 func (c *Controller) statePath() string { return filepath.Join(c.opts.DataDir, "console.json") }
 
+// buildHook, when set (by tests), runs at the start of every build, without
+// c.mu held during a change. An error fails the build.
+var buildHook func() error
+
 // build generates a topology from sc against reg and starts a simulator.
-func (c *Controller) build(sc *scenario.Scenario, reg *registry.Registry, version int) (*running, error) {
+// It takes nothing that c.mu guards except what it is given, so a change
+// calls it without the lock; the caller records c.buildMs.
+func (c *Controller) build(sc *scenario.Scenario, reg *registry.Registry, version int) (*running, time.Duration, error) {
 	start := time.Now()
+	if buildHook != nil {
+		if err := buildHook(); err != nil {
+			return nil, 0, err
+		}
+	}
 	topo := topology.Generate(sc, reg)
 	if err := validateHostVersionTargets(sc, topo); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	// built is the vCenter this call makes: a report of a changed license
 	// marker counts only while that vCenter is the one being served
@@ -368,11 +386,10 @@ func (c *Controller) build(sc *scenario.Scenario, reg *registry.Registry, versio
 		VMResized:             func() { c.vmResized(built.Load()) },
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	built.Store(s)
-	c.buildMs = time.Since(start).Milliseconds()
-	return &running{version: version, at: c.now(), sc: sc, topo: topo, sim: s}, nil
+	return &running{version: version, at: c.now(), sc: sc, topo: topo, sim: s}, time.Since(start), nil
 }
 
 // credentials are the accounts the deployment supplies: the scenario's
@@ -440,7 +457,9 @@ func (c *Controller) Close() {
 
 func (c *Controller) close() {
 	c.mu.Lock()
-	if r := c.applied(); r != nil {
+	// a change in progress already kept the sizes and holds resizes back
+	// until it ends, so waiting for them here would wait for the build
+	if r := c.applied(); r != nil && c.changing == nil {
 		resumeVMResizes := r.sim.PauseVMResizes()
 		c.keepVMSizes(r)
 		resumeVMResizes(true)

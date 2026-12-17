@@ -183,10 +183,11 @@ requests must be same-origin JSON.
 - **Add and remove, in scenario terms:** see
   [editing a running simulator](SCENARIO.md#editing-a-running-simulator-the-control-console).
 
-The console's planning estimate for a change is 128Mi plus 2Mi per host, 256Ki per
-VM and 16Ki per physical device, rounded up to 256Mi. When the simulator can read
-its container's memory limit it warns before a change that exceeds it. It is a
-planning number, not a forecast.
+The console's planning estimate for a change is what a change was measured to peak
+at (48 MB plus 175 kB a host and 30 kB a VM, times 2.2), plus 32Mi and 112Ki a VM
+for two tools collecting, rounded up to 64Mi. When the simulator can read its
+container's memory limit it warns before a change that exceeds it. It is a
+planning number, not a forecast: see [sizing](sizing.md#what-a-change-costs).
 
 ## Request capture
 

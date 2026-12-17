@@ -835,6 +835,9 @@ func planHardware(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 func (c *Controller) RemoveCluster(key string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.busy(); err != nil {
+		return "", err
+	}
 	c.sweep()
 	cl := c.findCluster(key)
 	if cl == nil {
@@ -876,7 +879,10 @@ func (c *Controller) RemoveCluster(key string) (string, error) {
 		return "", &Invalid{err.Error()}
 	}
 	text := "Remove " + clusterLabel(old.sc, key)
-	if _, err := c.applyScenario(next, false); err != nil {
+	c.applying = text
+	_, err := c.applyScenario(next, false)
+	c.applying = ""
+	if err != nil {
 		c.fail(text, err, "", nil, "/cluster/"+key)
 		return "", err
 	}
