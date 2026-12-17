@@ -1,11 +1,15 @@
 package sim
 
 import (
+	"bytes"
+	"encoding/xml"
+	"net/http"
 	"time"
 
 	"github.com/sentania/vcenter-api-simulator/internal/scenario"
 	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25/mo"
+	"github.com/vmware/govmomi/vim25/soap"
 	"github.com/vmware/govmomi/vim25/types"
 )
 
@@ -20,6 +24,92 @@ import (
 // The workload stays what the VM's role made it for (vmRecord.built*):
 // a VM given what its workload needs stops looking undersized, and an
 // oversized VM made smaller uses a larger share of what it has.
+
+// PauseVMResizes waits for accepted resizes and refuses new ones during a
+// rebuild. The completion function keeps the replaced vCenter read-only for
+// sizes while its in-flight requests drain.
+func (s *Simulator) PauseVMResizes() func(replaced bool) {
+	r := vmRecords(s.model.Service.Context)
+	r.resizeGate.Lock()
+	return func(replaced bool) {
+		r.retired = replaced
+		r.resizeGate.Unlock()
+	}
+}
+
+// serveVMResize holds the resize gate through the asynchronous SDK task.
+// The normal SDK still authenticates the request and creates the task.
+func (h *handler) serveVMResize(w http.ResponseWriter, req *http.Request, body []byte) bool {
+	if !bytes.Contains(body, []byte("ReconfigVM_Task")) {
+		return false
+	}
+	var resize struct {
+		XMLName xml.Name                     `xml:"ReconfigVM_Task"`
+		This    types.ManagedObjectReference `xml:"_this"`
+		Spec    struct {
+			CPUs     int32 `xml:"numCPUs"`
+			MemoryMB int64 `xml:"memoryMB"`
+		} `xml:"spec"`
+	}
+	if err := decodeOperation(body, &resize); err != nil || (resize.Spec.CPUs == 0 && resize.Spec.MemoryMB == 0) {
+		return false
+	}
+	roles := vmRecords(h.sim.model.Service.Context)
+	roles.mu.RLock()
+	rec := roles.m[resize.This]
+	tracked := rec != nil && rec.cluster != ""
+	roles.mu.RUnlock()
+	if !tracked {
+		return false
+	}
+	gate := &roles.resizeGate
+	acquired := gate.TryRLock()
+	if acquired && roles.retired {
+		gate.RUnlock()
+		acquired = false
+	}
+	if !acquired {
+		// Let the SDK return its normal authentication fault for this request.
+		cookie, err := req.Cookie(soap.SessionCookieName)
+		if err != nil || !h.liveSOAPSession(cookie.Value) {
+			return false
+		}
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><soapenv:Fault><faultcode>ServerFaultCode</faultcode><faultstring>The vCenter inventory is being replaced.</faultstring><detail><InvalidStateFault xmlns="urn:vim25" xsi:type="InvalidState"/></detail></soapenv:Fault></soapenv:Body></soapenv:Envelope>`))
+		return true
+	}
+
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			gate.RUnlock()
+		}
+	}()
+	resp := &bufferedResponse{header: w.Header()}
+	h.mux.ServeHTTP(resp, req)
+	if resp.status == 0 {
+		resp.status = http.StatusOK
+	}
+	var result struct {
+		Task types.ManagedObjectReference `xml:"Body>ReconfigVM_TaskResponse>returnval"`
+	}
+	if resp.status == http.StatusOK && xml.Unmarshal(resp.body.Bytes(), &result) == nil {
+		if task, ok := h.registry.Get(result.Task).(*simulator.Task); ok {
+			handedOff = true
+			go func() {
+				defer gate.RUnlock()
+				task.Wait()
+				// The task holds the VM lock through its update even if a
+				// client cancels the task's visible state.
+				h.registry.WithLock(&simulator.Context{}, resize.This, func() {})
+			}()
+		}
+	}
+	w.WriteHeader(resp.status)
+	_, _ = w.Write(resp.body.Bytes())
+	return true
+}
 
 func (r *vmRoles) PutObject(*simulator.Context, mo.Reference) {}
 func (r *vmRoles) RemoveObject(_ *simulator.Context, ref types.ManagedObjectReference) {

@@ -57,6 +57,16 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 		c.save()
 		return false, nil
 	}
+	resumeVMResizes := old.sim.PauseVMResizes()
+	defer func() { resumeVMResizes(rebuilt) }()
+	if !freshRegistry && next.Seed == old.sc.Seed {
+		c.keepVMSizes(old)
+		saved := c.applied()
+		if saved != old {
+			carryResizedVMSizes(next, old.sc, saved.sc)
+			old = saved
+		}
+	}
 	var newReg *registry.Registry
 	if freshRegistry || next.Seed != old.sc.Seed {
 		newReg = registry.InMemory(next.Seed)

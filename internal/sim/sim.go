@@ -1262,6 +1262,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if d := h.env.Knobs.SDKDelay(); d != nil {
 					time.Sleep(d.Duration(rand.Float64()))
 				}
+				if (r.URL.Path == "/sdk" || r.URL.Path == "/sdk/vimService") && h.serveVMResize(w, r, body) {
+					return
+				}
 			default:
 				if hold := h.env.Hold(body); hold > 0 {
 					time.Sleep(hold)

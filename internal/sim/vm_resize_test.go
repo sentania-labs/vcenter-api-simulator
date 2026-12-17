@@ -77,6 +77,31 @@ func heard(t *testing.T, resized chan struct{}) {
 	}
 }
 
+func TestInventorySwapRefusesResizesOnOldSimulator(t *testing.T) {
+	s, c, _ := resizeSim(t)
+	ctx := context.Background()
+	vm := object.NewVirtualMachine(c, s.Clusters[0].VMs[0])
+	rejectResize := func() {
+		t.Helper()
+		_, err := vm.Reconfigure(ctx, types.VirtualMachineConfigSpec{NumCPUs: 8})
+		if !soap.IsSoapFault(err) {
+			t.Fatalf("expected an InvalidState SOAP fault, got %v", err)
+		}
+		if _, ok := soap.ToSoapFault(err).VimFault().(types.InvalidState); !ok {
+			t.Fatalf("expected an InvalidState SOAP fault, got %v", soap.ToSoapFault(err).VimFault())
+		}
+	}
+	resume := s.PauseVMResizes()
+	rejectResize()
+	waitTask(t, "unrelated reconfigure")(vm.Reconfigure(ctx, types.VirtualMachineConfigSpec{Annotation: "test note"}))
+	resume(false)
+	waitTask(t, "resize after unsuccessful rebuild")(vm.Reconfigure(ctx, types.VirtualMachineConfigSpec{NumCPUs: 6}))
+
+	resume = s.PauseVMResizes()
+	resume(true)
+	rejectResize()
+}
+
 // VCF Operations' "Set CPU Count and Memory for VM" action snapshots the
 // VM, shuts its guest down (it checks that VMware Tools are installed, and
 // powers off only a VM without them), waits for it to be off, reconfigures

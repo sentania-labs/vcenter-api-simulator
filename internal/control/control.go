@@ -426,6 +426,11 @@ func (c *Controller) Close() {
 
 func (c *Controller) close() {
 	c.mu.Lock()
+	if r := c.applied(); r != nil {
+		resumeVMResizes := r.sim.PauseVMResizes()
+		c.keepVMSizes(r)
+		resumeVMResizes(true)
+	}
 	c.stopping.Store(true)
 	if c.lifeStop != nil {
 		close(c.lifeStop)
