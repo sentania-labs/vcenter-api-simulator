@@ -510,8 +510,9 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if surface == activity.SurfaceVsan {
 		call.Family, call.Cluster = env.Target(body)
 	}
+	var safeBody string
 	if soapSurface && len(body) > 0 {
-		safeBody := querylog.RedactRequest(r, body)
+		safeBody = querylog.RedactRequest(r, body)
 		call.Body = safeBody[:min(len(safeBody), activity.MaxBody)]
 	}
 	if c.paused.Load() {
@@ -525,6 +526,12 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	call.Bytes, call.Status = capture.Bytes, capture.Status
 	call.Entities, call.Empty = capture.Entities, capture.Empty
 	typ, msg, faulted := capture.Fault()
+	if querylog.Unrecognised(typ) {
+		// an operation the simulator does not know: its elements are kept,
+		// their text is not
+		safeBody = querylog.Shape(safeBody)
+		call.Body = safeBody[:min(len(safeBody), activity.MaxBody)]
+	}
 	if faulted || capture.Status >= 400 {
 		// A server fault can echo input. Do not keep its text when the request
 		// contained credentials, a session value, or an unparseable body.

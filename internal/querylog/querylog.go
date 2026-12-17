@@ -107,6 +107,9 @@ func serve(w http.ResponseWriter, r *http.Request, next http.Handler, enabled fu
 			rec.SessionTag, rec.TerminatedTags = &tag, terminated
 		}
 		rec.Unanswered = rw.status == 404 || rw.status == 405 || isUnansweredFault(rec.Fault) || (rw.status >= 500 && rec.Fault == "")
+		if Unrecognised(rec.Fault) {
+			rec.Request, rec.Properties = Shape(rec.Request), nil
+		}
 		if verdict.set {
 			// the handler knows why it answered as it did: a refused sign-in,
 			// a deliberate refusal and a switched-on fault are not unanswered
@@ -159,8 +162,17 @@ func Note(r *http.Request, unanswered bool, client, agent string) {
 	}
 }
 
+// captureWords are further words a credential-bearing name can hold. They
+// are kept apart from sensitiveWords, which the debug log's scrubber shares.
+var captureWords = []string{"pwd", "pass", "auth", "key"}
+
 // sensitive recognizes credential-bearing elements and attributes regardless
 // of case and namespace. Unknown or malformed bodies are omitted entirely.
+//
+// The bare names key and extensionKey are not taken for credentials: they
+// are what names an option, a device or an extension, and the request
+// would say nothing without them. What is set under a key is another
+// element (see optionValue).
 func sensitive(s string) bool {
 	s = strings.ToLower(s)
 	for _, word := range sensitiveWords {
@@ -168,7 +180,53 @@ func sensitive(s string) bool {
 			return true
 		}
 	}
+	if s == "key" || s == "extensionkey" {
+		return false
+	}
+	for _, word := range captureWords {
+		if strings.Contains(s, word) {
+			return true
+		}
+	}
 	return false
+}
+
+// Unrecognised reports a fault that says the simulator did not know the
+// operation at all. Of such a request only the shape is kept (see Shape).
+//
+// A request to a path that is not served (a 404) is not counted: the
+// operation in it is read all the same, and what a tool asks of a service
+// the simulator lacks is what the unanswered list is for.
+func Unrecognised(fault string) bool {
+	return fault == "MethodNotFound" || fault == "InvalidRequest"
+}
+
+// Shape reduces a request body to its elements: their names, in order and
+// nested as they were, with no attribute and no text. It is what is kept of
+// an operation the simulator does not know, whose elements cannot be told
+// apart by name into those that carry a secret and those that do not.
+func Shape(body string) string {
+	d := xml.NewDecoder(strings.NewReader(body))
+	d.Strict = false
+	var out strings.Builder
+	name := func(n xml.Name) string {
+		if n.Space != "" {
+			return n.Space + ":" + n.Local
+		}
+		return n.Local
+	}
+	for {
+		tok, err := d.RawToken()
+		if err != nil {
+			return out.String()
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			out.WriteString("<" + name(t.Name) + ">")
+		case xml.EndElement:
+			out.WriteString("</" + name(t.Name) + ">")
+		}
+	}
 }
 func inspect(data []byte) (op, target string, props []string, body string) {
 	if len(data) == 0 {
@@ -184,6 +242,7 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 	isSOAP := false
 	sessionOp := false
 	sessionTarget := false
+	extraDepth := 0
 	for {
 		before := d.InputOffset()
 		tok, err := d.Token()
@@ -215,6 +274,9 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 			if inBody && t.Name.Local == "propSet" {
 				propDepth = depth
 			}
+			if inBody && t.Name.Local == "extraConfig" && extraDepth == 0 {
+				extraDepth = depth
+			}
 			if inBody && t.Name.Local == "_this" {
 				for _, a := range t.Attr {
 					if a.Name.Local == "type" {
@@ -225,7 +287,10 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 					}
 				}
 			}
-			redact := t.Name.Local == "Header" || (sensitive(t.Name.Local) && !isOp)
+			// the value of an option being set: of a vCenter or host setting,
+			// or of a virtual machine's extra configuration
+			optionValue := t.Name.Local == "value" && (op == "UpdateOptions" || extraDepth > 0)
+			redact := t.Name.Local == "Header" || (sensitive(t.Name.Local) && !isOp) || optionValue
 			for _, a := range t.Attr {
 				if sensitive(a.Name.Local) || (a.Name.Local == "type" && sensitive(a.Value)) {
 					redact = true
@@ -255,6 +320,9 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 		case xml.EndElement:
 			if depth == propDepth {
 				propDepth = 0
+			}
+			if depth == extraDepth {
+				extraDepth = 0
 			}
 			if depth == opDepth {
 				inBody = false

@@ -121,3 +121,47 @@ func TestCaptureKeepsNoSessionKeyOfSessionObjects(t *testing.T) {
 		}
 	}
 }
+
+// Values a tool may send a secret in are not captured: the elements whose
+// names say so, the value of an option being set, and all the text of an
+// operation the simulator does not know, whose elements it cannot judge.
+func TestCaptureMasksOptionValuesAndUnknownOperations(t *testing.T) {
+	var stdout bytes.Buffer
+	c, capture, tool, _ := captured(t, &stdout)
+	secrets := map[string]string{}
+	secret := func(name string) string {
+		secrets[name] = "MARKER-" + strings.ToUpper(name) + "-0001"
+		return secrets[name]
+	}
+	known := `<RetrieveServiceContent xmlns="urn:vim25"><_this type="ServiceInstance">ServiceInstance</_this>` +
+		`<pwd>` + secret("pwd") + `</pwd><bindPass>` + secret("pass") + `</bindPass><apiKey>` + secret("key") + `</apiKey><proxyAuth>` + secret("auth") + `</proxyAuth>` +
+		`<spec><extraConfig><key>guestinfo.made-up</key><value xsi:type="xsd:string">` + secret("extraConfig") + `</value></extraConfig></spec>` +
+		`<option><key>made.up.option</key></option></RetrieveServiceContent>`
+	if code, body := tool.do(http.MethodPost, "/sdk", fmt.Sprintf(soapEnv, known)); code != http.StatusOK {
+		t.Fatalf("RetrieveServiceContent %d: %s", code, body)
+	}
+	tool.do(http.MethodPost, "/sdk", fmt.Sprintf(soapEnv, `<UpdateOptions xmlns="urn:vim25"><_this type="OptionManager">VpxSettings</_this><changedValue><key>config.made.up.option</key><value xsi:type="xsd:string">`+secret("option")+`</value></changedValue></UpdateOptions>`))
+	unknown := `<MadeUpOperation xmlns="urn:vim25"><_this type="Folder">group-d1</_this><note kind="` + secret("attribute") + `">` + secret("text") + `</note><pathSet>` + secret("pathSet") + `</pathSet><inner><leaf>` + secret("leaf") + `</leaf></inner></MadeUpOperation>`
+	for _, path := range []string{"/sdk", "/vsanHealth"} {
+		if code, body := tool.do(http.MethodPost, path, fmt.Sprintf(soapEnv, unknown)); code != http.StatusInternalServerError || !strings.Contains(body, "InvalidRequest") {
+			t.Fatalf("%s answered an operation nobody knows with %d: %s", path, code, body)
+		}
+	}
+
+	got := everythingCaptured(t, c, capture) + stdout.String()
+	for name, s := range secrets {
+		if i := strings.Index(got, s); i >= 0 {
+			t.Errorf("the %s secret reached the capture: ...%s", name, got[max(0, i-200):i+len(s)])
+		}
+	}
+	// what was asked is still there to read: the names of the options and
+	// the shape of the operation nobody knows
+	for _, want := range []string{"config.made.up.option", "guestinfo.made-up", "made.up.option", "MadeUpOperation", "<note>", "<leaf>"} {
+		if !strings.Contains(strings.NewReplacer(`\u003c`, "<", `\u003e`, ">").Replace(got), want) {
+			t.Errorf("the capture lost %q", want)
+		}
+	}
+	if t.Failed() {
+		t.Logf("captured:\n%.6000s", got)
+	}
+}
