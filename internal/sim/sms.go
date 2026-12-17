@@ -118,6 +118,7 @@ func storageSessionKey(body []byte) string { return readStorageHeader(body).key 
 func readStorageHeader(body []byte) storageHeader {
 	const envNS = "http://schemas.xmlsoap.org/soap/envelope/"
 	h := storageHeader{sessionNS: "none"}
+	first := false // inside the first envelope-level Header; a second one is ignored
 	d := xml.NewDecoder(bytes.NewReader(body))
 	var path []string
 	for {
@@ -129,7 +130,7 @@ func readStorageHeader(body []byte) storageHeader {
 		case xml.EndElement:
 			path = path[:len(path)-1]
 		case xml.StartElement:
-			if len(path) == 2 && path[0] == "Envelope" && path[1] == "Header" {
+			if first && len(path) == 2 && path[0] == "Envelope" && path[1] == "Header" {
 				h.elements = append(h.elements, t.Name.Local)
 				if h.sessionNS == "none" && t.Name.Local == "vcSessionCookie" {
 					h.sessionNS = "other"
@@ -159,6 +160,7 @@ func readStorageHeader(body []byte) storageHeader {
 				return h
 			}
 			if len(path) == 1 && t.Name.Local == "Header" {
+				first = !h.hasHeader
 				h.hasHeader = true
 			}
 			path = append(path, t.Name.Local)

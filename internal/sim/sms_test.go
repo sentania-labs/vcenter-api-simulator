@@ -318,12 +318,19 @@ func TestSmsSessionElementPlace(t *testing.T) {
 		"beside other headers": {open + `<soapenv:Header><other xmlns="urn:x">1</other>` + el + `</soapenv:Header>` + body + close, http.StatusOK},
 		"under the envelope":   {open + el + body + close, http.StatusInternalServerError},
 		"in another block":     {open + `<soapenv:Header><other xmlns="urn:x">` + el + `</other></soapenv:Header>` + body + close, http.StatusInternalServerError},
+		"second header":        {open + `<soapenv:Header/><soapenv:Header>` + el + `</soapenv:Header>` + body + close, http.StatusInternalServerError},
 		"in the body":          {open + `<soapenv:Body>` + el + smsAbout + `</soapenv:Body>` + close, http.StatusNotFound},
 	}
 	for name, c := range cases {
 		res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, []byte(c.doc))
 		if res.StatusCode != c.want {
 			t.Errorf("%s: status %d, want %d: %s", name, res.StatusCode, c.want, out)
+		}
+		if name == "second header" {
+			doc := strings.Replace(c.doc, smsAbout, pbmQueryRequirement, 1)
+			if res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, []byte(doc)); res.StatusCode != c.want {
+				t.Errorf("pbm %s: status %d, want %d: %s", name, res.StatusCode, c.want, out)
+			}
 		}
 	}
 }
