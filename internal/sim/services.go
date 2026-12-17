@@ -179,6 +179,17 @@ func (s *licenseSessions) revoke(affected func(user string) bool) {
 	}
 }
 
+// expire drops the sessions that have been idle for timeout.
+func (s *licenseSessions) expire(timeout time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for value, session := range s.tokens {
+		if time.Since(session.last) >= timeout {
+			delete(s.tokens, value)
+		}
+	}
+}
+
 func (s *licenseSessions) end(value string) {
 	s.mu.Lock()
 	delete(s.tokens, value)

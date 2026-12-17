@@ -32,8 +32,8 @@ func cut(doc, from string) string {
 }
 
 // A document that removes something asks once, when it is scheduled. Once
-// confirmed it runs at its time as it is then, without asking again, also
-// when the inventory changed in between.
+// confirmed it runs at its time as it is then, without asking again, as
+// long as it removes no more than was agreed to.
 func TestScheduledConfigRunsAtItsTime(t *testing.T) {
 	ck := &clock{t: time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)}
 	c := newCtlAt(t, small(t), "", "t", ck.now)
@@ -312,12 +312,24 @@ func TestConfigLicensingURLRules(t *testing.T) {
 	}
 }
 
+// quickly runs f, whose own checks hold in every build, and fails when it
+// took too long. Three seconds is the speed check, on an ordinary build only:
+// the race detector's instrumentation makes the same work several times
+// slower, so under it only the watchdog is left, for work that is no longer
+// bounded at all (#108). The watchdog is active in both builds: f that has
+// not returned by then fails the test there and is not waited for.
 func quickly(t *testing.T, name string, f func()) {
 	t.Helper()
-	start := time.Now()
-	f()
-	if d := time.Since(start); d > 3*time.Second {
-		t.Errorf("%s took %v", name, d)
+	limit := 3 * time.Second
+	if raceEnabled {
+		limit = watchdog
+	}
+	d, done := finishes(watchdog, f)
+	if !done {
+		t.Fatalf("%s had not returned after %v", name, d)
+	}
+	if d > limit {
+		t.Errorf("%s took %v, over %v", name, d, limit)
 	}
 }
 

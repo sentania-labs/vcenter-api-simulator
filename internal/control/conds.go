@@ -125,15 +125,33 @@ func (c *Controller) lift(sc *scenario.Scenario) {
 		}
 		sc.Conditions = append(sc.Conditions, cond)
 	}
+	// Ids are handed out upwards from the highest one given. One given in
+	// the top half of the range does not move the counter, or an id typed
+	// near the top would leave none to hand out after it.
 	for i := range sc.Conditions {
-		if sc.Conditions[i].ID > c.seq {
-			c.seq = sc.Conditions[i].ID
+		if id := sc.Conditions[i].ID; id > c.seq && id <= scenario.MaxConditionID/2 {
+			c.seq = id
 		}
 	}
 	for i := range sc.Conditions {
 		if sc.Conditions[i].ID == 0 {
-			c.seq++
-			sc.Conditions[i].ID = c.seq
+			sc.Conditions[i].ID = c.newConditionID(sc.Conditions)
+		}
+	}
+}
+
+// newConditionID moves the counter to the next id none of conds has, and
+// returns it. An id typed above the counter (lift leaves the counter under
+// ones in the top half of the range) is stepped over, not given out again.
+func (c *Controller) newConditionID(conds []scenario.Condition) int {
+	for {
+		c.seq++
+		taken := false
+		for i := range conds {
+			taken = taken || conds[i].ID == c.seq
+		}
+		if !taken {
+			return c.seq
 		}
 	}
 }
@@ -186,6 +204,9 @@ func (c *Controller) armExpiry() {
 // says so in the history, and brings the performance service flags up to
 // date. c.mu is held.
 func (c *Controller) sweep() {
+	if c.stopping.Load() {
+		return
+	}
 	now := c.now()
 	r := c.applied()
 	var keep []scenario.Condition

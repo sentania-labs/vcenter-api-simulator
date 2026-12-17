@@ -402,3 +402,29 @@ func TestRESTReadsRaceWithSOAPPowerChanges(t *testing.T) {
 	close(done)
 	wg.Wait()
 }
+
+// A filter value that is not one of the enumeration's is an invalid
+// argument, as on a real vCenter, not a list that happens to be empty.
+func TestRESTListRefusesUnknownEnumValues(t *testing.T) {
+	e := newRestFilterEnv(t)
+	for _, tc := range []struct{ path, param, value string }{
+		{"vm", "power_states", "BOGUS"}, {"vm", "filter.power_states", "powered_on"}, {"host", "connection_states", "BOGUS"},
+	} {
+		query := url.Values{tc.param: {"POWERED_ON", tc.value}}
+		status, body := e.get(t, tc.path, query)
+		var got struct {
+			ErrorType string `json:"error_type"`
+		}
+		_ = json.Unmarshal(body, &got)
+		if status != 400 || got.ErrorType != "INVALID_ARGUMENT" {
+			t.Errorf("%s?%s=%s: status %d body %s", tc.path, tc.param, tc.value, status, body)
+		}
+	}
+	for _, tc := range []struct{ path, param, value string }{
+		{"vm", "power_states", "SUSPENDED"}, {"host", "connection_states", "NOT_RESPONDING"},
+	} {
+		if status, body := e.get(t, tc.path, url.Values{tc.param: {tc.value}}); status != 200 {
+			t.Errorf("%s?%s=%s: status %d body %s", tc.path, tc.param, tc.value, status, body)
+		}
+	}
+}

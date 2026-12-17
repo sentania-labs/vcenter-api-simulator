@@ -7,6 +7,7 @@ package simulator
 import (
 	"reflect"
 	"strings"
+	"sync/atomic"
 
 	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/mo"
@@ -20,6 +21,8 @@ type PropertyFilter struct {
 	pc   *PropertyCollector
 	refs map[types.ManagedObjectReference]struct{}
 	sync bool
+	// Local change: uncollected is set until the filter is first collected.
+	uncollected atomic.Bool
 }
 
 func (f *PropertyFilter) UpdateObject(ctx *Context, o mo.Reference, changes []types.PropertyChange) {
@@ -45,9 +48,11 @@ func (_ *PropertyFilter) RemoveObject(_ *Context, _ types.ManagedObjectReference
 func (f *PropertyFilter) DestroyPropertyFilter(ctx *Context, c *types.DestroyPropertyFilter) soap.HasFault {
 	body := &methods.DestroyPropertyFilterBody{}
 
-	ctx.WithLock(f.pc, func() {
-		RemoveReference(&f.pc.Filter, c.This)
-	})
+	// Local change: the collector's mutex guards its filter list (its
+	// registry lock does nothing).
+	f.pc.mu.Lock()
+	RemoveReference(&f.pc.Filter, c.This)
+	f.pc.mu.Unlock()
 
 	ctx.Map.RemoveHandler(f)
 	ctx.Session.Remove(ctx, c.This)
@@ -67,12 +72,18 @@ func (f *PropertyFilter) collect(ctx *Context) (*types.RetrieveResult, types.Bas
 // update reports whether it forgot what the filter had sent.
 // Local change: it no longer collects (and discards) the filter itself;
 // the wait collects a resynced filter once, for its enters.
-func (f *PropertyFilter) update(ctx *Context) bool {
+// It records in undo how to take that back.
+func (f *PropertyFilter) update(ctx *Context, undo *roundUndo) bool {
 	resynced := false
 	ctx.WithLock(f, func() {
 		if f.sync {
 			f.sync = false
-			clear(f.refs)
+			sent := f.refs
+			f.refs = make(map[types.ManagedObjectReference]struct{})
+			undo.add(func() {
+				f.refs = sent
+				ctx.WithLock(f, func() { f.sync = true })
+			})
 			resynced = true
 		}
 	})

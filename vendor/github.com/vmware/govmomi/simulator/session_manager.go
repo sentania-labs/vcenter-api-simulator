@@ -188,22 +188,66 @@ func (s *SessionManager) LoginByToken(ctx *Context, req *types.LoginByToken) soa
 	return body
 }
 
-func (s *SessionManager) Logout(ctx *Context, _ *types.Logout) soap.HasFault {
-	session := ctx.Session
+// endSession forgets session and unregisters its objects' update listeners.
+// Local change: this was Logout's own; TerminateSession, which the idle
+// sign-out also uses, left the session's collectors and filters listening.
+// The session is forgotten first: AddSessionHandler registers nothing for a
+// session that is gone, so a request still running for it adds no listener
+// after these are removed.
+func (s *SessionManager) endSession(ctx *Context, session *Session) {
 	s.delSession(session.Key)
 	pc := ctx.Map.content().PropertyCollector
 
-	ctx.Session.Registry.m.Lock()
-	defer ctx.Session.Registry.m.Unlock()
+	if session.Registry != nil {
+		session.Registry.m.Lock()
+		defer session.Registry.m.Unlock()
 
-	for ref, obj := range ctx.Session.Registry.objects {
-		if ref == pc {
-			continue // don't unregister the PropertyCollector singleton
-		}
-		if _, ok := obj.(RegisterObject); ok {
-			ctx.Map.Remove(ctx, ref) // Remove RegisterObject handlers
+		for ref, obj := range session.Registry.objects {
+			if ref == pc {
+				continue // don't unregister the PropertyCollector singleton
+			}
+			if _, ok := obj.(RegisterObject); ok {
+				ctx.Map.Remove(ctx, ref) // Remove RegisterObject handlers
+			}
 		}
 	}
+
+	// The session's default collector listens under a key of its own (see
+	// collectorListener); it ends with the session.
+	ctx.Map.RemoveHandler(collectorListener{key: collectorListenerKey(ctx.Map, session.Key, pc)})
+}
+
+// sessionAlive reports whether the session of an HTTP request still exists.
+// A context without a request or a session has none to end.
+func (c *Context) sessionAlive() bool {
+	if c.req == nil || c.Session == nil {
+		return true
+	}
+	_, ok := c.Map.SessionManager().getSession(c.Session.Key)
+	return ok
+}
+
+// AddSessionHandler registers h as an update listener for the context's
+// session and reports whether it did: not when the session of an HTTP
+// request has ended. Local change: a request dispatched before its session
+// ended registered listeners after the session's had been removed.
+func (c *Context) AddSessionHandler(h RegisterObject) bool {
+	if c.req == nil || c.Session == nil {
+		c.Map.AddHandler(h)
+		return true
+	}
+	sessionMutex.Lock()
+	defer sessionMutex.Unlock()
+	if _, ok := c.Map.SessionManager().sessions[c.Session.Key]; !ok {
+		return false
+	}
+	c.Map.AddHandler(h)
+	return true
+}
+
+func (s *SessionManager) Logout(ctx *Context, _ *types.Logout) soap.HasFault {
+	session := ctx.Session
+	s.endSession(ctx, session)
 
 	ctx.postEvent(&types.UserLogoutSessionEvent{
 		IpAddress: session.IpAddress,
@@ -223,11 +267,13 @@ func (s *SessionManager) TerminateSession(ctx *Context, req *types.TerminateSess
 			body.Fault_ = Fault("", new(types.InvalidArgument))
 			return body
 		}
-		if _, ok := s.getSession(id); !ok {
+		session, ok := s.getSession(id)
+		if !ok {
 			body.Fault_ = Fault("", new(types.NotFound))
 			return body
 		}
-		s.delSession(id)
+		// Local change: as in Logout.
+		s.endSession(ctx, &session)
 	}
 
 	body.Res = new(types.TerminateSessionResponse)

@@ -483,7 +483,7 @@ func buildDebug(r *http.Request, body []byte, bodyCut bool, status int, answer [
 		rec.Headers["Content-Length"] = fmt.Sprint(r.ContentLength)
 	}
 	sort.Strings(rec.HeaderNames)
-	scrubbed := scrubBodyAt(r.URL.Path, body)
+	scrubbed := hideSessionXML(scrubBodyAt(r.URL.Path, body), sessionKey(r))
 	if len(scrubbed) > maxDebugBody {
 		cut := maxDebugBody
 		for cut > 0 && !utf8.RuneStart(scrubbed[cut]) {

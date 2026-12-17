@@ -86,7 +86,7 @@ func (h *handler) servePbmProfiles(w http.ResponseWriter, r *http.Request, body 
 		rewind(r, body)
 		return false
 	}
-	if !h.liveSession(storageSessionKey(body)) {
+	if !h.useSession(storageSessionKey(body)) {
 		h.logStorageRefusal(pbmPath, "PbmQueryProfile", body)
 		// the fault is the real server's answer, not a request left unanswered
 		querylog.Note(r, false, "", "")
@@ -261,7 +261,7 @@ func (h *handler) servePbmRetrieveContent(w http.ResponseWriter, r *http.Request
 	// the session comes before the ids: nothing about the policies is
 	// told to a caller that is not signed in
 	anonymousCookieAt(w, pbmPath)
-	if !h.liveSession(storageSessionKey(body)) {
+	if !h.useSession(storageSessionKey(body)) {
 		h.logStorageRefusal(pbmPath, "PbmRetrieveContent", body)
 		querylog.Note(r, false, "", "")
 		encodeSOAP(w, http.StatusInternalServerError, pbmNotAuthenticated())

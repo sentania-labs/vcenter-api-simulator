@@ -345,8 +345,8 @@ func TestEmptySnapshotWaitWakes(t *testing.T) {
 		if err := session.NewManager(e.client).Logout(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if r := receive(t, ch, 3*time.Second); !isFault[types.NotAuthenticated](r.err) {
-			t.Fatalf("got %+v, want NotAuthenticated at the cap", r)
+		if r := receive(t, ch, 3*time.Second); !isFault[types.RequestCanceled](r.err) {
+			t.Fatalf("got %+v, want RequestCanceled at the cap", r)
 		}
 	})
 
@@ -391,16 +391,10 @@ func reviewListFilter(t *testing.T, c *vim25.Client, pc types.ManagedObjectRefer
 }
 
 // The review's race reproducer (review of 147cd20): a parked wait while
-// views change, incremental waits run and filters come and go. Without
-// -race it checks that the parked wait still answers. Under -race it
-// reports a race inside vendored vcsim: an empty-version snapshot writes
-// PropertyCollector.pending while a concurrent incremental wait reads it.
-// main's own first-wait path races the same way with no parked wait
-// involved (#58, PR 66), so it is skipped there until that is fixed.
+// views change, incremental waits run and filters come and go. Every
+// request must be answered: a handler that panics drops its request, which
+// the client sees as an error. It runs under -race as well (#67, #85).
 func TestReviewConcurrentCollectorRace(t *testing.T) {
-	if raceEnabled {
-		t.Skip("pre-existing vcsim race on PropertyCollector.pending, also on main")
-	}
 	t.Cleanup(sim.SetEmptyWaitCap(2 * time.Second))
 	e := start(t, "review-race")
 	ctx := context.Background()
@@ -414,19 +408,23 @@ func TestReviewConcurrentCollectorRace(t *testing.T) {
 	wg.Go(func() {
 		<-starts
 		for i := 0; i < 20; i++ {
-			_, _ = methods.ModifyListView(ctx, e.client, &types.ModifyListView{
+			if _, err := methods.ModifyListView(ctx, e.client, &types.ModifyListView{
 				This: view, Add: []types.ManagedObjectReference{e.cl().Hosts[0]},
-			})
+			}); err != nil {
+				t.Errorf("ModifyListView %d: %v", i, err)
+			}
 		}
 	})
 	wg.Go(func() {
 		<-starts
 		for i := 0; i < 15; i++ {
-			_, _ = methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{
+			if _, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{
 				This: pc, Version: "-", Options: &types.WaitOptions{
 					MaxWaitSeconds: types.NewInt32(0),
 				},
-			})
+			}); err != nil {
+				t.Errorf("WaitForUpdatesEx %d: %v", i, err)
+			}
 		}
 	})
 	wg.Go(func() {
@@ -439,8 +437,12 @@ func TestReviewConcurrentCollectorRace(t *testing.T) {
 					ObjectSet: []types.ObjectSpec{{Obj: e.cl().Ref}},
 				},
 			})
-			if err == nil {
-				_, _ = methods.DestroyPropertyFilter(ctx, e.client, &types.DestroyPropertyFilter{This: f.Returnval})
+			if err != nil {
+				t.Errorf("CreateFilter %d: %v", i, err)
+				continue
+			}
+			if _, err := methods.DestroyPropertyFilter(ctx, e.client, &types.DestroyPropertyFilter{This: f.Returnval}); err != nil {
+				t.Errorf("DestroyPropertyFilter %d: %v", i, err)
 			}
 		}
 	})
@@ -535,5 +537,40 @@ func TestFilterWakeKeepsCancel(t *testing.T) {
 				t.Fatalf("got %+v, want RequestCanceled", r)
 			}
 		})
+	}
+}
+
+// A wait for changes that names no maxWaitSeconds, or a very long one, does
+// not hold its request for as long as the client asks: at the ceiling it is
+// answered without returnval, as when maxWaitSeconds runs out, and the client
+// asks again with the same version.
+func TestWaitForChangesHasACeiling(t *testing.T) {
+	t.Cleanup(sim.SetWaitCeiling(time.Second))
+	e := start(t, "wait-ceiling")
+	ctx := context.Background()
+	pc := e.client.ServiceContent.PropertyCollector
+	clusterFilter(t, e, e.client, pc)
+	first := receive(t, waitEx(ctx, e.client, pc, "", types.NewInt32(5)), 5*time.Second)
+	if first.err != nil || first.update == nil {
+		t.Fatalf("first wait: %+v", first)
+	}
+	// the failing case would leave a wait behind that Close waits for
+	t.Cleanup(func() {
+		_, _ = methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc})
+	})
+	for name, maxWait := range map[string]*int32{"no maxWaitSeconds": nil, "an hour": types.NewInt32(3600)} {
+		r := receive(t, waitEx(ctx, e.client, pc, first.update.Version, maxWait), 4*time.Second)
+		if r.err != nil || r.update != nil || r.elapsed < 900*time.Millisecond {
+			t.Errorf("%s: answered %+v after %v, want no returnval at the 1s ceiling", name, r, r.elapsed)
+		}
+	}
+	// a shorter wait the client asked for is kept
+	if r := receive(t, waitEx(ctx, e.client, pc, first.update.Version, types.NewInt32(0)), 4*time.Second); r.err != nil || r.update != nil || r.elapsed > 900*time.Millisecond {
+		t.Errorf("maxWaitSeconds 0: answered %+v after %v, want at once", r, r.elapsed)
+	}
+	// WaitForUpdates has no empty answer: at the ceiling it repeats the version
+	old, err := methods.WaitForUpdates(ctx, e.client, &types.WaitForUpdates{This: pc, Version: first.update.Version})
+	if err != nil || old.Returnval.Version != first.update.Version || len(old.Returnval.FilterSet) != 0 {
+		t.Errorf("WaitForUpdates at the ceiling: %+v, %v", old, err)
 	}
 }
