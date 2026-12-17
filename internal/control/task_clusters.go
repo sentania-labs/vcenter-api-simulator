@@ -487,7 +487,7 @@ func planAddHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 		names = append(names, hostName(numbers+i))
 	}
 	perHost := scenario.Int(cl.Spec.VMs.PerHost)
-	_, _, added, _ := vmChange(old.sc, cl.Key, cur*perHost, (cur+n)*perHost)
+	_, _, added, _, _ := vmChange(old.sc, cl.Key, cur*perHost, (cur+n)*perHost)
 	gets := " and gets " + plural(perHost, "VM") + "."
 	if n > 1 {
 		gets = " and each get " + plural(perHost, "VM") + "."
@@ -554,8 +554,10 @@ func hostNames(cl *topology.Cluster) []string {
 // vmChange counts the VMs a cluster really has before and after its hosts
 // generate a different number of them, and how many of those are new or
 // gone. The VMs Activity added and removed are numbered on their own, so
-// it is not the difference between the two generated counts.
-func vmChange(sc *scenario.Scenario, key string, generatedBefore, generatedAfter int) (before, after, added, deleted int) {
+// it is not the difference between the two generated counts. highest says
+// whether the VMs that go are the highest-numbered the cluster has: one
+// Activity added has a higher number and stays.
+func vmChange(sc *scenario.Scenario, key string, generatedBefore, generatedAfter int) (before, after, added, deleted int, highest bool) {
 	was, _ := sc.VMNumbers(key, generatedBefore)
 	is, _ := sc.VMNumbers(key, generatedAfter)
 	had := make(map[int]bool, len(was))
@@ -568,7 +570,22 @@ func vmChange(sc *scenario.Scenario, key string, generatedBefore, generatedAfter
 			kept++
 		}
 	}
-	return len(was), len(is), len(is) - kept, len(was) - kept
+	// both lists ascend: the ones that go are the highest when none that
+	// was there before follows the first of them
+	stays := make(map[int]bool, len(is))
+	for _, n := range is {
+		stays[n] = true
+	}
+	highest = true
+	going := false
+	for _, n := range was {
+		if !stays[n] {
+			going = true
+		} else if going {
+			highest = false
+		}
+	}
+	return len(was), len(is), len(is) - kept, len(was) - kept, highest
 }
 
 func formRemoveHosts(c *Controller, q map[string]string, _ Caller) (*Form, error) {
@@ -665,10 +682,10 @@ func planRemoveHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error
 	if len(pick) == 1 {
 		them = "that host"
 	}
-	before, after, _, gone := vmChange(old.sc, cl.Key, len(cl.Hosts)*perHost, max(left, 0)*perHost)
+	before, after, _, gone, highest := vmChange(old.sc, cl.Key, len(cl.Hosts)*perHost, max(left, 0)*perHost)
 	vmsLine := say("Your tool will see %s as deleted.", them)
 	switch {
-	case gone > 0 && gone == len(pick)*perHost:
+	case gone > 0 && gone == len(pick)*perHost && highest:
 		vmsLine = say("Your tool will see %s and %s as deleted: the cluster's highest-numbered ones. The VMs that are left are shared out over the hosts that stay.", them, plural(gone, "VM"))
 	case gone > 0:
 		vmsLine = say("Your tool will see %s and %s as deleted. The VMs Activity added stay. The VMs that are left are shared out over the hosts that stay.", them, plural(gone, "VM"))

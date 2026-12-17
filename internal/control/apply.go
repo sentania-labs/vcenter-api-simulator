@@ -134,11 +134,15 @@ func (c *Controller) SetPaused(p bool) {
 	} else {
 		if c.life != nil {
 			// nothing is caught up for the time the simulator was paused
-			c.life.Skip(c.now())
+			// what the pause put off is saved, or a restart brings it back early
+			if c.life.Skip(c.now()) {
+				c.lifeDirty = true
+			}
 		}
 		c.addHistory("Simulator resumed.")
 	}
 	c.save()
+	c.saveLife(true)
 }
 
 // Paused reports whether the API is paused.

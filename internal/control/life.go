@@ -121,6 +121,7 @@ func (c *Controller) initLife(r *running) {
 func (c *Controller) wireLife(r *running, live sim.Live) {
 	w := r.sim.Life()
 	w.Restore(live)
+	w.VMAdding = c.roomForVM
 	w.VMAdded = func(cluster string, n int) { c.recordVM(cluster, n, true) }
 	w.VMRemoved = func(cluster string, n int) { c.recordVM(cluster, n, false) }
 	w.Now = c.now
@@ -200,6 +201,29 @@ func keepActivityVMs(sc, saved *scenario.Scenario) {
 	}
 }
 
+// withVM is the scenario with one more VM that activity added.
+func withVM(was *scenario.Scenario, cluster string, number int) *scenario.Scenario {
+	sc := clone(was)
+	o := override(sc, cluster)
+	o.AddedVMs = append(o.AddedVMs, number)
+	sort.Ints(o.AddedVMs)
+	return sc
+}
+
+// roomForVM refuses a VM whose scenario a restart would refuse: what is
+// saved after the VM is made has to be a scenario the simulator starts
+// with. It is asked before the VM is made. c.mu is held.
+func (c *Controller) roomForVM(cluster string, number int) error {
+	sc := withVM(c.applied().sc, cluster, number)
+	if sc.CheckSize() != nil {
+		return fmt.Errorf("the configuration is at the %s objects the simulator builds at most, counting each cluster at the largest its settings allow", num(scenario.MaxObjects))
+	}
+	if err := sc.Validate(); err != nil {
+		return fmt.Errorf("the configuration would no longer be one the simulator starts with: %s", strings.TrimPrefix(err.Error(), "scenario: "))
+	}
+	return nil
+}
+
 // recordVM writes a VM that activity added or removed into the scenario,
 // so that the next build makes the same VMs. The vCenter is not rebuilt:
 // it already has the change. c.mu is held.
@@ -208,8 +232,7 @@ func (c *Controller) recordVM(cluster string, number int, added bool) {
 	sc := clone(r.sc)
 	o := override(sc, cluster)
 	if added {
-		o.AddedVMs = append(o.AddedVMs, number)
-		sort.Ints(o.AddedVMs)
+		sc = withVM(r.sc, cluster, number)
 	} else {
 		o.RemovedVMs = append(o.RemovedVMs, number)
 		sort.Ints(o.RemovedVMs)
@@ -240,7 +263,10 @@ func (c *Controller) lifeStep() {
 	at := c.life.State.At
 	if c.paused.Load() {
 		// nothing happens while the simulator is paused, and nothing is caught up after
-		c.life.Skip(now)
+		// what it puts off is saved, or a restart brings it back early
+		if c.life.Skip(now) {
+			c.lifeDirty = true
+		}
 	} else {
 		c.life.Step(now, w)
 		// a minute that was played changes what must be saved even when it
@@ -1200,7 +1226,25 @@ func (c *Controller) ActivityDoNow(cluster, b string, confirmed bool) (*ActDone,
 	if last.Kind == life.KindFail {
 		tone = "warn"
 	}
-	return c.acted(&ActDone{Done: "**Done, once, just now.** " + last.Text, Tone: tone}), nil
+	done := &ActDone{Done: "**Done, once, just now.** " + last.Text, Tone: tone}
+	if (b != life.Adds && b != life.Removes) || last.Kind == life.KindFail {
+		return c.acted(done), nil
+	}
+	// the VM is saved with the scenario and what Activity did with its own
+	// state, in two files: say which the restart would not have
+	vm, lost, kept := "The new VM", "it will be gone", "The VM is saved and is still there after a restart"
+	if b == life.Removes {
+		vm, lost, kept = "The removal", "the VM will be back", "The removal is saved and the VM stays gone after a restart"
+	}
+	switch {
+	case c.unsaved != "":
+		done.Done += fmt.Sprintf(" **%s could not be saved**, so %s if the simulator restarts. Home says so until it is saved.", vm, lost)
+		done.Tone = "warn"
+	case c.lifeUnsaved != "":
+		done.Done += fmt.Sprintf(" %s, but **Activity's record of it could not be saved**: a restart goes back to what Activity had saved before. Home says so until it is saved.", kept)
+		done.Tone = "warn"
+	}
+	return done, nil
 }
 
 func (c *Controller) doNowReason(w *sim.Life, cluster, label, b string, before int64) string {

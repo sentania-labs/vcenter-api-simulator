@@ -45,6 +45,9 @@ type Life struct {
 	// VMAdded and VMRemoved are told a VM number a cluster gained or lost,
 	// so the caller can record it where a rebuild will find it.
 	VMAdded, VMRemoved func(cluster string, number int)
+	// VMAdding is asked before a VM with that number is made in a cluster,
+	// and an error stops it: nothing is made.
+	VMAdding func(cluster string, number int) error
 	// Now is the clock a finished task's age is counted on; the real one
 	// unless the owner of the simulator keeps another.
 	Now func() time.Time
@@ -805,6 +808,11 @@ func (l *Life) AddVM(cluster string, pick uint64) (string, string, error) {
 		return "", "", fmt.Errorf("%s has used every VM number up to %d", cl.Name, scenario.MaxVMNumber)
 	}
 	number := cl.VMHigh + 1
+	if l.VMAdding != nil {
+		if err := l.VMAdding(cluster, number); err != nil {
+			return "", "", err
+		}
+	}
 	vm := topology.NewVM(l.s.registry, cl, number)
 	// the builder would put this number on built; it is made on the host
 	// with the fewest VMs instead, and built is put back afterwards so that
