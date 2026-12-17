@@ -238,6 +238,7 @@ func New(opts Options) (*Simulator, error) {
 	vsanhealth.Install(m.Service, s.Env)
 	h := &handler{mux: m.Service.ServeMux, cat: cat, env: s.Env, strictLogin: len(creds) > 0 || opts.Authenticate != nil, role: opts.UserRole, registry: m.Service.Context.Map, rest: restSessions{tokens: map[string]restSession{}, credentials: creds, check: opts.Authenticate, registry: m.Service.Context.Map, catalog: cat, publicAddress: opts.PublicAddress, network: network}, license: *newLicenseSessions(creds, opts.Authenticate), tls: opts.Certificate}
 	h.timeout.Store(int64(opts.SessionTimeout))
+	h.reapKick, h.reaped = make(chan struct{}, 1), make(chan struct{})
 	h.rest.timeout = &h.timeout
 	h.rest.access = &h.accessMu
 	h.license.timeout = &h.timeout
@@ -248,6 +249,7 @@ func New(opts Options) (*Simulator, error) {
 	h.rest.bearer = h.bearerUser
 	h.rest.exchange = h.exchangeToken
 	s.Handler = h
+	go h.reapLoop(s.closed)
 	s.SetLicensing(opts.Licensing)
 	return s, nil
 }
@@ -260,6 +262,8 @@ func (s *Simulator) Close() {
 	s.closeOnce.Do(func() { close(s.closed) })
 	if h, ok := s.Handler.(*handler); ok {
 		h.rest.closeStats()
+		// the sweep sends vcsim a Logout: let one in progress finish
+		<-h.reaped
 	}
 	if s.server != nil {
 		s.server.Close()
@@ -1027,10 +1031,26 @@ type handler struct {
 	license     licenseSessions
 	// signedIn holds the keys of sessions an /sdk answer set as the login
 	// cookie: Login, LoginByToken and CloneSession. A clone ticket is never
-	// one of them, though govmomi keeps it in the same session list.
+	// one of them, though govmomi keeps it in the same session list. The
+	// value is when a request last presented the session and was let in, on
+	// /sdk or a storage service; zero if never. A decision that the session
+	// is idle reads it under signedMu, so use and expiry cannot cross. timedOut
+	// holds the keys of sessions that were ended for being idle, so that a
+	// refusal can still say so; pruneSignedIn bounds both.
 	signedMu sync.Mutex
-	signedIn map[string]struct{}
-	tls      *serve.Certificate
+	// capMu makes a sign-in's count of its user's sessions and the evictions
+	// that follow one step.
+	capMu    sync.Mutex
+	signedIn map[string]time.Time
+	timedOut map[string]struct{}
+	// reapKick restarts reapLoop's wait after a timeout change; reaped is
+	// closed when the loop has ended.
+	reapKick chan struct{}
+	reaped   chan struct{}
+	// sweepListed, in tests, runs when a sweep has listed the sessions and
+	// has not yet decided on any.
+	sweepListed func()
+	tls         *serve.Certificate
 
 	sim       *Simulator
 	issuer    *signon.Issuer
@@ -1122,7 +1142,12 @@ func (s *Simulator) SessionUser(r *http.Request) string {
 
 // SetSessionTimeout changes the idle timeout for both existing and new sessions.
 func (s *Simulator) SetSessionTimeout(timeout time.Duration) {
-	s.Handler.(*handler).timeout.Store(int64(timeout))
+	h := s.Handler.(*handler)
+	h.timeout.Store(int64(timeout))
+	select {
+	case h.reapKick <- struct{}{}:
+	default:
+	}
 }
 
 func (h *handler) expireSOAPSession(r *http.Request) {
@@ -1134,12 +1159,11 @@ func (h *handler) expireSOAPSession(r *http.Request) {
 	if err != nil {
 		return
 	}
-	sm := h.registry.SessionManager()
-	probe := &simulator.Session{Map: h.registry, Registry: simulator.NewRegistry()}
-	view := probe.Get(sm.Reference()).(*simulator.SessionManager)
-	for _, session := range view.SessionList {
-		if session.Key == cookie.Value && time.Since(session.LastActiveTime) >= timeout {
-			sm.TerminateSession(&simulator.Context{Session: &simulator.Session{}, Map: h.registry}, &types.TerminateSession{SessionId: []string{session.Key}})
+	for _, session := range h.soapSessions() {
+		if session.Key == cookie.Value {
+			if h.idle(session, timeout, true) {
+				h.endSOAPSession(session, true)
+			}
 			return
 		}
 	}
@@ -1197,6 +1221,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/xml; charset=UTF-8")
 		fmt.Fprint(w, h.cat.VsanServiceVersions)
 	default:
+		next := http.Handler(h.mux)
 		if r.Method == http.MethodPost && (strings.HasPrefix(r.URL.Path, "/sdk") || strings.HasPrefix(r.URL.Path, "/vsanHealth")) {
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -1262,6 +1287,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if d := h.env.Knobs.SDKDelay(); d != nil {
 					time.Sleep(d.Duration(rand.Float64()))
 				}
+				if r.URL.Path == "/sdk" || r.URL.Path == "/sdk/vimService" {
+					next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if !h.serveVMResize(w, r, body) {
+							h.mux.ServeHTTP(w, r)
+						}
+					})
+				}
 			default:
 				if hold := h.env.Hold(body); hold > 0 {
 					time.Sleep(hold)
@@ -1269,27 +1301,34 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/sdk") && predates90(r) {
-			serveBefore90(w, r, h.mux)
+			serveBefore90(w, r, next)
 			return
 		}
-		h.mux.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 	}
 }
 
-// noteLogins records the session cookies an /sdk answer set.
+// noteLogins records the session cookies an /sdk answer set, and keeps the
+// user that signed in within its number of sessions.
 func (h *handler) noteLogins(w http.ResponseWriter) {
 	res := http.Response{Header: w.Header()}
 	for _, c := range res.Cookies() {
 		if c.Name == soap.SessionCookieName && c.Value != "" {
 			h.signedMu.Lock()
 			if h.signedIn == nil {
-				h.signedIn = map[string]struct{}{}
+				h.signedIn = map[string]time.Time{}
 			}
-			h.signedIn[c.Value] = struct{}{}
-			if len(h.signedIn) > 4096 {
+			_, known := h.signedIn[c.Value]
+			if !known {
+				h.signedIn[c.Value] = time.Time{}
+			}
+			if len(h.signedIn)+len(h.timedOut) > 4096 {
 				h.pruneSignedIn()
 			}
 			h.signedMu.Unlock()
+			if !known {
+				h.capSOAPSessions(c.Value)
+			}
 		}
 	}
 }
@@ -1308,6 +1347,7 @@ func (h *handler) pruneSignedIn() {
 			delete(h.signedIn, k)
 		}
 	}
+	clear(h.timedOut)
 }
 
 // invalidTicket answers LoginBySessionTicket the way a real vCenter answers a
@@ -1320,7 +1360,8 @@ func invalidTicket(w http.ResponseWriter) {
 	fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><soapenv:Fault><faultcode>ServerFaultCode</faultcode><faultstring>The session ticket is invalid.</faultstring><detail><InvalidTicketFault xmlns="urn:vim25" xsi:type="InvalidTicket"></InvalidTicketFault></detail></soapenv:Fault></soapenv:Body></soapenv:Envelope>`)
 }
 
-// A read-only user may query inventory, create ephemeral views and log out;
+// A read-only user may query inventory, create and edit the views of its own
+// session and log out;
 // unrecognized operations are refused until classified as safe.
 func (h *handler) readOnlyRequest(r *http.Request, body []byte) bool {
 	if h.role == nil {
@@ -1349,7 +1390,7 @@ func (h *handler) readOnlyRequest(r *http.Request, body []byte) bool {
 		}
 	}
 	switch op {
-	case "DataProviderQuery", "Login", "LoginByToken", "Logout", "CurrentTime", "SessionIsActive", "ContinueRetrievePropertiesEx", "CancelRetrievePropertiesEx", "CreateContainerView", "DestroyView", "WaitForUpdates", "WaitForUpdatesEx", "CancelWaitForUpdates", "CreateFilter", "CreatePropertyCollector", "DestroyPropertyFilter", "DestroyPropertyCollector", "CreateCollectorForEvents", "CreateCollectorForTasks", "ReadNextEvents", "ReadNextTasks", "ReadPreviousEvents", "ReadPreviousTasks", "DestroyCollector", "ResetCollector", "RewindCollector", "SetCollectorPageSize":
+	case "DataProviderQuery", "Login", "LoginByToken", "Logout", "CurrentTime", "SessionIsActive", "ContinueRetrievePropertiesEx", "CancelRetrievePropertiesEx", "CreateContainerView", "CreateListView", "ModifyListView", "ResetListView", "DestroyView", "WaitForUpdates", "WaitForUpdatesEx", "CancelWaitForUpdates", "CreateFilter", "CreatePropertyCollector", "DestroyPropertyFilter", "DestroyPropertyCollector", "CreateCollectorForEvents", "CreateCollectorForTasks", "ReadNextEvents", "ReadNextTasks", "ReadPreviousEvents", "ReadPreviousTasks", "DestroyCollector", "ResetCollector", "RewindCollector", "SetCollectorPageSize":
 		return false
 	}
 	return true

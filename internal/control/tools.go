@@ -2,6 +2,7 @@ package control
 
 import (
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -92,9 +93,17 @@ func isSignOut(call activity.Call) bool {
 	case activity.SurfaceSDK:
 		return call.Method == "Logout"
 	case activity.SurfaceREST:
-		return call.Method == "DELETE /api/session"
+		path, ok := strings.CutPrefix(call.Method, "DELETE ")
+		return ok && restSessionPath(path)
 	}
 	return false
+}
+
+// restSessionPath reports whether a path is the REST session resource, under
+// its /api spelling or the older /rest one. Only the tracking treats the two
+// alike: a request is recorded under the path the tool used.
+func restSessionPath(path string) bool {
+	return path == "/api/session" || path == "/rest/com/vmware/cis/session"
 }
 
 // note files one request. It returns the tool's address when the request

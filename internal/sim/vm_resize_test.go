@@ -2,8 +2,11 @@ package sim
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -75,6 +78,51 @@ func heard(t *testing.T, resized chan struct{}) {
 	case <-resized:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the controller was not told of the resize")
+	}
+}
+
+func TestInventorySwapRefusesResizesOnOldSimulator(t *testing.T) {
+	s, c, _ := resizeSim(t)
+	ctx := context.Background()
+	vm := object.NewVirtualMachine(c, s.Clusters[0].VMs[0])
+	rejectResize := func() {
+		t.Helper()
+		_, err := vm.Reconfigure(ctx, types.VirtualMachineConfigSpec{NumCPUs: 8})
+		if !soap.IsSoapFault(err) {
+			t.Fatalf("expected an InvalidState SOAP fault, got %v", err)
+		}
+		if _, ok := soap.ToSoapFault(err).VimFault().(types.InvalidState); !ok {
+			t.Fatalf("expected an InvalidState SOAP fault, got %v", soap.ToSoapFault(err).VimFault())
+		}
+	}
+	resume := s.PauseVMResizes()
+	rejectResize()
+	waitTask(t, "unrelated reconfigure")(vm.Reconfigure(ctx, types.VirtualMachineConfigSpec{Annotation: "test note"}))
+	resume(false)
+	waitTask(t, "resize after unsuccessful rebuild")(vm.Reconfigure(ctx, types.VirtualMachineConfigSpec{NumCPUs: 6}))
+
+	resume = s.PauseVMResizes()
+	resume(true)
+	rejectResize()
+}
+
+func TestResizeResponseFollowsRequestedVersion(t *testing.T) {
+	s, _, _ := resizeSim(t)
+	h := s.Handler.(*handler)
+	h.mux = http.NewServeMux()
+	h.mux.HandleFunc("/sdk", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "<Envelope><Body><ReconfigVM_TaskResponse><logicalSectorSize>512</logicalSectorSize></ReconfigVM_TaskResponse></Body></Envelope>")
+	})
+	ref := s.Clusters[0].VMs[0]
+	body := fmt.Sprintf("<Envelope><Body><ReconfigVM_Task><_this type=%q>%s</_this><spec><numCPUs>6</numCPUs></spec></ReconfigVM_Task></Body></Envelope>", ref.Type, ref.Value)
+	for _, version := range []string{"8.0.3.0", "9.0.0.0"} {
+		req := httptest.NewRequest("POST", "/sdk", strings.NewReader(body))
+		req.Header.Set("SOAPAction", "urn:vim25/"+version)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if contains := strings.Contains(w.Body.String(), "<logicalSectorSize>"); contains != (version == "9.0.0.0") {
+			t.Errorf("vim %s client received sector field = %t", version, contains)
+		}
 	}
 }
 

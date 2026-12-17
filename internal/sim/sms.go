@@ -7,6 +7,7 @@ import (
 
 	"github.com/sentania/vcenter-api-simulator/internal/querylog"
 	"github.com/vmware/govmomi/simulator"
+	"github.com/vmware/govmomi/vim25/types"
 	"github.com/vmware/govmomi/vim25/xml"
 )
 
@@ -104,13 +105,17 @@ func readStorageHeader(body []byte) querylog.StorageHeader { return querylog.Rea
 // key no session has, "not-signed-in" for an entry of the session list that
 // no sign-in answered with (a clone ticket), "expired" for a signed-in
 // session that timed out. It is empty for a live session.
-func (h *handler) sessionState(key string) string {
+func (h *handler) sessionState(key string) string { return h.checkSession(key, false) }
+
+// checkSession is sessionState; with use, a live session is also marked as
+// used now, under the same lock as the check.
+func (h *handler) checkSession(key string, use bool) string {
 	timeout := time.Duration(h.timeout.Load())
 	probe := &simulator.Session{Map: h.registry, Registry: simulator.NewRegistry()}
 	view := probe.Get(h.registry.SessionManager().Reference()).(*simulator.SessionManager)
 	h.signedMu.Lock()
-	_, signed := h.signedIn[key]
-	h.signedMu.Unlock()
+	defer h.signedMu.Unlock()
+	used, signed := h.signedIn[key]
 	for _, session := range view.SessionList {
 		if session.Key != key {
 			continue
@@ -120,18 +125,54 @@ func (h *handler) sessionState(key string) string {
 			// AcquireCloneTicket files a one-use ticket in the same list; only a
 			// key a sign-in answered with is a session
 			return "not-signed-in"
-		case timeout > 0 && time.Since(session.LastActiveTime) >= timeout:
+		case timeout > 0 && time.Since(laterOf(session.LastActiveTime, used)) >= timeout:
 			return "expired"
+		}
+		if use {
+			h.signedIn[key] = time.Now()
 		}
 		return ""
 	}
+	if _, ok := h.timedOut[key]; ok {
+		return "expired"
+	}
 	return "unknown-session"
+}
+
+func laterOf(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+// idle reports whether a session has gone unused for timeout: on /sdk, which
+// vcsim records, or by any request signedIn records. With use, a session that
+// is not idle is marked as used now under the same lock, so that a sweep
+// holding an older list of the sessions sees the request that was let in.
+func (h *handler) idle(session types.UserSession, timeout time.Duration, use bool) bool {
+	h.signedMu.Lock()
+	defer h.signedMu.Unlock()
+	used, signed := h.signedIn[session.Key]
+	if time.Since(laterOf(session.LastActiveTime, used)) >= timeout {
+		return true
+	}
+	if use && signed {
+		h.signedIn[session.Key] = time.Now()
+	}
+	return false
 }
 
 // liveSession reports whether key is the id of a signed-in /sdk session that
 // has not timed out.
 func (h *handler) liveSession(key string) bool {
 	return key != "" && h.sessionState(key) == ""
+}
+
+// useSession is liveSession for a call the session makes: the call counts as
+// activity, so a client that only asks the storage services stays signed in.
+func (h *handler) useSession(key string) bool {
+	return key != "" && h.checkSession(key, true) == ""
 }
 
 // serveSms answers the one request above and leaves every other request on
@@ -151,7 +192,7 @@ func (h *handler) serveSms(w http.ResponseWriter, r *http.Request) bool {
 		rewind(r, body)
 		return false
 	}
-	if !h.liveSession(storageSessionKey(body)) {
+	if !h.useSession(storageSessionKey(body)) {
 		h.logStorageRefusal(smsPath, "QueryAboutInfo", body)
 		// the fault is the real server's answer, not a request left unanswered
 		querylog.Note(r, false, "", "")

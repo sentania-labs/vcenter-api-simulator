@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"net"
 	"os"
@@ -239,30 +240,53 @@ func TestKilledRunIsCleanedUpByTheNextStart(t *testing.T) {
 	empty(t, tmp, "after the run that followed a killed one")
 }
 
-// Two simulators started on the same data directory do not remove each
-// other's files: the second gets a directory of its own.
-func TestSecondSimulatorOnTheSameDataKeepsTheFirstOnesFiles(t *testing.T) {
+func TestSecondSimulatorOnTheSameDataIsRefused(t *testing.T) {
 	tmp, data := t.TempDir(), t.TempDir()
 	first := start(t, tmp, data)
 	first.serving()
 	dir := wrote(t, tmp)
 	before := names(t, dir)
+	statePath := filepath.Join(data, "console.json")
+	state, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	second := start(t, tmp, data)
-	second.serving()
-	if got := names(t, tmp); len(got) != 2 {
-		t.Fatalf("two simulators have %d entries in the temporary directory, want one each: %v", len(got), got)
+	if err := second.exit(); err == nil {
+		t.Fatal("a second simulator started on the same data directory")
+	}
+	if got := wrote(t, tmp); got != dir {
+		t.Fatalf("first simulator's temporary directory changed: %s, was %s", got, dir)
 	}
 	if after := names(t, dir); strings.Join(after, " ") != strings.Join(before, " ") {
 		t.Fatalf("the second simulator changed the first one's files: %v, were %v", after, before)
 	}
-	for _, p := range []*process{second, first} {
-		if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
-		}
-		if err := p.exit(); err != nil {
-			t.Errorf("stopped with: %v", err)
-		}
+	if after, err := os.ReadFile(statePath); err != nil || !bytes.Equal(after, state) {
+		t.Fatalf("second simulator changed saved state: %v", err)
+	}
+	if err := first.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.exit(); err != nil {
+		t.Errorf("stopped with: %v", err)
 	}
 	empty(t, tmp, "after both stopped")
+}
+
+// Sessions time out after an idle hour unless the operator says otherwise:
+// with no timeout, a tool that never signs out leaves every session, and what
+// it holds, behind for good.
+func TestSessionTimeoutIsOnByDefault(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-help")
+	cmd.Env = append(os.Environ(), runMainEnv+"=1")
+	out, _ := cmd.CombinedOutput()
+	_, usage, found := strings.Cut(string(out), "-session-timeout duration\n")
+	if !found {
+		t.Fatalf("no -session-timeout in the usage:\n%s", out)
+	}
+	usage, _, _ = strings.Cut(usage, "\n")
+	if !strings.Contains(usage, "(default 1h0m0s)") || !strings.Contains(usage, "0: sessions never expire") {
+		t.Errorf("-session-timeout: %s", strings.TrimSpace(usage))
+	}
 }

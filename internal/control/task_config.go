@@ -247,6 +247,7 @@ func planConfig(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 		p.Confirm = &Confirm{Title: "Remove inventory?", OK: "Remove and apply", Body: body}
 	}
 	p.text = "Apply a new configuration: " + what
+	p.gone = d.gone
 	p.apply = func() (*Outcome, error) {
 		c.seq = max(c.seq, lifted)
 		signedOut, err := c.applyScenario(next, false)

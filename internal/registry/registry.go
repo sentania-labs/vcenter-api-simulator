@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -86,35 +87,89 @@ func Namespace(seed string) uuid.UUID {
 // its seed: serials start over, and the identities change if the seed did
 // (the namespace is the seed's, so the same seed reproduces the same ids).
 func Open(path, seed string, regenerate bool) (*Registry, error) {
-	r := &Registry{path: path}
 	b, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		if err := json.Unmarshal(b, &r.doc); err != nil {
+		r, err := Decode(b, seed, regenerate)
+		if err != nil {
 			return nil, fmt.Errorf("registry: %s: %w", path, err)
 		}
-		if r.doc.Version != Version {
-			return nil, fmt.Errorf("registry: %s: version %d, want %d", path, r.doc.Version, Version)
-		}
-		if r.doc.Seed != seed && !regenerate {
-			return nil, fmt.Errorf("%w (file %s has seed %q, scenario has %q)", ErrSeedChanged, path, r.doc.Seed, seed)
-		}
-		if regenerate {
-			r.doc = document{}
-		}
+		r.path = path
+		return r, nil
 	case errors.Is(err, os.ErrNotExist):
 	default:
 		return nil, err
 	}
-	if r.doc.Entries == nil {
-		r.doc = document{Version: Version, Seed: seed, Namespace: Namespace(seed).String(), NextSerial: 1, Entries: map[string]int{}}
-		r.dirty = true
+	r := InMemory(seed)
+	r.path, r.dirty = path, true
+	return r, nil
+}
+
+// Decode loads a registry stored inside a controller state file.
+func Decode(b []byte, seed string, regenerate bool) (*Registry, error) {
+	r := &Registry{}
+	if err := json.Unmarshal(b, &r.doc); err != nil {
+		return nil, err
 	}
-	r.ns, err = uuid.Parse(r.doc.Namespace)
-	if err != nil {
-		return nil, fmt.Errorf("registry: %s: namespace: %w", path, err)
+	r.ns = Namespace(r.doc.Seed)
+	if err := r.validate(); err != nil {
+		return nil, err
+	}
+	if regenerate {
+		r = InMemory(seed)
+		r.dirty = true
+	} else if r.doc.Seed != seed {
+		return nil, fmt.Errorf("%w (saved seed %q, scenario seed %q)", ErrSeedChanged, r.doc.Seed, seed)
 	}
 	return r, nil
+}
+
+// Encode returns the registry document for inclusion in a controller save.
+func (r *Registry) Encode() ([]byte, error) {
+	return json.Marshal(&r.doc)
+}
+
+func (r *Registry) validate() error {
+	d := &r.doc
+	if d.Version != Version {
+		return fmt.Errorf("version %d, want %d", d.Version, Version)
+	}
+	if d.Entries == nil {
+		return errors.New("missing or null entries")
+	}
+	if ns, err := uuid.Parse(d.Namespace); err != nil || ns != r.ns {
+		return errors.New("namespace does not match seed")
+	}
+	if d.NextSerial < 1 || d.NextSerial == math.MaxInt {
+		return fmt.Errorf("invalid next serial %d", d.NextSerial)
+	}
+	seen := make(map[int]bool, len(d.Entries))
+	for _, serial := range d.Entries {
+		if serial < 1 || serial >= d.NextSerial || seen[serial] {
+			return fmt.Errorf("invalid or duplicate entry serial %d", serial)
+		}
+		seen[serial] = true
+	}
+	ranges := make([]MorefRange, 0, len(d.Ranges))
+	for serial, span := range d.Ranges {
+		// A retired serial can still hold a reservation.
+		if serial < 1 || serial >= d.NextSerial || span.Start < 0 || span.End <= span.Start {
+			return fmt.Errorf("invalid MoRef range for serial %d", serial)
+		}
+		ranges = append(ranges, span)
+	}
+	sort.Slice(ranges, func(i, j int) bool { return ranges[i].Start < ranges[j].Start })
+	var high int64
+	for _, span := range ranges {
+		if span.Start < high {
+			return errors.New("overlapping MoRef ranges")
+		}
+		high = span.End
+	}
+	if d.MorefHigh != high || high == math.MaxInt64 {
+		return errors.New("invalid MoRef high-water mark")
+	}
+	return nil
 }
 
 // InMemory is a registry that is never written; for tests and for running

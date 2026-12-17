@@ -15,6 +15,7 @@
   <div><p class="m-small" id="step">vCenter Simulator</p><h1 id="title">Sign in to the console</h1></div>
   <p class="m-muted" id="intro" hidden></p>
   <div class="lat-banner lat-banner--ok" id="notice" role="status" hidden></div>
+  <div class="m-field" id="row-code" hidden><label for="code">Claim code</label><input class="lat-input" id="code" autocomplete="off" autocapitalize="characters" spellcheck="false"><span class="lat-hint" id="hint-code">This console can be reached from other machines, so it asks for proof that you run it. The simulator printed a claim code to its log when it started (for example <code>docker logs</code> or <code>kubectl logs</code>). Type it here.</span><span class="lat-hint lat-hint--bad" id="err-code" role="alert" hidden></span></div>
   <div class="m-field" id="row-pw"><label for="password">Console password</label><input class="lat-input" id="password" name="password" type="password" autocomplete="current-password" autofocus><span class="lat-hint" id="hint-pw" hidden>At least 8 characters.</span><span class="lat-hint lat-hint--bad" id="err-pw" role="alert" hidden></span></div>
   <div class="m-field" id="row-pw2" hidden><label for="confirm">Type it again</label><input class="lat-input" id="confirm" type="password" autocomplete="new-password"><span class="lat-hint lat-hint--bad" id="err-pw2" role="alert" hidden></span></div>
   <div class="m-go"><button class="lat-btn lat-btn--primary" id="submit" type="submit">Sign in</button></div>

@@ -191,6 +191,38 @@ func TestSmsQueryAboutInfoExpiredSession(t *testing.T) {
 	sameAsVCenter(t, out, "vcenter_sms_fault.xml", e.sim.Topology.InstanceUUID)
 }
 
+// A client that only makes storage calls keeps its session: each answered call
+// counts as activity, on /sms/sdk and on /pbm, so traffic that spans more than
+// one timeout interval stays signed in, also as /sdk sees it. Once the traffic
+// stops the session times out as before.
+func TestStorageCallsKeepSessionAlive(t *testing.T) {
+	for name, call := range map[string]struct{ path, op string }{
+		"sms": {"/sms/sdk", smsAbout},
+		"pbm": {"/pbm", pbmQueryRequirement},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := startServices(t)
+			session := sdkLogin(t, e.srv)
+			e.sim.SetSessionTimeout(600 * time.Millisecond)
+			for i := 0; i < 6; i++ {
+				time.Sleep(150 * time.Millisecond)
+				if res, out := postTo(t, e.srv, call.path, `"urn:x/version1"`, smsEnvelope(session, call.op)); res.StatusCode != http.StatusOK {
+					t.Fatalf("call %d status %d, want the session kept alive: %s", i+1, res.StatusCode, out)
+				}
+			}
+			// 900ms after the login: /sdk has not seen the session since
+			_, out := fetchOn(t, e.srv, session, "SessionManager", "SessionManager", "currentSession")
+			if !strings.Contains(out, "<returnval") {
+				t.Errorf("/sdk timed the session out although the storage service was using it: %s", out)
+			}
+			time.Sleep(900 * time.Millisecond)
+			if res, out := postTo(t, e.srv, call.path, `"urn:x/version1"`, smsEnvelope(session, call.op)); res.StatusCode != http.StatusInternalServerError {
+				t.Errorf("idle session status %d, want 500: %s", res.StatusCode, out)
+			}
+		})
+	}
+}
+
 // Each answer of the storage services carries the Content-Type and the
 // anonymous session cookie a real vCenter sets. The cookie signs nothing in.
 func TestStorageServicesAnswerHeaders(t *testing.T) {

@@ -1,11 +1,56 @@
 package registry
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestOpenRefusesDamagedRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		damage     func(map[string]any)
+	}{
+		{"missing_entries", "entries", func(d map[string]any) { delete(d, "entries") }},
+		{"null_entries", "entries", func(d map[string]any) { d["entries"] = nil }},
+		{"wrong_namespace", "namespace", func(d map[string]any) { d["namespace"] = Namespace("other").String() }},
+		{"reused_next_serial", "serial", func(d map[string]any) { d["nextSerial"] = 2 }},
+		{"duplicate_serial", "serial", func(d map[string]any) { d["entries"] = map[string]int{"a": 1, "b": 1} }},
+		{"unknown_range_serial", "range", func(d map[string]any) { d["morefRanges"] = map[int]MorefRange{3: {Start: 10, End: 20}} }},
+		{"backwards_range", "range", func(d map[string]any) { d["morefRanges"] = map[int]MorefRange{1: {Start: 20, End: 10}} }},
+		{"overlapping_ranges", "range", func(d map[string]any) {
+			d["morefRanges"] = map[int]MorefRange{1: {Start: 10, End: 18}, 2: {Start: 15, End: 20}}
+		}},
+		{"wrong_high_water", "high", func(d map[string]any) { d["morefHigh"] = 15 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "registry.json")
+			d := map[string]any{
+				"version": Version, "seed": "example", "namespace": Namespace("example").String(),
+				"nextSerial": 3, "entries": map[string]int{"a": 1, "b": 2},
+				"morefRanges": map[int]MorefRange{1: {Start: 10, End: 20}}, "morefHigh": 20,
+			}
+			tc.damage(d)
+			before, err := json.Marshal(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, before, 0600); err != nil {
+				t.Fatal(err)
+			}
+			r, err := Open(path, "example", false)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("opened damaged registry: registry=%v error=%v", r != nil, err)
+			}
+			if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+				t.Fatalf("damaged registry changed: %v", err)
+			}
+		})
+	}
+}
 
 func TestSerialsPersistAndNeverReuse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "registry.json")

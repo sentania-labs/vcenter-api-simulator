@@ -31,9 +31,11 @@ docker run -d --name vcsim -p 8443:8443 -p 127.0.0.1:9090:9090 -v vcsim-data:/da
   ghcr.io/sentania-labs/vcenter-api-simulator:latest
 ```
 
-1. Open the console at `http://127.0.0.1:9090/`. It asks you to choose a
-   password for the console, then a password for `administrator@vsphere.local`,
-   the account your tool signs in with. There is no default password.
+1. Open the console at `http://127.0.0.1:9090/`. It asks for a claim code,
+   which proves you run the simulator: `docker logs vcsim` shows it on the
+   line that says `claim code`. Then you choose a password for the console,
+   and a password for `administrator@vsphere.local`, the account your tool
+   signs in with. There is no default password.
 2. In your tool, add a vCenter at `https://<this machine>:8443` with that
    account. The certificate is made by the simulator, so the tool asks whether
    to trust it.

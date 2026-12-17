@@ -46,6 +46,13 @@ func restInvalidArgument(w http.ResponseWriter, param string, legacy bool) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error_type": "INVALID_ARGUMENT", "messages": []map[string]any{{"id": "com.vmware.vapi.std.errors.invalid_argument", "default_message": "Unsupported filter parameter: " + param, "args": []string{param}}}})
 }
 
+// restFilterEnums are the filters whose values are an enumeration; any
+// other value is an invalid argument.
+var restFilterEnums = map[string][]string{
+	"power_states":      {"POWERED_ON", "POWERED_OFF", "SUSPENDED"},
+	"connection_states": {"CONNECTED", "DISCONNECTED", "NOT_RESPONDING"},
+}
+
 // restFilters returns the requested filter values keyed by parameter name.
 // Both the plain and the filter.-prefixed spelling are accepted. A false
 // result means the request has already been answered with an error.
@@ -56,6 +63,14 @@ func restFilters(w http.ResponseWriter, r *http.Request, l restList, legacy bool
 		if name != l.idParam && !slices.Contains(l.params, name) {
 			restInvalidArgument(w, key, legacy)
 			return nil, false
+		}
+		if enum, ok := restFilterEnums[name]; ok {
+			for _, v := range values {
+				if !slices.Contains(enum, v) {
+					restInvalidArgument(w, key, legacy)
+					return nil, false
+				}
+			}
 		}
 		filters[name] = append(filters[name], values...)
 	}

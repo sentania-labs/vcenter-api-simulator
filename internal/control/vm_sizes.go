@@ -20,9 +20,15 @@ func (c *Controller) vmResized(from *sim.Simulator) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cur := c.applied()
-	if cur == nil || from == nil || cur.sim != from {
+	if c.stopping.Load() || cur == nil || from == nil || cur.sim != from {
 		return // a vCenter that has since been replaced
 	}
+	c.keepVMSizes(cur)
+}
+
+// keepVMSizes records the current sizes while c.mu is held.
+func (c *Controller) keepVMSizes(cur *running) {
+	from := cur.sim
 	sizes := from.VMSizes()
 	next := clone(cur.sc)
 	var told []string
@@ -69,6 +75,41 @@ func (c *Controller) vmResized(from *sim.Simulator) {
 	sort.Strings(told)
 	c.addHistory("A tool resized " + strings.Join(told, ", ") + ".")
 	c.save()
+}
+
+// carryResizedVMSizes folds in tool resizes that finished after the console
+// planned next. Explicit size changes in next take precedence.
+func carryResizedVMSizes(next, before, after *scenario.Scenario) {
+	for _, key := range next.ClusterKeys() {
+		had, latest := before.VMSizes(key), after.VMSizes(key)
+		if maps.Equal(had, latest) {
+			continue
+		}
+		want := next.VMSizes(key)
+		changed := false
+		for n, size := range had {
+			if _, resized := latest[n]; !resized && want[n] == size {
+				delete(want, n)
+				changed = true
+			}
+		}
+		for n, size := range latest {
+			if want[n] != had[n] || size == had[n] {
+				continue
+			}
+			if want == nil {
+				want = make(map[int]scenario.VMSize)
+			}
+			want[n] = size
+			changed = true
+		}
+		if changed {
+			if len(want) == 0 {
+				want = nil
+			}
+			override(next, key).VMSizes = want
+		}
+	}
 }
 
 // dropUnusedVMSizes forgets the kept sizes a new vCenter did not build: those

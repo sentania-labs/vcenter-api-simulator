@@ -145,7 +145,7 @@ const history = {
   load: () => api('/history'),
   render(ctx, rows) {
     const shown = pageOf(ctx, 'hist', rows, 12);
-    return html`<div class="m-page"><div class="m-crumb">${link('Home', '/home')} ${raw('&rsaquo;')} All changes</div><div class="m-head"><div><h1>All changes</h1><p class="sub">Everything that has been changed in the simulator, newest first. Times are your computer's local time.</p></div></div>
+    return html`<div class="m-page"><div class="m-crumb">${link('Home', '/home')} ${raw('&rsaquo;')} All changes</div><div class="m-head"><div><h1>All changes</h1><p class="sub">The simulator keeps the latest 500 history entries, newest first. Times are your computer's local time.</p></div></div>
       ${card('', html`<ul class="m-list">${shown.map((x) => html`<li><span class="m-small" style="width:110px;flex:none">${timeText(x.at)}</span><div class="grow t">${rich(x.text)}</div></li>`)}</ul>${pager(ctx, 'hist', rows.length, 12)}`)}</div>`;
   },
 };
