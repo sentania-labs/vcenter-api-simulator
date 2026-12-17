@@ -369,8 +369,10 @@ func (p *propertyCollector) waitForUpdatesEx(ctx *simulator.Context, req *types.
 	// The snapshot does not block. It is taken before another first wait
 	// can restart the collector, so that each first wait collects, and
 	// listens with, the filters it made.
-	response := delegate.WaitForUpdatesEx(ctx, req)
-	p.waitMu.Unlock()
+	response := func() soap.HasFault {
+		defer p.waitMu.Unlock()
+		return delegate.WaitForUpdatesEx(ctx, req)
+	}()
 	if shapeResponse(ctx, response); emptySnapshot(response) {
 		return p.park(ctx, req, wake)
 	}
@@ -445,19 +447,20 @@ func (p *propertyCollector) park(ctx *simulator.Context, req *types.WaitForUpdat
 			// The same steps as a first wait, without cancelling this one.
 			// A destroy or cancel that came meanwhile wins: a destroy
 			// before the snapshot, a cancel after it as well.
-			p.waitMu.Lock()
-			if fault := p.wakeOutcome(req, wake); fault != nil {
-				p.waitMu.Unlock()
-				return fault
-			}
-			wake.filtered = p.wakeups().filtered
-			p.restartSnapshot(ctx)
-			p.stateMu.RLock()
-			delegate := p.delegate()
-			p.stateMu.RUnlock()
-			response := delegate.WaitForUpdatesEx(ctx, req)
-			fault := p.wakeOutcome(req, wake)
-			p.waitMu.Unlock()
+			response, fault := func() (soap.HasFault, soap.HasFault) {
+				p.waitMu.Lock()
+				defer p.waitMu.Unlock()
+				if fault := p.wakeOutcome(req, wake); fault != nil {
+					return nil, fault
+				}
+				wake.filtered = p.wakeups().filtered
+				p.restartSnapshot(ctx)
+				p.stateMu.RLock()
+				delegate := p.delegate()
+				p.stateMu.RUnlock()
+				response := delegate.WaitForUpdatesEx(ctx, req)
+				return response, p.wakeOutcome(req, wake)
+			}()
 			if fault != nil {
 				return fault
 			}

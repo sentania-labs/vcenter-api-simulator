@@ -1101,29 +1101,9 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 		Returnval: set,
 	}
 
-	// Local change: pending pages and a first collection are taken under
-	// round, so that concurrent waits do not share them.
-	pc.round.Lock()
-	if pc.takePending(body, maxObject) {
-		pc.round.Unlock()
+	if pc.firstRound(ctx, r, body, set, maxObject) {
 		return body
 	}
-
-	if r.Version == "" {
-		pc.Listen(ctx) // Listen for create, update, delete of managed objects
-		// Collect current state
-		if fault := pc.apply(ctx, set); fault != nil {
-			body.Fault_ = Fault("", fault)
-			body.Res = nil
-		}
-		set.Version = "-" // Next request with Version set will wait via loop below
-		if body.Res != nil {
-			pc.pending = pageUpdateSet(body.Res.Returnval, maxObject)
-		}
-		pc.round.Unlock()
-		return body
-	}
-	pc.round.Unlock()
 
 	ticker := time.NewTicker(20 * time.Millisecond) // allow for updates to accumulate
 	defer ticker.Stop()
@@ -1169,6 +1149,34 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 			}
 		}
 	}
+}
+
+// firstRound answers body with a pending page or, for an empty version,
+// with the current state, and reports whether it did. Local change: it was
+// inline in WaitForUpdatesEx; it runs under round, so that concurrent waits
+// do not share a page or a first collection.
+func (pc *PropertyCollector) firstRound(ctx *Context, r *types.WaitForUpdatesEx, body *methods.WaitForUpdatesExBody, set *types.UpdateSet, maxObject int) bool {
+	pc.round.Lock()
+	defer pc.round.Unlock()
+
+	if pc.takePending(body, maxObject) {
+		return true
+	}
+	if r.Version != "" {
+		return false
+	}
+
+	pc.Listen(ctx) // Listen for create, update, delete of managed objects
+	// Collect current state
+	if fault := pc.apply(ctx, set); fault != nil {
+		body.Fault_ = Fault("", fault)
+		body.Res = nil
+	}
+	set.Version = "-" // Next request with Version set will wait via loop below
+	if body.Res != nil {
+		pc.pending = pageUpdateSet(body.Res.Returnval, maxObject)
+	}
+	return true
 }
 
 // takePending answers body with the next pending page, if there is one.
@@ -1270,9 +1278,14 @@ func (pc *PropertyCollector) WaitForUpdates(ctx *Context, r *types.WaitForUpdate
 
 	if res.Fault() != nil {
 		body.Fault_ = res.Fault()
-	} else {
+	} else if set := res.(*methods.WaitForUpdatesExBody).Res.Returnval; set != nil {
 		body.Res = &types.WaitForUpdatesResponse{
-			Returnval: *res.(*methods.WaitForUpdatesExBody).Res.Returnval,
+			Returnval: *set,
+		}
+	} else {
+		// Local change: a wait ended by its context has no update.
+		body.Res = &types.WaitForUpdatesResponse{
+			Returnval: types.UpdateSet{Version: r.Version},
 		}
 	}
 
