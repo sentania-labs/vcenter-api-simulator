@@ -511,7 +511,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		call.Family, call.Cluster = env.Target(body)
 	}
 	if soapSurface && len(body) > 0 {
-		safeBody := querylog.Redact(body)
+		safeBody := querylog.RedactRequest(r, body)
 		call.Body = safeBody[:min(len(safeBody), activity.MaxBody)]
 	}
 	if c.paused.Load() {
@@ -528,7 +528,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if faulted || capture.Status >= 400 {
 		// A server fault can echo input. Do not keep its text when the request
 		// contained credentials, a session value, or an unparseable body.
-		if len(body) > 0 && querylog.Redact(body) != string(body) {
+		if len(body) > 0 && querylog.RedactRequest(r, body) != string(body) {
 			msg = ""
 		}
 		call.Fault, call.Message = typ, msg

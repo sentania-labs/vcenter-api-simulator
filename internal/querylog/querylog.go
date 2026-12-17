@@ -8,6 +8,7 @@ import (
 	"encoding/xml"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -126,6 +127,11 @@ func serve(w http.ResponseWriter, r *http.Request, next http.Handler, enabled fu
 		r.Body = io.NopCloser(bytes.NewReader(data))
 		body = data
 		rec.Operation, rec.ObjectType, rec.Properties, rec.Request = inspect(data)
+		key := sessionKey(r)
+		rec.ObjectType, rec.Request = hideSession(rec.ObjectType, key), hideSession(rec.Request, key)
+		for i, p := range rec.Properties {
+			rec.Properties[i] = hideSession(p, key)
+		}
 	}
 	next.ServeHTTP(rw, r)
 }
@@ -268,12 +274,52 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 		at = s[1]
 	}
 	out.Write(data[at:])
-	return op, target, props, out.String()
+	return op, target, props, hideSession(out.String(), "")
 }
 
 // Redact returns a safe SOAP request body, or an empty string when the body
 // cannot be parsed safely or belongs to a session operation.
 func Redact(data []byte) string { _, _, _, body := inspect(data); return body }
+
+// RedactRequest is Redact for the body of r, which also loses the key of
+// the session r is made in wherever else the body carries it.
+func RedactRequest(r *http.Request, data []byte) string {
+	return hideSession(Redact(data), sessionKey(r))
+}
+
+// A reference to an object that belongs to a session (a property collector
+// or a view the session created) is written "session[<key>]<id>", and the
+// key is the value of the session cookie. The reference is kept without it.
+var sessionRef = regexp.MustCompile(`session\[[^\]<]*\]`)
+
+const hiddenSession = "session[redacted]"
+
+// minSessionKey is the shortest cookie value taken for a session key: a
+// shorter one is nothing a server issued, and removing it would only eat
+// the text around it.
+const minSessionKey = 8
+
+// sessionKey is the key of the session a request is made in.
+func sessionKey(r *http.Request) string {
+	if c, err := r.Cookie(sessionCookie); err == nil && len(c.Value) >= minSessionKey {
+		return c.Value
+	}
+	return ""
+}
+
+// hideSession removes session keys from text that is about to be kept: the
+// key part of every session reference, and key itself (when there is one)
+// wherever else it stands, such as in a reference whose brackets were
+// written as character references.
+func hideSession(s, key string) string {
+	if strings.Contains(s, "session[") {
+		s = sessionRef.ReplaceAllLiteralString(s, hiddenSession)
+	}
+	if key != "" && strings.Contains(s, key) {
+		s = strings.ReplaceAll(s, key, "redacted")
+	}
+	return s
+}
 
 func isUnansweredFault(f string) bool {
 	switch f {
