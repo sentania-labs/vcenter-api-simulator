@@ -691,6 +691,7 @@ func (s *Simulator) createCluster(ctx *simulator.Context, refs *ClusterRefs) err
 		VsanEsaEnabled: types.NewBool(cl.Spec.Architecture != "osa"),
 	}
 	shapeClusterConfig(cfg, cl)
+	shapePoolReferences(ctx, obj)
 	obj.Configuration.DasConfig = cfg.DasConfig
 	obj.Configuration.DrsConfig = cfg.DrsConfig
 	s.Env.RegisterCluster(refs.Ref, cl)
@@ -727,6 +728,7 @@ func (s *Simulator) createDatastore(ctx *simulator.Context, dc *dcRefs, name str
 	folder := dc.dsFolder
 	ctx.Map.PutEntity(folder, ds)
 	ds.Summary.Datastore = &ds.Self
+	ds.Browser = putBrowser(ctx, ds.Self, []types.ManagedObjectReference{ds.Self})
 	ctx.Map.AppendReference(ctx, folder, &folder.ChildEntity, ds.Self)
 	// the datacenter's datastore list, which vcsim's VM creation resolves
 	// "[name] path" against
@@ -749,6 +751,9 @@ func mount(ctx *simulator.Context, hs *simulator.HostSystem, ds *simulator.Datas
 	dss := ctx.Map.Get(*hs.ConfigManager.DatastoreSystem).(*simulator.HostDatastoreSystem)
 	dss.Datastore = append(dss.Datastore, ds.Self)
 	hs.Datastore = dss.Datastore
+	if b, ok := ctx.Map.Get(hs.DatastoreBrowser).(*simulator.HostDatastoreBrowser); ok {
+		b.Datastore = dss.Datastore
+	}
 }
 
 func (s *Simulator) createHost(ctx *simulator.Context, refs *ClusterRefs, h *topology.Host) error {
@@ -764,6 +769,7 @@ func (s *Simulator) createHost(ctx *simulator.Context, refs *ClusterRefs, h *top
 	hs := ctx.Map.Get(ref).(*simulator.HostSystem)
 	hs.Name = h.Name
 	hs.Summary.Config.Name = h.Name
+	shapeHostReferences(ctx, hs)
 	hs.Summary.Hardware.Uuid = h.HardwareUUID
 	hs.Hardware.SystemInfo.Uuid = h.HardwareUUID
 	shapeHost(hs, cl, h, s.Catalog)
@@ -861,6 +867,9 @@ func removeDatastore(ctx *simulator.Context, dc *dcRefs, hs *simulator.HostSyste
 			}
 		}
 		ctx.Map.Remove(ctx, ds.Self)
+		if ds.Browser.Value != "" {
+			ctx.Map.Remove(ctx, ds.Browser)
+		}
 	}
 }
 

@@ -467,3 +467,47 @@ func shapeVMStorage(obj *simulator.VirtualMachine, cl *topology.Cluster, vm *top
 		Committed: committed, Uncommitted: uncommitted, Unshared: unshared, Timestamp: at,
 	}
 }
+
+// putBrowser registers the HostDatastoreBrowser of owner (a datastore or a
+// host), named after it the way a real vCenter names them, and returns its
+// reference. The id is given, not drawn from vcsim's counter, so every other
+// object keeps the id it had before the browser existed.
+func putBrowser(ctx *simulator.Context, owner types.ManagedObjectReference, datastores []types.ManagedObjectReference) types.ManagedObjectReference {
+	b := &simulator.HostDatastoreBrowser{}
+	b.Self = types.ManagedObjectReference{Type: "HostDatastoreBrowser", Value: "datastoreBrowser-" + owner.Value}
+	b.Datastore = datastores
+	return ctx.Map.Put(b).Reference()
+}
+
+// shapeHostReferences gives a host the references vcsim's standalone-host
+// template leaves pointing at objects that are not in this inventory: its
+// own datastore browser, and no host-cache entry for a datastore that is not
+// there (a host without a cache configured has none).
+func shapeHostReferences(ctx *simulator.Context, hs *simulator.HostSystem) {
+	hs.DatastoreBrowser = putBrowser(ctx, hs.Self, hs.Datastore)
+	if hs.Config != nil {
+		hs.Config.CacheConfigurationInfo = nil
+	}
+}
+
+// shapePoolReferences points a cluster's root resource pool at itself, as a
+// real vCenter reports it, where vcsim's template names the standalone
+// host's pool.
+func shapePoolReferences(ctx *simulator.Context, cr *simulator.ClusterComputeResource) {
+	if cr.ResourcePool == nil {
+		return
+	}
+	pool, ok := ctx.Map.Get(*cr.ResourcePool).(*simulator.ResourcePool)
+	if !ok {
+		return
+	}
+	self := pool.Self
+	pool.Config.Entity = &self
+	// the summary is the vendored template's, shared by every pool of every
+	// simulator: give this pool its own before writing into it
+	if shared, ok := pool.Summary.(*types.ResourcePoolSummary); ok {
+		own := *shared
+		own.Config.Entity = &self
+		pool.Summary = &own
+	}
+}
