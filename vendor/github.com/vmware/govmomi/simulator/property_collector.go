@@ -567,6 +567,7 @@ func (pc *PropertyCollector) CreateFilter(ctx *Context, c *types.CreateFilter) s
 	}
 	filter.PartialUpdates = c.PartialUpdates
 	filter.Spec = c.Spec
+	filter.uncollected.Store(true)
 
 	pc.Filter = append(pc.Filter, ctx.Session.Put(filter).Reference())
 
@@ -795,6 +796,17 @@ func (pc *PropertyCollector) apply(ctx *Context, update *types.UpdateSet) types.
 	return nil
 }
 
+// hasUncollected reports whether a filter of pc has never been collected.
+// Local change.
+func (pc *PropertyCollector) hasUncollected(ctx *Context) bool {
+	for _, ref := range pc.Filter {
+		if filter, ok := ctx.Session.Get(ref).(*PropertyFilter); ok && filter.uncollected.Load() {
+			return true
+		}
+	}
+	return false
+}
+
 // applyFilter adds to update the objects filter matches and has not sent.
 // Local change: apply's loop body, so that a wait can re-collect one filter.
 func (pc *PropertyCollector) applyFilter(ctx *Context, update *types.UpdateSet, ref types.ManagedObjectReference, filter *PropertyFilter) types.BaseMethodFault {
@@ -802,6 +814,7 @@ func (pc *PropertyCollector) applyFilter(ctx *Context, update *types.UpdateSet, 
 	if fault != nil {
 		return fault
 	}
+	filter.uncollected.Store(false)
 
 	fu := types.PropertyFilterUpdate{
 		Filter: ref,
@@ -956,7 +969,9 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 			updates := pc.updates
 			pc.updates = nil // clear updates collected by the managed object CRUD listeners
 			pc.mu.Unlock()
-			if len(updates) == 0 {
+			// Local change: a filter created since the last collection is
+			// collected now, whether or not anything else changed.
+			if len(updates) == 0 && !pc.hasUncollected(ctx) {
 				if oneUpdate {
 					body.Res.Returnval = nil
 					return body
@@ -974,7 +989,7 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 				// Local change: collect this filter once for the round, and
 				// only if the updates can have added objects to it, instead
 				// of collecting every filter for every update.
-				if resynced || filter.mayGain(ctx, updates) {
+				if filter.uncollected.Load() || resynced || filter.mayGain(ctx, updates) {
 					if fault := pc.applyFilter(ctx, set, f, filter); fault != nil {
 						body.Fault_ = Fault("", fault)
 						body.Res = nil

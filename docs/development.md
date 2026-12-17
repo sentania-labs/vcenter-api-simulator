@@ -230,7 +230,8 @@ Go dependencies are checked into `vendor/` using `go mod vendor`, pinned by
 build use this tree. Do not build with `-mod=mod` or `-mod=readonly`: those modes
 bypass the local fix.
 
-There are three functional local dependency changes in govmomi v0.56.2. The
+There are three functional local dependency changes in govmomi v0.56.2, and a
+list of later collector fixes after them. The
 second is in `simulator/virtual_machine.go`: a `StorageOverridden` field on
 `VirtualMachine` that makes `updateStorage` and `RefreshStorageInfo` return
 early, so a client's refresh leaves the modelled VM storage figures and layout
@@ -268,6 +269,16 @@ has passed or the wait was cancelled. On an upgrade, reapply it if
 upstream still needs it and run the `TestWaitCost` tests (the ContainerView and
 folder-traversal sequence in `internal/sim/testdata/wait_cost_sequence.txt` was
 recorded on the unpatched code) and the `TestVersions` and `TestListView` tests.
+
+Later fixes to the vendored property collector, one entry each. On an upgrade,
+reapply each if upstream still needs it and run the tests it names:
+
+- **A new filter is collected by the next wait**
+  (`simulator/property_collector.go`, `simulator/property_filter.go`).
+  `PropertyFilter.uncollected` is set by `CreateFilter` and cleared by
+  `applyFilter` once a collection succeeds. The wait loop runs a round when a
+  filter is uncollected, even with no inventory change, and collects that
+  filter whatever `mayGain` says. Test: `TestNewListViewFilterIsCollected`.
 
 View re-entry (a ListView filter still collects its whole view when the view
 changes) and XML copy reduction remain separate follow-ups.

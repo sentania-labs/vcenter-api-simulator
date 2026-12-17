@@ -7,6 +7,7 @@ package simulator
 import (
 	"reflect"
 	"strings"
+	"sync/atomic"
 
 	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/mo"
@@ -20,6 +21,8 @@ type PropertyFilter struct {
 	pc   *PropertyCollector
 	refs map[types.ManagedObjectReference]struct{}
 	sync bool
+	// Local change: uncollected is set until the filter is first collected.
+	uncollected atomic.Bool
 }
 
 func (f *PropertyFilter) UpdateObject(ctx *Context, o mo.Reference, changes []types.PropertyChange) {
