@@ -238,7 +238,10 @@ func (c *Capture) Records(unanswered bool) []record {
 // The download is of the log as it stood when it began. Only that moment is
 // taken under the capture's lock: the files are opened and the active file's
 // length noted, and the lock is released before anything goes to w, so a
-// client that reads slowly, or not at all, holds up no request. When w is
+// client that reads slowly, or not at all, holds up no request. The opened
+// files stay as they were through a rotation or a clearing of the log, so
+// the download has every line the log held when it began. An error means
+// the download is not whole, and the caller has to let its client know. When w is
 // an HTTP answer, a write the client does not take within downloadStall
 // ends the download.
 func (c *Capture) WriteJSONL(w io.Writer, unanswered bool) error {

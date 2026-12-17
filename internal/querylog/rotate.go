@@ -99,9 +99,10 @@ type rotator struct {
 	state []rot
 	total int64
 	gen   int64
-	// emptied counts the times the active file was cut back to nothing. A
-	// download that is still reading the file sees the count move and stops.
-	emptied int64
+	// cut counts the times the active file had to be cut back in place
+	// (see empty). A download still reading the file sees the count move
+	// and fails.
+	cut int64
 }
 
 func newRotator(path string, lim Limits) *rotator {
@@ -272,22 +273,39 @@ func removeFile(name string) error {
 	return nil
 }
 
-// empty cuts the active file back to nothing. A file that is not there is
-// empty already.
+// empty leaves the active file with nothing in it. The file is not cut
+// back in place: it is removed and a new one put under its name, so a
+// download that has the old one open goes on reading the lines it held. A
+// file that is not there is empty already.
+//
+// A file that cannot be removed (one mounted on its own, say) is cut back
+// in place after all. A download reading it then has lost the lines it had
+// not reached, and fails (see activeReader).
 func (r *rotator) empty() error {
-	r.emptied++
-	if err := os.Truncate(r.active(), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(r.active()); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return r.cutBack()
+	}
+	f, err := os.OpenFile(r.active(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
 		return err
 	}
-	return nil
+	return f.Close()
+}
+
+func (r *rotator) cutBack() error {
+	r.cut++
+	return os.Truncate(r.active(), 0)
 }
 
 // pinned is one file of the log held open for a download. Being open, it
-// stays readable when rotation deletes it meanwhile.
+// stays readable when rotation or a clearing of the log removes it meanwhile.
 type pinned struct {
 	*os.File
-	// active is set for the file still being written, which the download
-	// reads through it and not directly.
+	// active is set for the file still being written, of which the download
+	// takes only what it held when the download began.
 	active *activeReader
 }
 
@@ -315,28 +333,31 @@ func (r *rotator) pin(mu *sync.Mutex) ([]pinned, error) {
 				f.Close()
 				return files, err
 			}
-			p.active = &activeReader{mu: mu, r: r, f: f, end: info.Size(), emptied: r.emptied}
+			p.active = &activeReader{mu: mu, r: r, f: f, end: info.Size(), cut: r.cut}
 		}
 		files = append(files, p)
 	}
 	return files, nil
 }
 
-// errEmptied ends the reading of an active file that was cut back to
-// nothing while a download was reading it.
-var errEmptied = errors.New("query log emptied during the download")
+// errCut ends, as a failure, the reading of an active file that was cut
+// back in place while a download was reading it: the download is not whole.
+var errCut = errors.New("query log cut back during the download")
 
 // activeReader reads the active file as far as it went when the download
-// began. The file is appended to and, on rotation or when the log is
-// cleared, emptied in place, both under mu; each read takes mu for as long
-// as it reads from disk, and reads nothing once the file was emptied, so
-// later lines written over the same offsets are never taken for the old ones.
+// began. The file is appended to under mu, and normally never changed
+// below that point for as long as the download has it open: rotation and
+// clearing put a new file in its place. Where they had to cut it back in
+// place instead, the read fails, so lines written later over the same
+// offsets are never taken for the old ones, and a download with lines
+// missing does not pass for a whole one. Each read takes mu for as long as
+// it reads from disk.
 type activeReader struct {
 	mu      *sync.Mutex
 	r       *rotator
 	f       *os.File
 	at, end int64
-	emptied int64
+	cut     int64
 }
 
 func (a *activeReader) Read(p []byte) (int, error) {
@@ -348,8 +369,8 @@ func (a *activeReader) Read(p []byte) (int, error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.r.emptied != a.emptied {
-		return 0, errEmptied
+	if a.r.cut != a.cut {
+		return 0, errCut
 	}
 	n, err := a.f.ReadAt(p, a.at)
 	a.at += int64(n)
@@ -379,12 +400,6 @@ func (p pinned) writeLines(w io.Writer) error {
 	br := bufio.NewReaderSize(src, 64<<10)
 	for {
 		line, err := br.ReadBytes('\n')
-		if errors.Is(err, errEmptied) {
-			// the lines not yet read went into an archive made after the
-			// download began, or were cleared; the piece of a line in hand
-			// is dropped with them
-			return nil
-		}
 		if len(bytes.TrimSpace(line)) > 0 {
 			if _, werr := w.Write(line); werr != nil {
 				return werr
