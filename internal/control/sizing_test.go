@@ -6,12 +6,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sentania/vcenter-api-simulator/internal/registry"
 	"github.com/sentania/vcenter-api-simulator/internal/scenario"
+	"github.com/sentania/vcenter-api-simulator/internal/sim"
 	"github.com/sentania/vcenter-api-simulator/internal/topology"
 )
 
@@ -127,36 +129,66 @@ func TestClusterPreviewShowsMemoryBeforeApply(t *testing.T) {
 	}
 }
 
-// Older volumes migrate without changing inventory identities.
+// v0.7.1 kept the console's scenario and the matching identities in separate files.
 func TestLegacyStateKeepsRegistryOnMigration(t *testing.T) {
 	dir := t.TempDir()
+	opts := Options{Scenario: scenario.Phase1("baseline-layout"), SourceHash: "migration", DataDir: dir}
 	sc := scenario.Phase1("legacy-layout")
+	sc.Defaults.Hosts++
 	path := filepath.Join(dir, "registry.json")
 	reg, err := registry.Open(path, sc.Seed, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	reg.Serial("retained/placeholder")
-	old := topology.Generate(sc, reg)
+	legacy, err := sim.New(sim.Options{Topology: topology.Generate(sc, reg), Registry: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := legacy.Clusters[0]
+	oldUUID := legacy.Topology.InstanceUUID
+	legacy.Close()
 	if err := reg.Save(); err != nil {
 		t.Fatal(err)
 	}
+	changed := TimelineEntry{At: time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC), Text: "Replaced the environment."}
+	state, err := json.Marshal(map[string]any{
+		"version": 3, "appliedAt": changed.At, "source": opts.SourceHash,
+		"scenario": Strip(sc), "timeline": []TimelineEntry{changed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "console.json"), state, 0600); err != nil {
+		t.Fatal(err)
+	}
 
-	c, err := New(Options{Scenario: sc, SourceHash: "migration", DataDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if !c.reg.Has("retained/placeholder") || c.applied().topo.InstanceUUID != old.InstanceUUID {
-		t.Fatal("migration lost identities")
-	}
-	st, err := loadState(c.statePath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	migrated, err := registry.Decode(st.Registry, sc.Seed, false)
-	if err != nil || !migrated.Has("retained/placeholder") {
-		t.Fatalf("migration did not save the old registry in the new state: %v", err)
+	for _, phase := range []string{"upgrade", "restart_from_combined_state"} {
+		t.Run(phase, func(t *testing.T) {
+			if phase == "restart_from_combined_state" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c, err := New(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			r := c.applied()
+			if r.sc.Seed != sc.Seed || r.sc.Defaults.Hosts != sc.Defaults.Hosts || r.version != 3 || !slices.Contains(c.History(), changed) {
+				t.Fatal("the saved scenario or history was lost")
+			}
+			got := r.sim.Clusters[0]
+			if !c.reg.Has("retained/placeholder") || r.topo.InstanceUUID != oldUUID || got.Ref != old.Ref ||
+				!slices.Equal(got.Hosts, old.Hosts) || !slices.Equal(got.VMs, old.VMs) {
+				t.Fatal("inventory identities changed")
+			}
+			st, err := loadState(c.statePath())
+			if err != nil || st == nil || st.Format != 1 || len(st.Registry) == 0 {
+				t.Fatalf("scenario and registry were not saved together: %v", err)
+			}
+		})
 	}
 }
 

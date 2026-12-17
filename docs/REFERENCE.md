@@ -80,6 +80,10 @@ directory at a time.
 | `query-log.jsonl`, `query-log.N.jsonl.gz` | The full request log, when capture is on |
 | `last-signin.json` | When tools last signed in, for Home |
 
+When upgrading from v0.7.1, keep both `console.json` and `registry.json` in
+the data directory. The first successful save combines the scenario and
+registry in `console.json`.
+
 If the volume is full, the simulator keeps serving from memory and says so in
 its log and on Home. The environment may be lost at the next restart, and a
 certificate that could not be saved changes then.
