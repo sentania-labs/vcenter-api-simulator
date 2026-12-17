@@ -503,7 +503,9 @@ func (s *Simulator) build() error {
 		}
 	}
 	if s.registry != nil {
-		s.registry.Repair(s.builds(steps))
+		if _, err := s.registry.Repair(s.builds(steps)); err != nil {
+			return err
+		}
 	}
 	sort.SliceStable(steps, func(i, j int) bool { return steps[i].order < steps[j].order })
 	for _, st := range hostsFirst(steps) {

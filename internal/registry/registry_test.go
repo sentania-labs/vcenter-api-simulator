@@ -3,6 +3,7 @@ package registry
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -223,7 +224,7 @@ func TestOverlappingRangesLoadAndOnlyTheSameReferencesAreRepaired(t *testing.T) 
 				t.Fatal("loading marked the registry changed")
 			}
 			built := func(serial int) bool { return tc.built[serial] }
-			if n := r.Repair(built); n != 1 {
+			if n, err := r.Repair(built); n != 1 || err != nil {
 				t.Fatalf("repaired %d entries, want 1", n)
 			}
 			if moved, b := r.Repaired(); moved != 1 || b != map[bool]int{true: 1}[tc.built[tc.mov]] {
@@ -247,9 +248,36 @@ func TestOverlappingRangesLoadAndOnlyTheSameReferencesAreRepaired(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if n := again.Repair(built); n != 0 || again.Dirty() {
+			if n, err := again.Repair(built); n != 0 || err != nil || again.Dirty() {
 				t.Errorf("a second repair moved %d entries", n)
 			}
 		})
+	}
+}
+
+// A mark too high to give the colliding reservation a fresh range above it
+// is damage: the registry is refused, not wrapped around.
+func TestRepairRefusesAMarkWithNoRoom(t *testing.T) {
+	var d map[string]any
+	if err := json.Unmarshal(overlapping(t), &d); err != nil {
+		t.Fatal(err)
+	}
+	d["morefHigh"] = int64(math.MaxInt64 - 1)
+	b, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Decode(b, "example", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := r.Repair(func(int) bool { return false }); err == nil || !strings.Contains(err.Error(), "high-water") {
+		t.Fatalf("repaired %d entries past the largest reference: %v", n, err)
+	}
+	if r.Dirty() || r.MorefHigh() != math.MaxInt64-1 {
+		t.Error("the refused registry was changed")
+	}
+	if got, _ := r.MorefRange(2); got != (MorefRange{Start: 10, End: 12}) {
+		t.Errorf("the refused registry was changed: %v", got)
 	}
 }

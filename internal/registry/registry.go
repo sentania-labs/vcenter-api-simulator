@@ -317,7 +317,9 @@ func (r *Registry) kinds() map[int]string {
 // neither or both are, the lower serial is. Ranges that only overlap are
 // left alone: their entities get the references they always had, which
 // differ in type where their numbers meet. It returns how many it moved.
-func (r *Registry) Repair(built func(serial int) bool) int {
+// A registry whose mark leaves no room for the fresh ranges is damaged: it
+// is refused and left unchanged.
+func (r *Registry) Repair(built func(serial int) bool) (int, error) {
 	kinds := r.kinds()
 	type at struct {
 		kind  string
@@ -346,6 +348,14 @@ func (r *Registry) Repair(built func(serial int) bool) int {
 		moved = append(moved, serials[keep+1:]...)
 	}
 	sort.Ints(moved)
+	room := r.doc.MorefHigh
+	for _, serial := range moved {
+		span := r.doc.Ranges[serial]
+		if span.End-span.Start >= math.MaxInt64-room {
+			return 0, errors.New("registry: invalid MoRef high-water mark: no room to repair reservations that collide")
+		}
+		room += span.End - span.Start
+	}
 	for _, serial := range moved {
 		span := r.doc.Ranges[serial]
 		start := r.doc.MorefHigh
@@ -355,7 +365,7 @@ func (r *Registry) Repair(built func(serial int) bool) int {
 			r.repairedBuilt++
 		}
 	}
-	return len(moved)
+	return len(moved), nil
 }
 
 // Repaired reports how many reservations Repair moved since the registry

@@ -3,6 +3,7 @@ package control
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -157,6 +158,11 @@ func TestDamagedRegistryFromAnOlderReleaseIsStillRefused(t *testing.T) {
 			i := bytes.Index(b, []byte(`"morefHigh": `)) + len(`"morefHigh": `)
 			j := i + bytes.IndexAny(b[i:], ",\n}")
 			return append(append(b[:i:i], '1'), b[j:]...)
+		}, "high-water"},
+		{"no_room_to_repair", func(b []byte) []byte {
+			i := bytes.Index(b, []byte(`"morefHigh": `)) + len(`"morefHigh": `)
+			j := i + bytes.IndexAny(b[i:], ",\n}")
+			return append(append(b[:i:i], strconv.FormatInt(math.MaxInt64-1, 10)...), b[j:]...)
 		}, "high-water"},
 	} {
 		t.Run(damage.name, func(t *testing.T) {
