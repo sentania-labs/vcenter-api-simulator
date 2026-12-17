@@ -788,39 +788,48 @@ func (pc *PropertyCollector) apply(ctx *Context, update *types.UpdateSet) types.
 			continue
 		}
 
-		res, fault := filter.collect(ctx)
-		if fault != nil {
+		if fault := pc.applyFilter(ctx, update, ref, filter); fault != nil {
 			return fault
 		}
+	}
+	return nil
+}
 
-		fu := types.PropertyFilterUpdate{
-			Filter: ref,
+// applyFilter adds to update the objects filter matches and has not sent.
+// Local change: apply's loop body, so that a wait can re-collect one filter.
+func (pc *PropertyCollector) applyFilter(ctx *Context, update *types.UpdateSet, ref types.ManagedObjectReference, filter *PropertyFilter) types.BaseMethodFault {
+	res, fault := filter.collect(ctx)
+	if fault != nil {
+		return fault
+	}
+
+	fu := types.PropertyFilterUpdate{
+		Filter: ref,
+	}
+
+	for _, o := range res.Objects {
+		if _, ok := filter.refs[o.Obj]; ok {
+			continue
+		}
+		filter.refs[o.Obj] = struct{}{}
+		ou := types.ObjectUpdate{
+			Obj:  o.Obj,
+			Kind: types.ObjectUpdateKindEnter,
 		}
 
-		for _, o := range res.Objects {
-			if _, ok := filter.refs[o.Obj]; ok {
-				continue
-			}
-			filter.refs[o.Obj] = struct{}{}
-			ou := types.ObjectUpdate{
-				Obj:  o.Obj,
-				Kind: types.ObjectUpdateKindEnter,
-			}
-
-			for _, p := range o.PropSet {
-				ou.ChangeSet = append(ou.ChangeSet, types.PropertyChange{
-					Op:   types.PropertyChangeOpAssign,
-					Name: p.Name,
-					Val:  p.Val,
-				})
-			}
-
-			fu.ObjectSet = append(fu.ObjectSet, ou)
+		for _, p := range o.PropSet {
+			ou.ChangeSet = append(ou.ChangeSet, types.PropertyChange{
+				Op:   types.PropertyChangeOpAssign,
+				Name: p.Name,
+				Val:  p.Val,
+			})
 		}
 
-		if len(fu.ObjectSet) != 0 {
-			update.FilterSet = append(update.FilterSet, fu)
-		}
+		fu.ObjectSet = append(fu.ObjectSet, ou)
+	}
+
+	if len(fu.ObjectSet) != 0 {
+		update.FilterSet = append(update.FilterSet, fu)
 	}
 	return nil
 }
@@ -938,6 +947,11 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 
 			return body
 		case <-ticker.C:
+			// Local change: a deadline or cancel that came during the last
+			// round ends the wait before another round starts.
+			if wait.Err() != nil {
+				continue
+			}
 			pc.mu.Lock()
 			updates := pc.updates
 			pc.updates = nil // clear updates collected by the managed object CRUD listeners
@@ -954,20 +968,26 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 
 			for _, f := range pc.Filter {
 				filter := ctx.Session.Get(f).(*PropertyFilter)
-				filter.update(ctx)
+				resynced := filter.update(ctx)
 				fu := types.PropertyFilterUpdate{Filter: f}
+
+				// Local change: collect this filter once for the round, and
+				// only if the updates can have added objects to it, instead
+				// of collecting every filter for every update.
+				if resynced || filter.mayGain(ctx, updates) {
+					if fault := pc.applyFilter(ctx, set, f, filter); fault != nil {
+						body.Fault_ = Fault("", fault)
+						body.Res = nil
+						return body
+					}
+				}
 
 				for _, update := range updates {
 					switch update.Kind {
 					case types.ObjectUpdateKindEnter: // Create
-						if !apply() {
-							return body
-						}
+						// entered above if the filter matches it
 					case types.ObjectUpdateKindModify: // Update
 						tracef("%s has %d changes", update.Obj, len(update.ChangeSet))
-						if !apply() { // An update may apply to collector traversal specs
-							return body
-						}
 						if _, ok := filter.refs[update.Obj]; ok {
 							// This object has already been applied by the filter,
 							// now check if the property spec applies for this update.
