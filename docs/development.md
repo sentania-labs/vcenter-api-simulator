@@ -295,8 +295,7 @@ it and as a task records it, by its datastore path (`[ds] dir/file`) rather
 than where the simulator keeps it on the host. Also local, in
 `simulator/property_collector.go` and `simulator/session_manager.go`:
 `WaitForUpdatesEx` waits on the HTTP request's context, so a wait ends when
-its client disconnects, and `Context.Request` lets the dispatch hook give back
-the listener's slot for a large body once vcsim has decoded it. On an
+its client disconnects. On an
 upgrade, reapply these, list every `os.` call in `simulator/` that takes a
 path and check each is built from `Datastore.resolve`, a confined name or a
 startup path, and run `TestDatastorePathStaysInsideDatastore`,

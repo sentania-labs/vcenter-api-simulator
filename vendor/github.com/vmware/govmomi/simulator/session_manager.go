@@ -328,10 +328,6 @@ type Context struct {
 	Map     *Registry
 }
 
-// Request is the HTTP request the call came in, or nil for an in-process
-// call (vcsimulator local change).
-func (c *Context) Request() *http.Request { return c.req }
-
 func SOAPCookie(ctx *Context) string {
 	if cookie := ctx.Header.Cookie; cookie != nil {
 		return cookie.Value

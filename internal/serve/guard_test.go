@@ -228,7 +228,7 @@ func TestSlowBodiesDoNotHoldOthersUp(t *testing.T) {
 		t.Errorf("a small request behind 40 stalled bodies: %d", res.StatusCode)
 	}
 	// and a large one is served once the stalled ones run out of time
-	res, err = client.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(strings.Repeat("x", smallBody+1)))
+	res, err = client.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(strings.Repeat("x", 100<<10)))
 	if err != nil {
 		t.Fatalf("a large request behind 40 stalled bodies: %v", err)
 	}
@@ -238,13 +238,12 @@ func TestSlowBodiesDoNotHoldOthersUp(t *testing.T) {
 	}
 }
 
-// A request that has released its slot (its body decoded) and then waits,
-// however long, holds nothing of the listener's.
+// A request whose body is in and which then waits, however long, holds
+// nothing of the listener's.
 func TestParkedAnswersDoNotHoldOthersUp(t *testing.T) {
 	release := make(chan struct{})
 	var reached atomic.Int64
 	srv := httptest.NewServer(Guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		Release(r)
 		reached.Add(1)
 		<-release
 	})))
@@ -328,66 +327,94 @@ func TestBodyLimitIsOneMiB(t *testing.T) {
 	}
 }
 
-// Large bodies are decoded MaxLargeBodies at a time; one that cannot get a
-// slot in time is answered 503, and small requests never wait for a slot.
-func TestLargeBodiesAreBounded(t *testing.T) {
-	old := slotWait
-	slotWait = 300 * time.Millisecond
-	t.Cleanup(func() { slotWait = old })
-	release := make(chan struct{})
-	var inside, most atomic.Int64
-	srv := httptest.NewServer(Guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		data, _ := Body(r)
-		if len(data) <= smallBody {
-			return
+// One HTTP/2 connection carrying 80 stalled large-body streams does not
+// delay a small request of undeclared length (as govmomi sends every call)
+// on the same connection, and each stalled body is cut at bodyReadTimeout.
+func TestStalledStreamsDoNotHoldUpUndeclaredBodies(t *testing.T) {
+	old := bodyReadTimeout
+	bodyReadTimeout = 2 * time.Second
+	t.Cleanup(func() { bodyReadTimeout = old })
+	var conns atomic.Int64
+	srv := httptest.NewUnstartedServer(Guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})))
+	srv.EnableHTTP2 = true
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
 		}
-		n := inside.Add(1)
-		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
-		}
-		<-release
-		inside.Add(-1)
-	})))
+	}
+	srv.StartTLS()
 	t.Cleanup(srv.Close)
-	body := strings.Repeat("x", MaxRequestBody)
-	const clients = MaxLargeBodies + 8
-	statuses := make(chan int, clients)
-	for i := 0; i < clients; i++ {
+	client := srv.Client()
+	// one connection open first, so every stream below is multiplexed on it
+	warm, err := client.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	warm.Body.Close()
+
+	const streams = 80
+	type result struct {
+		status  int
+		elapsed time.Duration
+	}
+	results := make(chan result, streams)
+	var writers []*io.PipeWriter
+	start := time.Now()
+	for i := 0; i < streams; i++ {
+		pr, pw := io.Pipe()
+		writers = append(writers, pw)
+		go func() { _, _ = pw.Write([]byte("<soapenv:Envelope>")) }()
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/sdk", pr)
+		req.ContentLength = 64<<10 + 1
+		req.Header.Set("Content-Type", "text/xml")
 		go func() {
-			res, err := http.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(body))
+			res, err := client.Do(req)
 			if err != nil {
-				statuses <- 0
+				results <- result{0, time.Since(start)}
 				return
 			}
 			res.Body.Close()
-			statuses <- res.StatusCode
+			results <- result{res.StatusCode, time.Since(start)}
 		}()
 	}
-	busy := 0
-	for i := 0; i < clients-MaxLargeBodies; i++ {
+	t.Cleanup(func() {
+		for _, pw := range writers {
+			pw.Close()
+		}
+	})
+	time.Sleep(300 * time.Millisecond)
+
+	// undeclared length, as govmomi's io.MultiReader body leaves it
+	small := io.MultiReader(strings.NewReader(`<?xml version="1.0"?>`), strings.NewReader(`<soapenv:Envelope><soapenv:Body/></soapenv:Envelope>`))
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/sdk", small)
+	req.Header.Set("Content-Type", "text/xml")
+	sent := time.Now()
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("a small undeclared-length request beside %d stalled streams: %v", streams, err)
+	}
+	res.Body.Close()
+	if took := time.Since(sent); res.StatusCode != http.StatusOK || took > 500*time.Millisecond {
+		t.Errorf("a small undeclared-length request beside %d stalled streams: %d in %v", streams, res.StatusCode, took)
+	}
+	if res.ProtoMajor != 2 {
+		t.Fatalf("served over %s, want HTTP/2", res.Proto)
+	}
+
+	for i := 0; i < streams; i++ {
 		select {
-		case s := <-statuses:
-			if s == http.StatusServiceUnavailable {
-				busy++
+		case r := <-results:
+			if r.status != http.StatusRequestTimeout {
+				t.Errorf("a stalled stream was answered %d, want 408", r.status)
 			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("large bodies past the limit were neither taken nor turned away")
+			if r.elapsed < bodyReadTimeout || r.elapsed > bodyReadTimeout+3*time.Second {
+				t.Errorf("a stalled stream was cut after %v, want about %v", r.elapsed, bodyReadTimeout)
+			}
+		case <-time.After(bodyReadTimeout + 5*time.Second):
+			t.Fatalf("only %d of %d stalled streams were cut", i, streams)
 		}
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	res, err := client.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(strings.Repeat("x", smallBody)))
-	if err != nil || res.StatusCode != http.StatusOK {
-		t.Errorf("a small request while every slot was taken: %v %v", res, err)
-	} else {
-		res.Body.Close()
-	}
-	close(release)
-	for i := clients - MaxLargeBodies; i < clients; i++ {
-		<-statuses
-	}
-	if most.Load() > MaxLargeBodies {
-		t.Errorf("%d large bodies were processed at once, want at most %d", most.Load(), MaxLargeBodies)
-	}
-	if busy != clients-MaxLargeBodies {
-		t.Errorf("%d large bodies were turned away, want %d", busy, clients-MaxLargeBodies)
+	if n := conns.Load(); n != 1 {
+		t.Errorf("the streams used %d connections, want 1", n)
 	}
 }

@@ -506,8 +506,7 @@ gaps be closed from what Operations really sends.
   before it reaches the simulator, so it is not on the Requests screen. A
   request body over 1 MiB answers 413, one nested more than 64 levels deep
   answers 400, and one that has not all arrived 10 seconds after its headers
-  answers 408. Bodies over 64 KiB are read and decoded 16 at a time; one that
-  cannot start within 30 seconds answers 503 with `Retry-After`. A
+  answers 408. A slow body holds up only its own request. A
   `WaitForUpdatesEx` ends when its client disconnects.
 
 The console's Requests screen shows what your tool asked for on a served path

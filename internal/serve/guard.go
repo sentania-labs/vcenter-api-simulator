@@ -2,7 +2,6 @@ package serve
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"net/http"
 	"path"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -24,22 +22,6 @@ const MaxRequestBody = 1 << 20
 // have. It is per body: the connection's ReadTimeout is far longer, and a
 // body that stops arriving is cut here instead.
 var bodyReadTimeout = 10 * time.Second
-
-// MaxLargeBodies is how many request bodies over smallBody (or of undeclared
-// length) are read and decoded at once. A body costs about six times its
-// size while it is decoded, so this keeps that to about 100 MiB however many
-// clients send at once. A large body takes its slot before it is read, keeps
-// it at most bodyReadTimeout while it arrives, and gives it back once it has
-// been decoded (Release), so a parked WaitForUpdatesEx holds none. Smaller
-// bodies, nearly every request, never wait for a slot.
-const MaxLargeBodies = 16
-
-// smallBody is the largest body processed without a slot.
-const smallBody = 64 << 10
-
-// slotWait is how long a large body waits for a slot before it is answered
-// 503.
-var slotWait = 30 * time.Second
 
 // MaxRequestDepth is the deepest element or value nesting the API listener
 // accepts in a request body. Captured and tested requests nest at most 10
@@ -78,7 +60,6 @@ func APIPath(p string) bool {
 // nested deeper than MaxRequestDepth with 400 before anything parses it; and
 // reads the body once, so the layers behind it share one copy (Body).
 func Guard(next http.Handler) http.Handler {
-	slots := make(chan struct{}, MaxLargeBodies)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !APIPath(r.URL.Path) {
 			http.NotFound(w, r)
@@ -92,32 +73,11 @@ func Guard(next http.Handler) http.Handler {
 			tooLarge(w)
 			return
 		}
-		// A body that may be large (declared over smallBody, or not
-		// declared) takes a slot before it is read; a smaller one, nearly
-		// every request, never waits for one, and cannot grow past the
-		// length it declared.
-		if r.ContentLength > smallBody || r.ContentLength < 0 {
-			wait := time.NewTimer(slotWait)
-			select {
-			case slots <- struct{}{}:
-				wait.Stop()
-			case <-wait.C:
-				w.Header().Set("Retry-After", "5")
-				http.Error(w, "too many large requests at once", http.StatusServiceUnavailable)
-				return
-			case <-r.Context().Done():
-				wait.Stop()
-				return
-			}
-			var once sync.Once
-			release := func() { once.Do(func() { <-slots }) }
-			defer release()
-			r = r.WithContext(context.WithValue(r.Context(), releaseKey{}, release))
-		}
-		// The body has bodyReadTimeout to arrive, so a stalled sender holds
-		// its slot no longer than that. Once it is in, the deadline is
-		// lifted: an expired one would end the request's context, and a
-		// long WaitForUpdatesEx is answered long after its body was read.
+		// The body has bodyReadTimeout to arrive. Nothing else waits on it:
+		// a stalled body holds only its own request. Once it is in, the
+		// deadline is lifted: an expired one would end the request's
+		// context, and a long WaitForUpdatesEx is answered long after its
+		// body was read.
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBody))
@@ -134,9 +94,6 @@ func Guard(next http.Handler) http.Handler {
 			return
 		}
 		_ = rc.SetReadDeadline(time.Time{})
-		if len(data) <= smallBody {
-			Release(r)
-		}
 		if tooDeep(data, MaxRequestDepth) {
 			http.Error(w, "request body is nested too deeply", http.StatusBadRequest)
 			return
@@ -144,21 +101,6 @@ func Guard(next http.Handler) http.Handler {
 		SetBody(r, data)
 		next.ServeHTTP(w, r)
 	})
-}
-
-type releaseKey struct{}
-
-// Release gives back the slot a large body holds, once it has been decoded
-// and before anything waits; a request answered without calling it gives
-// the slot back when it is answered. It does nothing for a request without
-// one (or nil).
-func Release(r *http.Request) {
-	if r == nil {
-		return
-	}
-	if release, ok := r.Context().Value(releaseKey{}).(func()); ok {
-		release()
-	}
 }
 
 func tooLarge(w http.ResponseWriter) {

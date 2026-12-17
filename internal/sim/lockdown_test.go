@@ -742,7 +742,7 @@ func TestFileFaultsNameDatastorePaths(t *testing.T) {
 }
 
 // WaitForUpdatesEx calls with large bodies, parked behind the listener's
-// guard, hold none of its capacity: a large request after them is answered.
+// guard, do not hold up a large request after them.
 func TestPaddedWaitsHoldNothing(t *testing.T) {
 	e := startWith(t, topology.Phase1("padded"), sim.Options{})
 	if err := e.login("administrator@vsphere.local", "VMware1!"); err != nil {
