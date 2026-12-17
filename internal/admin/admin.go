@@ -254,7 +254,7 @@ func Handler(c *control.Controller, allowedHosts []string) http.Handler {
 		out := csv.NewWriter(w)
 		_ = out.Write([]string{"Time", "Asked by", "What was asked for", "Name tools use", "Cluster", "What happened", "Took (ms)"})
 		for _, row := range c.RequestLog() {
-			_ = out.Write([]string{row.Time.Format(time.RFC3339), row.Who, row.T, row.Tech, row.Cluster, row.Label, strconv.FormatFloat(row.Ms, 'f', 1, 64)})
+			_ = out.Write([]string{row.Time.Format(time.RFC3339), csvCell(row.Who), csvCell(row.T), csvCell(row.Tech), csvCell(row.Cluster), csvCell(row.Label), strconv.FormatFloat(row.Ms, 'f', 1, 64)})
 		}
 		out.Flush()
 	})
@@ -294,6 +294,17 @@ func Handler(c *control.Controller, allowedHosts []string) http.Handler {
 	sub, _ := fs.Sub(uiFiles, "ui")
 	mux.Handle("GET /", noCache(http.FileServerFS(sub)))
 	return guard(mux, allowedHosts)
+}
+
+// csvCell is text for a spreadsheet cell. Operation and user names come from
+// whatever called the simulator, and a spreadsheet runs a cell that starts
+// with =, +, - or @ (or a tab or return before one) as a formula, so such a
+// cell gets a leading quote, which a spreadsheet reads as "this is text".
+func csvCell(s string) string {
+	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
+		return "'" + s
+	}
+	return s
 }
 
 // download sets the headers of a file the browser should save, named with
@@ -426,6 +437,12 @@ func hostName(hostport string) string {
 	return strings.ToLower(h)
 }
 
+// contentPolicy is what a browser may load and run on a console page: only
+// what the console itself serves. Scripts are files of the console's own,
+// never inline. Styles may be inline because the screens set a few on their
+// elements; the empty favicon is a data: address.
+const contentPolicy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
 // guard refuses requests that were not addressed to the console by a name the
 // operator chose (a DNS-rebinding page arrives under its own name), and
 // cross-site writes: a state-changing request must be JSON (which a browser
@@ -440,7 +457,9 @@ func guard(next http.Handler, allowedHosts []string) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", contentPolicy)
 		if !allowed[hostName(r.Host)] {
 			http.Error(w, `{"error":"host not allowed; add it to -admin-allowed-hosts"}`, http.StatusForbidden)
 			return

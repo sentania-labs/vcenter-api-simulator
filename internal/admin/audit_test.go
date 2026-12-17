@@ -2,8 +2,10 @@ package admin
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sentania/vcenter-api-simulator/internal/activity"
 	"github.com/sentania/vcenter-api-simulator/internal/control"
 )
 
@@ -295,5 +298,91 @@ func TestClaimCodeOnlyWhenItIsNeeded(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Every answer of the console tells the browser not to guess content types,
+// not to send the address on, and to run and load only what the console
+// itself serves. The page has no inline script for that policy to block.
+func TestConsoleSecurityHeaders(t *testing.T) {
+	srv, _ := newAdmin(t)
+	for _, path := range []string{"/", "/js/app.js", "/api/home", "/api/requests/log.csv", "/claim", "/nowhere"} {
+		res, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		h := res.Header
+		if h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Referrer-Policy") != "no-referrer" || h.Get("X-Frame-Options") != "DENY" {
+			t.Errorf("%s: headers %v", path, h)
+		}
+		csp := h.Get("Content-Security-Policy")
+		for _, want := range []string{"default-src 'self'", "frame-ancestors 'none'"} {
+			if !strings.Contains(csp, want) {
+				t.Errorf("%s: policy %q lacks %s", path, csp, want)
+			}
+		}
+		for _, part := range strings.Split(csp, ";") {
+			if f := strings.Fields(part); len(f) > 0 && (f[0] == "script-src" || f[0] == "default-src") && strings.Contains(part, "unsafe") {
+				t.Errorf("%s: scripts are not held to the console's own: %q", path, csp)
+			}
+		}
+	}
+	for _, page := range []string{"ui/index.html", "ui/auth.html"} {
+		b, err := uiFiles.ReadFile(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tag := range regexp.MustCompile(`(?i)<script[^>]*>`).FindAllString(string(b), -1) {
+			if !strings.Contains(tag, "src=") {
+				t.Errorf("%s has an inline script, which the policy blocks: %s", page, tag)
+			}
+		}
+	}
+	// nor an inline event handler, in the pages or in the screens the
+	// scripts draw (every submit is handled in app.js)
+	handler := regexp.MustCompile(`(?i)\son[a-z]+\s*=\s*["'$\\]`)
+	_ = fs.WalkDir(uiFiles, "ui", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasSuffix(path, ".test.mjs") || strings.HasSuffix(path, ".css") {
+			return err
+		}
+		b, _ := uiFiles.ReadFile(path)
+		if m := handler.Find(b); m != nil {
+			t.Errorf("%s has an inline event handler, which the policy blocks: %s", path, m)
+		}
+		return nil
+	})
+}
+
+// Text a client chose (an operation name, a user name) cannot become a
+// formula in the spreadsheet of requests: a cell that would start one is
+// written as text.
+func TestRequestSpreadsheetHoldsNoFormulas(t *testing.T) {
+	for cell, want := range map[string]string{
+		"=HYPERLINK(\"http://x.example\")": "'=HYPERLINK(\"http://x.example\")",
+		"+1+1":                             "'+1+1", "-2+3": "'-2+3", "@SUM(A1)": "'@SUM(A1)", "\t=1": "'\t=1", "\r=1": "'\r=1",
+		"administrator@vsphere.local": "administrator@vsphere.local", "RetrieveProperties": "RetrieveProperties", "": "", "a=b": "a=b", "12.5": "12.5",
+	} {
+		if got := csvCell(cell); got != want {
+			t.Errorf("csvCell(%q) = %q, want %q", cell, got, want)
+		}
+	}
+	// end to end: a tool calls an operation whose name is a formula
+	srv, c := newAdmin(t)
+	c.Log.Add(activity.Call{Time: time.Now(), Surface: activity.SurfaceSDK, Method: "=cmd|' /C calc'!A0", Client: "192.0.2.66", Reason: activity.ReasonUnknown})
+	_, b := do(t, "GET", srv.URL+"/api/requests/log.csv", "", "", nil)
+	rows, err := csv.NewReader(strings.NewReader(string(b))).ReadAll()
+	if err != nil || len(rows) < 2 {
+		t.Fatalf("spreadsheet: %v\n%s", err, b)
+	}
+	for _, row := range rows[1:] {
+		for _, cell := range row {
+			if cell != "" && strings.ContainsRune("=+-@\t\r", rune(cell[0])) {
+				t.Errorf("a cell a spreadsheet would run: %q in %q", cell, row)
+			}
+		}
+	}
+	if !strings.Contains(string(b), "'=cmd") {
+		t.Errorf("the planted operation is not in the export, so the test proves nothing:\n%s", b)
 	}
 }

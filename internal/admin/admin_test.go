@@ -269,7 +269,7 @@ func TestConsoleRefusesFraming(t *testing.T) {
 		if got := res.Header.Get("X-Frame-Options"); got != "DENY" {
 			t.Errorf("%s X-Frame-Options = %q, want DENY", path, got)
 		}
-		if got := res.Header.Get("Content-Security-Policy"); got != "frame-ancestors 'none'" {
+		if got := res.Header.Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") {
 			t.Errorf("%s Content-Security-Policy = %q", path, got)
 		}
 	}

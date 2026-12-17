@@ -119,7 +119,7 @@ const screen = {
       <div class="m-head"><div><h1>Configuration as YAML</h1><p class="sub">${form.intro}</p></div>
         <div class="acts">${btn('Download', 'yDownload')}${btn('Upload a file…', 'yPick')}<input type="file" id="y-file" class="m-file" accept=".yaml,.yml,text/yaml,text/plain" tabindex="-1" aria-hidden="true"></div></div>
       <div class="lat-banner lat-banner--info"><b>This is also how a scenario file is applied.</b> A file given to the simulator with -scenario becomes the configuration the first time it starts, and again whenever that file changes. Any other time, a new file is applied here: upload it, read what will happen, and apply it, Right away or Later today.</div>
-      <form class="m-task" novalidate onsubmit="return false"><section class="lat-card">
+      <form class="m-task" novalidate><section class="lat-card">
         <div class="y-tools"><button type="button" class="lat-btn lat-btn--primary" data-act="yValidate" id="b-validate">Validate</button>${status(F)}${F.from ? html`<span class="m-small">Loaded from <code>${F.from}</code>. Nothing is applied until you press Apply.</span>` : ''}</div>
         <div class="y-ed"><div class="y-gut" id="y-gut" aria-hidden="true">${gutter(F)}</div><textarea class="y-ta" id="y-ta" data-keep="${rev}" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="The configuration as YAML" aria-describedby="y-help">${F.text}</textarea></div>
         <p class="m-small" id="y-help" style="margin-top:6px">Two spaces per level. Tab leaves the editor. To remove a cluster, list it under removed: and delete its own entry under clusters:, if it has one.</p>
