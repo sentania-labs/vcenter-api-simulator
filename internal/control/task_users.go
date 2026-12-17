@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sentania/vcenter-api-simulator/internal/credentials"
 )
@@ -70,6 +72,18 @@ func toolAddrs(ts []ToolView) string {
 	return listAnd(a)
 }
 
+// sameName is the existing user a new name would be confused with: the
+// same name, or one that differs only in upper and lower case, as a real
+// vCenter treats the two as one account. "" means there is none.
+func sameName(s credentials.Snapshot, name string) string {
+	for _, u := range s.Users() {
+		if strings.EqualFold(u.Name, name) {
+			return u.Name
+		}
+	}
+	return ""
+}
+
 func formAddUser(c *Controller, _ map[string]string, _ Caller) (*Form, error) {
 	snapshot := c.auth.Snapshot()
 	name := ""
@@ -95,10 +109,12 @@ func planAddUser(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 		p.bad("name", "Type a username, for example tool-1@vsphere.local.")
 	case strings.ContainsAny(name, " \t\r\n"):
 		p.bad("name", "A username cannot contain spaces.")
+	case strings.ContainsFunc(name, unicode.IsControl) || !utf8.ValidString(name):
+		p.bad("name", "A username cannot contain control characters.")
 	case len(name) > 256:
 		p.bad("name", "That username is too long. Use 256 characters or fewer.")
-	case snapshot.Has(name):
-		p.bad("name", "There is already a user called %s. Choose another name, or change that user instead.", name)
+	case sameName(snapshot, name) != "":
+		p.bad("name", "There is already a user called %s. Choose another name, or change that user instead.", sameName(snapshot, name))
 	}
 	if msg := passwordProblem(in.PW, `or press "Make one for me".`); msg != "" {
 		p.bad("pw", "%s", msg)
@@ -123,8 +139,8 @@ func planAddUser(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 	p.text = fmt.Sprintf("Add user %s (%s)", name, access[in.Role])
 	p.apply = func() (*Outcome, error) {
 		next := c.auth.Snapshot()
-		if next.Has(name) {
-			return nil, invalid("There is already a user called %s", name)
+		if same := sameName(next, name); same != "" {
+			return nil, invalid("There is already a user called %s", same)
 		}
 		if err := next.Put(name, in.PW, roleOf[in.Role]); err != nil {
 			return nil, &Invalid{upper1(err.Error())}

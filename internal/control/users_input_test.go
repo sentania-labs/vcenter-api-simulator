@@ -45,3 +45,22 @@ func TestUnknownRoleIsRefused(t *testing.T) {
 		t.Errorf("role after a refused change: %q", got)
 	}
 }
+
+// A name with a character that cannot be shown, or one that differs from an
+// existing user only in upper and lower case, is refused.
+func TestOddUserNamesAreRefused(t *testing.T) {
+	c := newCtl(t, small(t), "", "t")
+	for name, want := range map[string]string{
+		"nu\x00ll@vsphere.local":      "cannot contain control characters",
+		"bell\x07@vsphere.local":      "cannot contain control characters",
+		"ADMINISTRATOR@vsphere.local": "There is already a user called administrator@vsphere.local",
+	} {
+		r := do(t, c, "add-user", nil, map[string]any{"name": name, "pw": "made-up-pw-1", "role": "read"})
+		wantContains(t, r.Errors["name"], want)
+		if r.Outcome != nil || c.auth.Snapshot().Has(name) {
+			t.Errorf("user %q was added", name)
+		}
+	}
+	// names in other scripts stay allowed
+	must(t, c, "add-user", nil, map[string]any{"name": "مستخدم@vsphere.local", "pw": "made-up-pw-1", "role": "read"})
+}
