@@ -104,6 +104,9 @@ func planAddUser(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 		p.bad("pw", "%s", msg)
 	}
 	if _, ok := roleOf[in.Role]; !ok {
+		if in.Role != "" {
+			p.bad("role", "%q is not an access level. Use full or read.", in.Role)
+		}
 		in.Role = "read"
 	}
 	shown := name
@@ -166,14 +169,18 @@ func planChangeUser(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error)
 	}
 	p := &Plan{Go: "Save changes", dest: "/users"}
 	cur := accessOf[snapshot.Role(in.Name)]
+	badRole := ""
 	if _, ok := roleOf[in.Role]; !ok {
-		in.Role = cur
+		badRole, in.Role = in.Role, cur
 	}
 	newPW := in.PW != ""
 	if newPW {
 		if msg := passwordProblem(in.PW, "or leave it empty to keep the current password."); msg != "" {
 			p.bad("pw", "%s", msg)
 		}
+	}
+	if badRole != "" {
+		p.bad("role", "%q is not an access level. Use full or read.", badRole)
 	}
 	if in.Role != cur {
 		p.Sum = append(p.Sum, say("%s changes from %s to %s.", in.Name, access[cur], bold(access[in.Role])))

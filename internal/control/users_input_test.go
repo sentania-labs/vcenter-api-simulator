@@ -27,3 +27,21 @@ func TestRemoveLastFullAccessUserIsRefused(t *testing.T) {
 		t.Errorf("removing a read-only user: %v", err)
 	}
 }
+
+// An access level the console does not have is an error on the form, not
+// read-only access under another name.
+func TestUnknownRoleIsRefused(t *testing.T) {
+	c := newCtl(t, small(t), "", "t")
+	const name = "tool-9@vsphere.local"
+	r := do(t, c, "add-user", nil, map[string]any{"name": name, "pw": "made-up-pw-1", "role": "root"})
+	wantContains(t, r.Errors["role"], `"root" is not an access level. Use full or read.`)
+	if r.Outcome != nil || c.auth.Snapshot().Has(name) {
+		t.Fatal("a user with an unknown role was added")
+	}
+	must(t, c, "add-user", nil, map[string]any{"name": name, "pw": "made-up-pw-1", "role": "read"})
+	r = do(t, c, "change-user", map[string]string{"name": name}, map[string]any{"role": "root"})
+	wantContains(t, r.Errors["role"], `"root" is not an access level. Use full or read.`)
+	if got := c.auth.Snapshot().Role(name); got != "read-only" {
+		t.Errorf("role after a refused change: %q", got)
+	}
+}
