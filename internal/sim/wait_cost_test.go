@@ -315,22 +315,59 @@ func TestWaitCostChangeAtDeadline(t *testing.T) {
 	}
 }
 
-// CancelWaitForUpdates ends a waiting wait with RequestCanceled.
+// CancelWaitForUpdates ends a wait at once while the inventory changes:
+// on main the round that took five unrelated renames ran for half a
+// minute before the cancel was seen.
 func TestWaitCostCancel(t *testing.T) {
-	p := startPaging(t)
-	view := p.listView(t, p.vms[:40])
-	p.viewFilter(t, view, "ListView")
-	version, _ := drain(t, p.client, p.pc, "")
+	o := startOrchestrator(t)
+	for i := 0; i < 5; i++ {
+		rename(t, o.client, o.sim.Clusters[5].VMs[i], fmt.Sprintf("wait-cost-cancel-%d", i))
+	}
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		_, _ = methods.CancelWaitForUpdates(context.Background(), p.client, &types.CancelWaitForUpdates{This: p.pc})
+		_, _ = methods.CancelWaitForUpdates(context.Background(), o.client, &types.CancelWaitForUpdates{This: o.pc})
 	}()
-	a, err := tryWait(p.client, p.pc, version, 20)
-	if err == nil || !soap.IsSoapFault(err) || a.elapsed > 2*time.Second {
-		t.Fatalf("cancelled wait: %v after %v, want RequestCanceled at once", err, a.elapsed)
+	a, err := tryWait(o.client, o.pc, o.version, 20)
+	if err == nil || !soap.IsSoapFault(err) || a.elapsed > 1500*time.Millisecond {
+		t.Fatalf("cancelled wait: %v after %v, want RequestCanceled within 1.5 s", err, a.elapsed)
 	}
 	if _, ok := soap.ToSoapFault(err).VimFault().(types.RequestCanceled); !ok {
 		t.Fatalf("cancelled wait: %v, want RequestCanceled", err)
+	}
+}
+
+// A filter whose ListView was destroyed reports ManagedObjectNotFound on
+// the next wait that sees a create or change anywhere, as on main, with or
+// without a traversal from the view.
+func TestWaitCostDestroyedView(t *testing.T) {
+	for _, traverse := range []bool{true, false} {
+		t.Run(fmt.Sprintf("traversal=%v", traverse), func(t *testing.T) {
+			p := startPaging(t)
+			ctx := context.Background()
+			view := p.listView(t, p.vms[:10])
+			if traverse {
+				p.viewFilter(t, view, "ListView")
+			} else {
+				if _, err := methods.CreateFilter(ctx, p.client, &types.CreateFilter{This: p.pc, Spec: types.PropertyFilterSpec{
+					PropSet:   []types.PropertySpec{{Type: "ListView", PathSet: []string{"view"}}},
+					ObjectSet: []types.ObjectSpec{{Obj: view}},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			version, _ := drain(t, p.client, p.pc, "")
+			if _, err := methods.DestroyView(ctx, p.client, &types.DestroyView{This: view}); err != nil {
+				t.Fatal(err)
+			}
+			rename(t, p.client, p.vms[100], "wait-cost-unrelated")
+			a, err := tryWait(p.client, p.pc, version, 3)
+			if err == nil || !soap.IsSoapFault(err) {
+				t.Fatalf("wait after the view was destroyed: %v (none %v after %v), want ManagedObjectNotFound", err, a.none, a.elapsed)
+			}
+			if f, ok := soap.ToSoapFault(err).VimFault().(types.ManagedObjectNotFound); !ok || f.Obj != view {
+				t.Fatalf("wait after the view was destroyed: %v, want ManagedObjectNotFound for %s", err, view)
+			}
+		})
 	}
 }
 

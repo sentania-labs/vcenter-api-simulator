@@ -258,10 +258,13 @@ minutes while the inventory changed. `apply`'s loop body is now
 `applyFilter`; each round collects a filter at most once, and only when
 `PropertyFilter.mayGain` says the round's updates can have added objects to it
 (a filter whose every root is a ListView followed only through `view` gains
-only when one of those views changes or an object they list is created; any
-other filter gains from any create or change, as before); `update` reports a
-resync so that a resynced filter is collected; and a round does not start once
-the deadline has passed or the wait was cancelled. On an upgrade, reapply it if
+only when one of those views changes or an object they list is created, or
+when a create or change comes while one of those views no longer exists, so
+that collecting reports `ManagedObjectNotFound` as before; any other filter
+gains from any create or change, as before); `update` reports a resync, and no
+longer collects and discards the filter itself, so that a resynced filter is
+collected once, for its enters; and a round does not start once the deadline
+has passed or the wait was cancelled. On an upgrade, reapply it if
 upstream still needs it and run the `TestWaitCost` tests (the ContainerView and
 folder-traversal sequence in `internal/sim/testdata/wait_cost_sequence.txt` was
 recorded on the unpatched code) and the `TestVersions` and `TestListView` tests.

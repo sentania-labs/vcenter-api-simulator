@@ -65,13 +65,14 @@ func (f *PropertyFilter) collect(ctx *Context) (*types.RetrieveResult, types.Bas
 }
 
 // update reports whether it forgot what the filter had sent.
+// Local change: it no longer collects (and discards) the filter itself;
+// the wait collects a resynced filter once, for its enters.
 func (f *PropertyFilter) update(ctx *Context) bool {
 	resynced := false
 	ctx.WithLock(f, func() {
 		if f.sync {
 			f.sync = false
 			clear(f.refs)
-			_, _ = f.collect(ctx)
 			resynced = true
 		}
 	})
@@ -82,9 +83,17 @@ func (f *PropertyFilter) update(ctx *Context) bool {
 // Local change: a filter whose every root is a ListView, followed only
 // through its view, gains objects only when one of those views changes or
 // an object they list is created; any other filter can gain from any
-// create or change.
+// create or change. A ListView root that no longer exists also counts, as
+// any create or change did before, so that collecting reports it.
 func (f *PropertyFilter) mayGain(ctx *Context, updates []types.ObjectUpdate) bool {
 	roots := f.listViewRoots()
+	if roots != nil && changesAny(updates) {
+		for root := range roots {
+			if ctx.Session.Get(root) == nil {
+				return true
+			}
+		}
+	}
 	for _, u := range updates {
 		switch u.Kind {
 		case types.ObjectUpdateKindEnter:
@@ -95,6 +104,16 @@ func (f *PropertyFilter) mayGain(ctx *Context, updates []types.ObjectUpdate) boo
 			if roots == nil || roots[u.Obj] {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// changesAny reports whether updates hold a create or a change.
+func changesAny(updates []types.ObjectUpdate) bool {
+	for _, u := range updates {
+		if u.Kind == types.ObjectUpdateKindEnter || u.Kind == types.ObjectUpdateKindModify {
+			return true
 		}
 	}
 	return false
