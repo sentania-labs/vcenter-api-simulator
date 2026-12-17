@@ -327,3 +327,29 @@ func TestSmsSessionElementPlace(t *testing.T) {
 		}
 	}
 }
+
+// The session header is found by its local name, in whatever namespace the
+// client puts it (or none), on both services.
+func TestStorageSessionHeaderAnyNamespace(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	forms := map[string]string{
+		"urn:pbm":           `<vcSessionCookie xmlns="urn:pbm">` + session + `</vcSessionCookie>`,
+		"no namespace":      `<vcSessionCookie>` + session + `</vcSessionCookie>`,
+		"made-up namespace": `<vcSessionCookie xmlns="urn:made-up-ns">` + session + `</vcSessionCookie>`,
+		"prefixed":          `<v:vcSessionCookie xmlns:v="urn:made-up-ns">` + session + `</v:vcSessionCookie>`,
+		"default, quoted":   `<vcSessionCookie xmlns="urn:pbm">"` + session + `"</vcSessionCookie>`,
+	}
+	const open = `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header>`
+	for name, el := range forms {
+		for _, c := range []struct{ path, action, op string }{
+			{"/sms/sdk", `"urn:sms/version1"`, smsAbout},
+			{"/pbm", `"urn:pbm/version1"`, pbmQueryRequirement},
+		} {
+			doc := open + el + `</soapenv:Header><soapenv:Body>` + c.op + `</soapenv:Body></soapenv:Envelope>`
+			if res, out := postTo(t, e.srv, c.path, c.action, []byte(doc)); res.StatusCode != http.StatusOK {
+				t.Errorf("%s %s: status %d: %s", c.path, name, res.StatusCode, out)
+			}
+		}
+	}
+}

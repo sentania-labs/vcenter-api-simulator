@@ -108,7 +108,7 @@ type storageHeader struct {
 }
 
 // storageSessionKey reads the session id from the vcSessionCookie element, which
-// counts only as a direct child of the SOAP Header.
+// counts only as a direct child of the SOAP Header, in any namespace or none.
 //
 // A client may copy the id as the vmware_soap_session cookie carries it, in
 // double quotes; one surrounding pair of them is not part of the id, and
@@ -137,7 +137,7 @@ func readStorageHeader(body []byte) storageHeader {
 						h.sessionNS = "vim25"
 					}
 				}
-				if !h.hasSession && t.Name.Local == "vcSessionCookie" && t.Name.Space == "urn:vim25" {
+				if !h.hasSession && t.Name.Local == "vcSessionCookie" {
 					var v struct {
 						Value string `xml:",chardata"`
 					}
