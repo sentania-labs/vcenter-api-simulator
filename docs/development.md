@@ -271,7 +271,8 @@ recorded on the unpatched code) and the `TestVersions` and `TestListView` tests.
 
 The fourth keeps vcsim's files inside the instance's temporary directory, in
 `simulator/datastore.go`, `simulator/registry.go`, `simulator/virtual_machine.go`,
-`simulator/host_datastore_system.go` and `simulator/simulator.go`. The simulator
+`simulator/host_datastore_system.go`, `simulator/simulator.go` and
+`simulator/task.go`. The simulator
 sets the new `Registry.FileRoot` to the instance's temporary directory.
 `Datastore.resolve` joins every datastore path through `Datastore.join`, which
 cleans the path from the datastore's root, so a `..` stops at the root, and
@@ -288,12 +289,21 @@ datastore's directory to tests. Searching a generated datastore still answers
 unauthenticated `/folder`, `/guestFile`, `/nfc` and `/about` routes off its
 mux, and `Service.ConfigureServer` lets the simulator give vcsim's loopback
 listener the API listener's guard and timeouts. `Registry.HandlerFaultString`
-gives a fault from the dispatch hook the text a vCenter sends with it. On an
+gives a fault from the dispatch hook the text a vCenter sends with it.
+`Registry.showFile` names the file in a file fault, as `Service.call` answers
+it and as a task records it, by its datastore path (`[ds] dir/file`) rather
+than where the simulator keeps it on the host. Also local, in
+`simulator/property_collector.go` and `simulator/session_manager.go`:
+`WaitForUpdatesEx` waits on the HTTP request's context, so a wait ends when
+its client disconnects, and `Context.Request` lets the dispatch hook give back
+the listener's slot for a large body once vcsim has decoded it. On an
 upgrade, reapply these, list every `os.` call in `simulator/` that takes a
 path and check each is built from `Datastore.resolve`, a confined name or a
 startup path, and run `TestDatastorePathStaysInsideDatastore`,
 `TestEntityNamesStayInsideDatastore`, `TestUnservedPathsAreNotFound`,
-`TestLoopbackListenerLimits` and `TestRefusalsAnswerAsVCenter`.
+`TestLoopbackListenerLimits`, `TestRefusalsAnswerAsVCenter`,
+`TestFileFaultsNameDatastorePaths`, `TestWaitEndsWhenClientLeaves` and
+`TestPaddedWaitsHoldNothing`.
 
 The fifth is in `simulator/container.go`: container backing is off unless the
 environment sets `VCSIM_CONTAINER_BACKING=1`. Until then `create`,

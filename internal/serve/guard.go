@@ -10,30 +10,36 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
 
 // MaxRequestBody is the largest request body the API listener reads. The
 // largest request the test suite sends is 330 kB and the captured requests
 // are under 2 kB; a performance query or property spec over the large
-// inventory is of the same order. Four MiB leaves an order of magnitude.
-const MaxRequestBody = 4 << 20
+// inventory is of the same order.
+const MaxRequestBody = 1 << 20
 
-// MaxBodiesInFlight is the most request-body bytes the API listener holds at
-// once, across every request in flight: a request takes its share before its
-// body is read (its declared length, or MaxRequestBody until it has been read
-// when the length is not declared) and keeps it until it is answered. A body
-// byte costs about sixteen live heap bytes by the time vcsim has decoded it,
-// and the collector lets the heap reach twice what is live, so this keeps the
-// process under about 250 MiB however many clients send at once (measured
-// with 40 to 200 clients sending bodies just under MaxRequestBody). It still holds about fifty of the
-// largest request a client sends (330 kB), and a long WaitForUpdatesEx holds
-// only its own few hundred bytes.
-const MaxBodiesInFlight = 16 << 20
+// bodyReadTimeout is how long a request body has to arrive once its headers
+// have. It is per body: the connection's ReadTimeout is far longer, and a
+// body that stops arriving is cut here instead.
+var bodyReadTimeout = 10 * time.Second
 
-// budgetWait is how long a request waits for its share of MaxBodiesInFlight
-// before it is answered 503.
-var budgetWait = 30 * time.Second
+// MaxLargeBodies is how many request bodies over smallBody (or of undeclared
+// length) are read and decoded at once. A body costs about six times its
+// size while it is decoded, so this keeps that to about 100 MiB however many
+// clients send at once. A large body takes its slot before it is read, keeps
+// it at most bodyReadTimeout while it arrives, and gives it back once it has
+// been decoded (Release), so a parked WaitForUpdatesEx holds none. Smaller
+// bodies, nearly every request, never wait for a slot.
+const MaxLargeBodies = 16
+
+// smallBody is the largest body processed without a slot.
+const smallBody = 64 << 10
+
+// slotWait is how long a large body waits for a slot before it is answered
+// 503.
+var slotWait = 30 * time.Second
 
 // MaxRequestDepth is the deepest element or value nesting the API listener
 // accepts in a request body. Captured and tested requests nest at most 10
@@ -72,7 +78,7 @@ func APIPath(p string) bool {
 // nested deeper than MaxRequestDepth with 400 before anything parses it; and
 // reads the body once, so the layers behind it share one copy (Body).
 func Guard(next http.Handler) http.Handler {
-	inFlight := newBudget(MaxBodiesInFlight)
+	slots := make(chan struct{}, MaxLargeBodies)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !APIPath(r.URL.Path) {
 			http.NotFound(w, r)
@@ -86,32 +92,50 @@ func Guard(next http.Handler) http.Handler {
 			tooLarge(w)
 			return
 		}
-		share := r.ContentLength
-		if share < 0 {
-			share = MaxRequestBody
+		// A body that may be large (declared over smallBody, or not
+		// declared) takes a slot before it is read; a smaller one, nearly
+		// every request, never waits for one, and cannot grow past the
+		// length it declared.
+		if r.ContentLength > smallBody || r.ContentLength < 0 {
+			wait := time.NewTimer(slotWait)
+			select {
+			case slots <- struct{}{}:
+				wait.Stop()
+			case <-wait.C:
+				w.Header().Set("Retry-After", "5")
+				http.Error(w, "too many large requests at once", http.StatusServiceUnavailable)
+				return
+			case <-r.Context().Done():
+				wait.Stop()
+				return
+			}
+			var once sync.Once
+			release := func() { once.Do(func() { <-slots }) }
+			defer release()
+			r = r.WithContext(context.WithValue(r.Context(), releaseKey{}, release))
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), budgetWait)
-		err := inFlight.acquire(ctx, share)
-		cancel()
-		if err != nil {
-			w.Header().Set("Retry-After", "5")
-			http.Error(w, "too many request bodies in flight", http.StatusServiceUnavailable)
-			return
-		}
-		defer func() { inFlight.release(share) }()
+		// The body has bodyReadTimeout to arrive, so a stalled sender holds
+		// its slot no longer than that. Once it is in, the deadline is
+		// lifted: an expired one would end the request's context, and a
+		// long WaitForUpdatesEx is answered long after its body was read.
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBody))
 		if err != nil {
+			// the deadline stays: the server drains what is left of a
+			// short body before it closes, and must not wait on it
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				tooLarge(w)
 				return
 			}
-			http.Error(w, "cannot read request body", http.StatusBadRequest)
+			w.Header().Set("Connection", "close")
+			http.Error(w, "cannot read request body", http.StatusRequestTimeout)
 			return
 		}
-		if extra := share - int64(len(data)); extra > 0 {
-			inFlight.release(extra)
-			share = int64(len(data))
+		_ = rc.SetReadDeadline(time.Time{})
+		if len(data) <= smallBody {
+			Release(r)
 		}
 		if tooDeep(data, MaxRequestDepth) {
 			http.Error(w, "request body is nested too deeply", http.StatusBadRequest)
@@ -120,6 +144,21 @@ func Guard(next http.Handler) http.Handler {
 		SetBody(r, data)
 		next.ServeHTTP(w, r)
 	})
+}
+
+type releaseKey struct{}
+
+// Release gives back the slot a large body holds, once it has been decoded
+// and before anything waits; a request answered without calling it gives
+// the slot back when it is answered. It does nothing for a request without
+// one (or nil).
+func Release(r *http.Request) {
+	if r == nil {
+		return
+	}
+	if release, ok := r.Context().Value(releaseKey{}).(func()); ok {
+		release()
+	}
 }
 
 func tooLarge(w http.ResponseWriter) {

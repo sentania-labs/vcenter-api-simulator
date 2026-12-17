@@ -872,7 +872,12 @@ func pageUpdateSet(update *types.UpdateSet, max int) *types.UpdateSet {
 const defaultMaxObjectUpdates = 100 // vCenter's default
 
 func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpdatesEx) soap.HasFault {
-	wait, cancel := context.WithCancel(context.Background())
+	// vcsimulator local change: a wait ends when its client goes away
+	base := context.Background()
+	if ctx.req != nil {
+		base = ctx.req.Context()
+	}
+	wait, cancel := context.WithCancel(base)
 	oneUpdate := false
 	maxObject := defaultMaxObjectUpdates
 	if r.Options != nil {
@@ -880,7 +885,7 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 			// A value of 0 causes WaitForUpdatesEx to do one update calculation and return any results.
 			oneUpdate = (*max == 0)
 			if *max > 0 {
-				wait, cancel = context.WithTimeout(context.Background(), time.Second*time.Duration(*max))
+				wait, cancel = context.WithTimeout(base, time.Second*time.Duration(*max))
 			}
 		}
 		if max := r.Options.MaxObjectUpdates; max > 0 && max < defaultMaxObjectUpdates {

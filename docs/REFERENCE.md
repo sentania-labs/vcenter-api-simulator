@@ -504,9 +504,11 @@ gaps be closed from what Operations really sends.
   `vcsim.` answers `InvalidArgument`.
 - Only the services listed on this page are served: any other path answers 404
   before it reaches the simulator, so it is not on the Requests screen. A
-  request body over 4 MiB answers 413, and one nested more than 64 levels deep
-  answers 400. Request bodies in flight share 16 MiB; a request that cannot
-  get its share within 30 seconds answers 503 with `Retry-After`.
+  request body over 1 MiB answers 413, one nested more than 64 levels deep
+  answers 400, and one that has not all arrived 10 seconds after its headers
+  answers 408. Bodies over 64 KiB are read and decoded 16 at a time; one that
+  cannot start within 30 seconds answers 503 with `Retry-After`. A
+  `WaitForUpdatesEx` ends when its client disconnects.
 
 The console's Requests screen shows what your tool asked for on a served path
 that got no answer.

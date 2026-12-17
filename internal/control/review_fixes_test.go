@@ -416,7 +416,7 @@ func TestShrinkClusterDropsGoneVMRolesPins(t *testing.T) {
 // that: a stored record does not hold on to the rest of a large body.
 func TestActivityKeepsOnlyTheHeadOfABody(t *testing.T) {
 	c := newCtl(t, small(t), "", "t")
-	pad := "<!--" + strings.Repeat("x", 1<<20) + "-->"
+	pad := "<!--" + strings.Repeat("x", 900<<10) + "-->"
 	body := `<?xml version="1.0"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body>` + pad +
 		`<RetrieveServiceContent xmlns="urn:vim25"><_this type="ServiceInstance">ServiceInstance</_this></RetrieveServiceContent></soapenv:Body></soapenv:Envelope>`
 	h := serve.Guard(c)
@@ -436,7 +436,7 @@ func TestActivityKeepsOnlyTheHeadOfABody(t *testing.T) {
 		t.Fatalf("only %d calls were logged", len(c.Log.All()))
 	}
 	if grew := int64(after.HeapAlloc) - int64(before.HeapAlloc); grew > 8<<20 {
-		t.Errorf("logging %d calls of 1 MiB kept %d MiB live", n, grew>>20)
+		t.Errorf("logging %d calls of 900 KiB kept %d MiB live", n, grew>>20)
 	}
 	runtime.KeepAlive(c)
 }

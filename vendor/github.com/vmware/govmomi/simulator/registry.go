@@ -741,3 +741,33 @@ func (r *Registry) confine(dir string) string {
 	}
 	return path.Join(root, "datastore-files", path.Clean("/"+dir))
 }
+
+// showFile replaces the file a file fault names, when it is a path under
+// FileRoot, with the datastore path a vCenter would name ("[ds] dir/file"),
+// or with its base name when no datastore holds it, so a fault does not
+// tell a client where the simulator keeps its files (vcsimulator local
+// change).
+func (r *Registry) showFile(fault types.BaseMethodFault) {
+	ff, ok := fault.(types.BaseFileFault)
+	if !ok || r.FileRoot == "" {
+		return
+	}
+	f := ff.GetFileFault()
+	file := path.Clean(f.File)
+	root := path.Clean(r.FileRoot)
+	if file != root && !strings.HasPrefix(file, root+"/") {
+		return
+	}
+	f.File = path.Base(file)
+	for _, e := range r.All("Datastore") {
+		ds, ok := e.(*Datastore)
+		if !ok {
+			continue
+		}
+		dir := r.confine(path.Clean(ds.Summary.Url))
+		if file == dir || strings.HasPrefix(file, dir+"/") {
+			f.File = strings.TrimSuffix(fmt.Sprintf("[%s] %s", ds.Name, strings.TrimPrefix(file[len(dir):], "/")), " ")
+			return
+		}
+	}
+}

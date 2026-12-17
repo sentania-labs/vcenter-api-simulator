@@ -7,6 +7,8 @@ import (
 	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
+
+	"github.com/sentania/vcenter-api-simulator/internal/serve"
 )
 
 // refusedLogins are vcsim's sign-ins that take no password: LoginByToken
@@ -95,6 +97,11 @@ func methodKey(name string) string {
 // simulator's own inventory build calls vcsim's Go methods directly and does
 // not pass through here.
 func denyMethod(ctx *simulator.Context, m *simulator.Method) (mo.Reference, types.BaseMethodFault) {
+	if ctx != nil {
+		// the body is decoded: its slot is free before the call runs
+		// (a WaitForUpdatesEx may run for many minutes)
+		serve.Release(ctx.Request())
+	}
 	name := methodKey(m.Name)
 	if refusedLogins[name] {
 		return nil, new(types.InvalidLogin)

@@ -9,12 +9,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vmware/govmomi/fault"
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/types"
 
 	"github.com/sentania/vcenter-api-simulator/internal/serve"
@@ -628,4 +631,167 @@ func TestRefusalsAnswerAsVCenter(t *testing.T) {
 	if status, _ := e.post("/sdk", strings.Repeat("x", serve.MaxRequestBody+1)); status != http.StatusRequestEntityTooLarge {
 		t.Errorf("an oversized body straight to the handler: %d, want 413", status)
 	}
+}
+
+// parkedWaits counts the WaitForUpdatesEx calls vcsim is holding open.
+func parkedWaits() int {
+	buf := make([]byte, 16<<20)
+	n := runtime.Stack(buf, true)
+	return strings.Count(string(buf[:n]), "(*PropertyCollector).WaitForUpdatesEx(")
+}
+
+// A parked WaitForUpdatesEx ends when its client goes away.
+func TestWaitEndsWhenClientLeaves(t *testing.T) {
+	e := startWith(t, topology.Phase1("wait"), sim.Options{})
+	if err := e.login("administrator@vsphere.local", "VMware1!"); err != nil {
+		t.Fatal(err)
+	}
+	pc := e.client.ServiceContent.PropertyCollector
+	if _, err := methods.WaitForUpdatesEx(context.Background(), e.client, &types.WaitForUpdatesEx{This: pc, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(0)}}); err != nil {
+		t.Fatal(err)
+	}
+	// a wait that outlives its client would hold the server's shutdown
+	t.Cleanup(func() {
+		_, _ = methods.CancelWaitForUpdates(context.Background(), e.client, &types.CancelWaitForUpdates{This: pc})
+	})
+	before := parkedWaits()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{This: pc, Version: "-"})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for parkedWaits() <= before && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if parkedWaits() <= before {
+		cancel()
+		t.Fatal("the wait never parked, so this test proves nothing")
+	}
+	cancel()
+	<-done
+	deadline = time.Now().Add(3 * time.Second)
+	for parkedWaits() > before && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := parkedWaits() - before; n > 0 {
+		t.Errorf("%d wait still parked 3 s after its client left", n)
+	}
+}
+
+// A fault about a datastore file names it as the datastore does, never by
+// where the simulator keeps it on the host.
+func TestFileFaultsNameDatastorePaths(t *testing.T) {
+	e := startWith(t, topology.Phase1("faultpath"), sim.Options{})
+	if err := e.login("administrator@vsphere.local", "VMware1!"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	f := find.NewFinder(e.client, true)
+	dc, err := f.DefaultDatacenter(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetDatacenter(dc)
+	vms, err := f.VirtualMachineList(ctx, "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dss, err := f.DatastoreList(ctx, "*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds := dss[0]
+	check := func(what, prefix string, task *object.Task, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		info, _ := task.WaitForResult(ctx)
+		if info == nil || info.Error == nil {
+			t.Fatalf("%s: no fault", what)
+		}
+		ff, ok := info.Error.Fault.(types.BaseFileFault)
+		if !ok {
+			t.Fatalf("%s: %T, want a file fault", what, info.Error.Fault)
+		}
+		file := ff.GetFileFault().File
+		if strings.Contains(file, sim.Home(e.sim)) || strings.Contains(file, os.TempDir()) || strings.HasPrefix(file, "/") || !strings.HasPrefix(file, prefix) {
+			t.Errorf("%s: the fault names %q, want a datastore path", what, file)
+		}
+	}
+	devices, err := vms[0].Device(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scsi, err := devices.FindSCSIController("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := devices.CreateDisk(scsi, ds.Reference(), ds.Path("nowhere/missing.vmdk"))
+	task, err := vms[0].Reconfigure(ctx, types.VirtualMachineConfigSpec{DeviceChange: []types.BaseVirtualDeviceConfigSpec{
+		&types.VirtualDeviceConfigSpec{Operation: types.VirtualDeviceConfigSpecOperationAdd, Device: disk}}})
+	check("adding a disk that does not exist", "["+ds.Name()+"] ", task, err)
+	browser, err := ds.Browser(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err = browser.SearchDatastore(ctx, ds.Path("nowhere"), &types.HostDatastoreBrowserSearchSpec{})
+	check("searching a folder that does not exist", "", task, err)
+}
+
+// WaitForUpdatesEx calls with large bodies, parked behind the listener's
+// guard, hold none of its capacity: a large request after them is answered.
+func TestPaddedWaitsHoldNothing(t *testing.T) {
+	e := startWith(t, topology.Phase1("padded"), sim.Options{})
+	if err := e.login("administrator@vsphere.local", "VMware1!"); err != nil {
+		t.Fatal(err)
+	}
+	guarded := httptest.NewServer(serve.Guard(e.sim.Handler))
+	t.Cleanup(guarded.Close)
+	pc := e.client.ServiceContent.PropertyCollector
+	if _, err := methods.WaitForUpdatesEx(context.Background(), e.client, &types.WaitForUpdatesEx{This: pc, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(0)}}); err != nil {
+		t.Fatal(err)
+	}
+	pad := "<!--" + strings.Repeat("x", 1000<<10) + "-->"
+	envelope := func(op string) string {
+		return `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body>` + pad + op + `</soapenv:Body></soapenv:Envelope>`
+	}
+	wait := envelope(`<WaitForUpdatesEx xmlns="urn:vim25"><_this type="PropertyCollector">` + pc.Value + `</_this><version>-</version></WaitForUpdatesEx>`)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	post := func(ctx context.Context, body string) (int, error) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, guarded.URL+"/sdk", strings.NewReader(body))
+		req.Header.Set("Content-Type", "text/xml; charset=utf-8")
+		req.Header.Set("Cookie", "vmware_soap_session=\""+e.cookie+"\"")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		res.Body.Close()
+		return res.StatusCode, nil
+	}
+	before := parkedWaits()
+	const waits = 24
+	for i := 0; i < waits; i++ {
+		go func() { _, _ = post(ctx, wait) }()
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for parkedWaits()-before < 16 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := parkedWaits() - before; n < 16 {
+		t.Fatalf("only %d of %d padded waits parked", n, waits)
+	}
+	tctx, tcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer tcancel()
+	status, err := post(tctx, envelope(`<RetrieveServiceContent xmlns="urn:vim25"><_this type="ServiceInstance">ServiceInstance</_this></RetrieveServiceContent>`))
+	if err != nil || status != http.StatusOK {
+		t.Errorf("a large request after %d parked padded waits: %d %v", waits, status, err)
+	}
+	if n := parkedWaits() - before; n < waits {
+		t.Errorf("%d of %d padded waits parked: the rest were held back", n, waits)
+	}
+	cancel()
 }

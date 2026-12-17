@@ -283,7 +283,13 @@ func (s *Service) call(ctx *Context, method *Method) soap.HasFault {
 		res = m.Call(args)
 	})
 
-	return res[0].Interface().(soap.HasFault)
+	out := res[0].Interface().(soap.HasFault)
+	if f := out.Fault(); f != nil {
+		if mf, ok := f.Detail.Fault.(types.BaseMethodFault); ok {
+			ctx.Map.showFile(mf)
+		}
+	}
+	return out
 }
 
 // internalSession is the session for use by the in-memory client (Service.RoundTrip)

@@ -2,7 +2,9 @@ package serve
 
 import (
 	"bytes"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,16 +109,16 @@ func TestGuardRefusesOversizedAndDeepBodies(t *testing.T) {
 		t.Errorf("refusing two 256 MiB bodies allocated %d MiB", grew>>20)
 	}
 
-	deep := strings.Repeat("<a>", 200_000) + strings.Repeat("</a>", 200_000)
+	deep := strings.Repeat("<a>", 100_000) + strings.Repeat("</a>", 100_000)
 	shallowEnough := strings.Repeat("<a>", MaxRequestDepth) + strings.Repeat("</a>", MaxRequestDepth)
 	tooDeepByOne := strings.Repeat("<a>", MaxRequestDepth+1) + strings.Repeat("</a>", MaxRequestDepth+1)
 	for name, c := range map[string]struct {
 		body string
 		want int
 	}{
-		"200,000 nested elements":    {deep, 400},
-		"unclosed nesting":           {strings.Repeat("<a>", 200_000), 400},
-		"nested JSON":                {strings.Repeat("[", 200_000) + strings.Repeat("]", 200_000), 400},
+		"100,000 nested elements":    {deep, 400},
+		"unclosed nesting":           {strings.Repeat("<a>", 100_000), 400},
+		"nested JSON":                {strings.Repeat("[", 100_000) + strings.Repeat("]", 100_000), 400},
 		"one past the limit":         {tooDeepByOne, 400},
 		"at the limit":               {shallowEnough, 200},
 		"self-closing siblings":      {"<a>" + strings.Repeat("<b/>", 100_000) + "</a>", 200},
@@ -168,70 +170,6 @@ func TestGuardRefusesOversizedAndDeepBodies(t *testing.T) {
 	}
 }
 
-// Concurrent bodies under the size limit share a byte budget: no more than
-// MaxBodiesInFlight of them are held at once, and a request that cannot get
-// its share in time is answered 503 instead of being read.
-func TestGuardBoundsBodiesInFlight(t *testing.T) {
-	old := budgetWait
-	budgetWait = 300 * time.Millisecond
-	t.Cleanup(func() { budgetWait = old })
-	release := make(chan struct{})
-	var inside, most atomic.Int64
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		data, _ := Body(r)
-		n := inside.Add(int64(len(data)))
-		for {
-			m := most.Load()
-			if n <= m || most.CompareAndSwap(m, n) {
-				break
-			}
-		}
-		<-release
-		inside.Add(-int64(len(data)))
-	})
-	srv := httptest.NewServer(Guard(h))
-	t.Cleanup(srv.Close)
-	size := MaxRequestBody - 1
-	body := strings.Repeat("x", size)
-	const clients = 20
-	statuses := make(chan int, clients)
-	for i := 0; i < clients; i++ {
-		go func() {
-			res, err := http.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(body))
-			if err != nil {
-				statuses <- 0
-				return
-			}
-			res.Body.Close()
-			statuses <- res.StatusCode
-		}()
-	}
-	busy, answered := 0, 0
-	deadline := time.After(10 * time.Second)
-wait:
-	for answered < clients-MaxBodiesInFlight/MaxRequestBody {
-		select {
-		case s := <-statuses:
-			answered++
-			if s == http.StatusServiceUnavailable {
-				busy++
-			}
-		case <-deadline:
-			break wait
-		}
-	}
-	close(release)
-	for ; answered < clients; answered++ {
-		<-statuses
-	}
-	if most.Load() > MaxBodiesInFlight {
-		t.Errorf("%d MiB of bodies were held at once, want at most %d MiB", most.Load()>>20, MaxBodiesInFlight>>20)
-	}
-	if busy == 0 {
-		t.Error("no request was turned away while the budget was full")
-	}
-}
-
 // An end tag with no start does not hide nesting from the depth check.
 func TestTooDeepCountsUnmatchedEnds(t *testing.T) {
 	body := strings.Repeat("</a>", 1000) + strings.Repeat("<a>", 1000) + strings.Repeat("</a>", 1000)
@@ -251,5 +189,205 @@ func TestBodyErrorIsTooLarge(t *testing.T) {
 	}
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("an oversized body: %d, want 413", rec.Code)
+	}
+}
+
+// stallBody opens a connection that declares a body of size bytes, sends a
+// few of them and then nothing more.
+func stallBody(t *testing.T, addr string, size int) net.Conn {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	fmt.Fprintf(c, "POST /sdk HTTP/1.1\r\nHost: sim.test\r\nContent-Type: text/xml\r\nContent-Length: %d\r\n\r\n<soapenv:Envelope>", size)
+	return c
+}
+
+// Connections that declare a large body and then stall do not keep a small
+// request from being read, and hold up a large one no longer than
+// bodyReadTimeout.
+func TestSlowBodiesDoNotHoldOthersUp(t *testing.T) {
+	old := bodyReadTimeout
+	bodyReadTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { bodyReadTimeout = old })
+	srv := httptest.NewServer(Guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})))
+	t.Cleanup(srv.Close)
+	for i := 0; i < 40; i++ {
+		stallBody(t, srv.Listener.Addr().String(), MaxRequestBody)
+	}
+	time.Sleep(200 * time.Millisecond)
+	client := &http.Client{Timeout: 3 * time.Second}
+	res, err := client.Post(srv.URL+"/sdk", "text/xml", strings.NewReader("<a/>"))
+	if err != nil {
+		t.Fatalf("a small request behind 40 stalled bodies: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Errorf("a small request behind 40 stalled bodies: %d", res.StatusCode)
+	}
+	// and a large one is served once the stalled ones run out of time
+	res, err = client.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(strings.Repeat("x", smallBody+1)))
+	if err != nil {
+		t.Fatalf("a large request behind 40 stalled bodies: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Errorf("a large request behind 40 stalled bodies: %d", res.StatusCode)
+	}
+}
+
+// A request that has released its slot (its body decoded) and then waits,
+// however long, holds nothing of the listener's.
+func TestParkedAnswersDoNotHoldOthersUp(t *testing.T) {
+	release := make(chan struct{})
+	var reached atomic.Int64
+	srv := httptest.NewServer(Guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		Release(r)
+		reached.Add(1)
+		<-release
+	})))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	body := strings.Repeat("x", MaxRequestBody-1)
+	for i := 0; i < 21; i++ {
+		go func() {
+			res, err := http.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(body))
+			if err == nil {
+				res.Body.Close()
+			}
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for reached.Load() < 21 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := reached.Load(); n < 21 {
+		t.Errorf("only %d of 21 requests reached the handler while the others were parked", n)
+	}
+}
+
+// A body that stops arriving is cut after bodyReadTimeout, not after the
+// connection's long read timeout, and the handler never sees it.
+func TestStalledBodyIsCut(t *testing.T) {
+	old := bodyReadTimeout
+	bodyReadTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { bodyReadTimeout = old })
+	var called atomic.Bool
+	srv := httptest.NewServer(Guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called.Store(true) })))
+	t.Cleanup(srv.Close)
+	c := stallBody(t, srv.Listener.Addr().String(), 1000)
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, err := io.ReadAll(c)
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("a stalled body was still being waited for after 3 s")
+	}
+	if called.Load() {
+		t.Error("the handler was given a body that never arrived")
+	}
+}
+
+// Once its body is in, a request keeps its context however long it is
+// answered: the read deadline does not end it.
+func TestLongAnswerKeepsItsContext(t *testing.T) {
+	var cut atomic.Bool
+	srv := httptest.NewUnstartedServer(Guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			cut.Store(true)
+		case <-time.After(1500 * time.Millisecond):
+		}
+	})))
+	srv.Config.ReadTimeout = 500 * time.Millisecond
+	srv.Start()
+	t.Cleanup(srv.Close)
+	res, err := http.Post(srv.URL+"/sdk", "text/xml", strings.NewReader("<a/>"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if cut.Load() {
+		t.Error("a request answered after the read timeout lost its context")
+	}
+}
+
+// The body limit is 1 MiB: the largest request any client sends is 330 kB.
+func TestBodyLimitIsOneMiB(t *testing.T) {
+	srv := httptest.NewServer(Guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})))
+	t.Cleanup(srv.Close)
+	for size, want := range map[int]int{1 << 20: http.StatusOK, 1<<20 + 1: http.StatusRequestEntityTooLarge} {
+		res, err := http.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(strings.Repeat("x", size)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != want {
+			t.Errorf("%d bytes: %d, want %d", size, res.StatusCode, want)
+		}
+	}
+}
+
+// Large bodies are decoded MaxLargeBodies at a time; one that cannot get a
+// slot in time is answered 503, and small requests never wait for a slot.
+func TestLargeBodiesAreBounded(t *testing.T) {
+	old := slotWait
+	slotWait = 300 * time.Millisecond
+	t.Cleanup(func() { slotWait = old })
+	release := make(chan struct{})
+	var inside, most atomic.Int64
+	srv := httptest.NewServer(Guard(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := Body(r)
+		if len(data) <= smallBody {
+			return
+		}
+		n := inside.Add(1)
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+		<-release
+		inside.Add(-1)
+	})))
+	t.Cleanup(srv.Close)
+	body := strings.Repeat("x", MaxRequestBody)
+	const clients = MaxLargeBodies + 8
+	statuses := make(chan int, clients)
+	for i := 0; i < clients; i++ {
+		go func() {
+			res, err := http.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(body))
+			if err != nil {
+				statuses <- 0
+				return
+			}
+			res.Body.Close()
+			statuses <- res.StatusCode
+		}()
+	}
+	busy := 0
+	for i := 0; i < clients-MaxLargeBodies; i++ {
+		select {
+		case s := <-statuses:
+			if s == http.StatusServiceUnavailable {
+				busy++
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("large bodies past the limit were neither taken nor turned away")
+		}
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	res, err := client.Post(srv.URL+"/sdk", "text/xml", strings.NewReader(strings.Repeat("x", smallBody)))
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Errorf("a small request while every slot was taken: %v %v", res, err)
+	} else {
+		res.Body.Close()
+	}
+	close(release)
+	for i := clients - MaxLargeBodies; i < clients; i++ {
+		<-statuses
+	}
+	if most.Load() > MaxLargeBodies {
+		t.Errorf("%d large bodies were processed at once, want at most %d", most.Load(), MaxLargeBodies)
+	}
+	if busy != clients-MaxLargeBodies {
+		t.Errorf("%d large bodies were turned away, want %d", busy, clients-MaxLargeBodies)
 	}
 }
