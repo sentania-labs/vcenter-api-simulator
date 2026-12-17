@@ -229,6 +229,16 @@ func planChangeUser(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error)
 	return p, nil
 }
 
+// hasFullAccess reports whether any user in the set has full access.
+func hasFullAccess(s credentials.Snapshot) bool {
+	for _, u := range s.Users() {
+		if u.Role == "administrator" {
+			return true
+		}
+	}
+	return false
+}
+
 // RemoveUser removes a user at once. A tool signed in as that user is
 // signed out, and from then on every screen says why it is not connected.
 func (c *Controller) RemoveUser(name string) (done, tone string, err error) {
@@ -238,8 +248,12 @@ func (c *Controller) RemoveUser(name string) (done, tone string, err error) {
 	if !next.Has(name) {
 		return "", "", invalid("There is no user called %s. It may have been removed already.", name)
 	}
+	full := next.Role(name) == "administrator"
 	if err := next.Delete(name); err != nil {
 		return "", "", &Invalid{err.Error()}
+	}
+	if full && !next.AnyLogin && !hasFullAccess(next) {
+		return "", "", invalid("%s is the only user with full access. Add another user with full access first, then remove this one.", name)
 	}
 	live := c.toolsAs(name)
 	if err := c.commitUsers(next); err != nil {
