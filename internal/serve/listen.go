@@ -20,7 +20,16 @@ var readTimeout, idleTimeout = 10 * time.Minute, 10 * time.Minute
 // has. None of them limits how long an answer takes: a parked
 // WaitForUpdatesEx is answered whenever it is.
 func NewServer(handler http.Handler) *http.Server {
-	return &http.Server{Handler: handler, ReadHeaderTimeout: 30 * time.Second, ReadTimeout: readTimeout, IdleTimeout: idleTimeout}
+	srv := &http.Server{Handler: handler}
+	Limit(srv)
+	return srv
+}
+
+// Limit gives srv the time limits every listener of the simulator has, vcsim's
+// loopback listener included. A body on the API listeners also has Guard's
+// bodyReadTimeout, far shorter.
+func Limit(srv *http.Server) {
+	srv.ReadHeaderTimeout, srv.ReadTimeout, srv.IdleTimeout = 30*time.Second, readTimeout, idleTimeout
 }
 
 // Listeners serves one handler on several TLS addresses.

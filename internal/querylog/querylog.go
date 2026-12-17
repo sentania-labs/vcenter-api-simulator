@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -13,9 +14,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	listener "github.com/sentania/vcenter-api-simulator/internal/serve"
 )
 
-const maxBody = 32 << 20
+const maxBody = listener.MaxRequestBody
 const maxRecordedBody = 64 << 10
 
 type record struct {
@@ -121,16 +124,15 @@ func serve(w http.ResponseWriter, r *http.Request, next http.Handler, enabled fu
 		save(rec)
 	}()
 	if r.Body != nil {
-		data, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+		data, err := listener.Body(r)
+		if errors.Is(err, listener.ErrBodyTooLarge) {
+			http.Error(rw, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		if err != nil {
 			http.Error(rw, "cannot read request body", http.StatusBadRequest)
 			return
 		}
-		if len(data) > maxBody {
-			http.Error(rw, "request body too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-		r.Body = io.NopCloser(bytes.NewReader(data))
 		body = data
 		key := sessionKey(r)
 		rec.Operation, rec.ObjectType, rec.Properties, rec.Request = inspect(data, key)

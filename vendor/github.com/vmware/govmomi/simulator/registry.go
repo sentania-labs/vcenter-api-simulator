@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"reflect"
 	"slices"
 	"strconv"
@@ -73,6 +74,15 @@ type Registry struct {
 	Path      string
 	Handler   func(*Context, *Method) (mo.Reference, types.BaseMethodFault)
 	Cookie    func(*Context) string
+
+	// HandlerFaultString, when set, gives the fault string sent with a fault
+	// Handler returns (vcsimulator local change; upstream sends none).
+	HandlerFaultString func(types.BaseMethodFault) string
+
+	// FileRoot, when set, is the directory every datastore keeps its files
+	// under (vcsimulator local change; upstream uses the datastore URL as
+	// given, relative to the working directory when it is not absolute).
+	FileRoot string
 
 	tagManager tagManager
 
@@ -720,3 +730,44 @@ type nopLocker struct{}
 
 func (*nopLocker) Lock()   {}
 func (*nopLocker) Unlock() {}
+
+// confine returns dir if it is inside FileRoot, and otherwise the same path
+// placed under FileRoot/datastore-files (vcsimulator local change).
+func (r *Registry) confine(dir string) string {
+	root := path.Clean(r.FileRoot)
+	dir = path.Clean(dir)
+	if dir == root || strings.HasPrefix(dir, root+"/") {
+		return dir
+	}
+	return path.Join(root, "datastore-files", path.Clean("/"+dir))
+}
+
+// showFile replaces the file a file fault names, when it is a path under
+// FileRoot, with the datastore path a vCenter would name ("[ds] dir/file"),
+// or with its base name when no datastore holds it, so a fault does not
+// tell a client where the simulator keeps its files (vcsimulator local
+// change).
+func (r *Registry) showFile(fault types.BaseMethodFault) {
+	ff, ok := fault.(types.BaseFileFault)
+	if !ok || r.FileRoot == "" {
+		return
+	}
+	f := ff.GetFileFault()
+	file := path.Clean(f.File)
+	root := path.Clean(r.FileRoot)
+	if file != root && !strings.HasPrefix(file, root+"/") {
+		return
+	}
+	f.File = path.Base(file)
+	for _, e := range r.All("Datastore") {
+		ds, ok := e.(*Datastore)
+		if !ok {
+			continue
+		}
+		dir := r.confine(path.Clean(ds.Summary.Url))
+		if file == dir || strings.HasPrefix(file, dir+"/") {
+			f.File = strings.TrimSuffix(fmt.Sprintf("[%s] %s", ds.Name, strings.TrimPrefix(file[len(dir):], "/")), " ")
+			return
+		}
+	}
+}

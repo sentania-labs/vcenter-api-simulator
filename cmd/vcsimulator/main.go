@@ -256,7 +256,7 @@ func run() error {
 			if err != nil {
 				return nil, err
 			}
-			ls, err = serve.Listen(listen, health, cert)
+			ls, err = serve.Listen(listen, serve.Guard(health), cert)
 			return cert, err
 		},
 		Version: version, Commit: commit, Endpoint: endpointName(*names), APIAddrs: listen, AdminAddr: *adminAddr,

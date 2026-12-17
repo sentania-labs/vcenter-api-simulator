@@ -40,6 +40,21 @@ func init() {
 	}
 }
 
+// containerBackingEnv is the environment switch that allows container
+// backing (vcsimulator local change). Unless it is "1", nothing here runs a
+// container runtime or a shell: create, createVolume and createBridge return
+// errContainerBackingOff, so no VM or host setting reaches a command line.
+const containerBackingEnv = "VCSIM_CONTAINER_BACKING"
+
+var errContainerBackingOff = errors.New("container backing is off (set " + containerBackingEnv + "=1 to allow it)")
+
+func containerBackingAllowed() error {
+	if os.Getenv(containerBackingEnv) != "1" {
+		return errContainerBackingOff
+	}
+	return nil
+}
+
 // commandError logs and returns an error from a command execution failure, including stderr if available.
 func commandError(operation string, args []string, err error) error {
 	stderr := ""
@@ -132,6 +147,9 @@ type tarEntry struct {
 // > It is not possible to copy certain system files such as resources under /proc, /sys, /dev, tmpfs, and mounts created by the user in the container.
 // > However, you can still copy such files by manually running tar in docker exec.
 func copyToGuest(id string, dest string, length int64, reader io.Reader) error {
+	if err := containerBackingAllowed(); err != nil {
+		return err
+	}
 	cmd := exec.Command("docker", "exec", "-i", id, "tar", "Cxf", path.Dir(dest), "-")
 	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()
@@ -167,6 +185,9 @@ func copyToGuest(id string, dest string, length int64, reader io.Reader) error {
 }
 
 func copyFromGuest(id string, src string, sink func(int64, io.Reader) error) error {
+	if err := containerBackingAllowed(); err != nil {
+		return err
+	}
 	cmd := exec.Command("docker", "exec", id, "tar", "Ccf", path.Dir(src), "-", path.Base(src))
 	cmd.Stderr = os.Stderr
 	stdout, err := cmd.StdoutPipe()
@@ -203,6 +224,9 @@ func copyFromGuest(id string, src string, sink func(int64, io.Reader) error) err
 //	uid - string
 //	err - error or nil
 func createVolume(volumeName string, labels []string, files []tarEntry) (uid string, err error) {
+	if err := containerBackingAllowed(); err != nil {
+		return "", err
+	}
 	image := os.Getenv("VCSIM_BUSYBOX")
 	if image == "" {
 		image = "busybox"
@@ -327,6 +351,9 @@ func getBridge(bridgeName string) (string, error) {
 //	uid - string
 //	err - error or nil
 func createBridge(bridgeName string, labels ...string) (string, error) {
+	if err := containerBackingAllowed(); err != nil {
+		return "", err
+	}
 
 	id, err := getBridge(bridgeName)
 	if err != nil {
@@ -369,6 +396,9 @@ func createBridge(bridgeName string, labels ...string) (string, error) {
 //   - optsAndImage - pass-though options and must include at least the container image to use, including tag if necessary
 //   - args - the command+args to pass to the container
 func create(ctx *Context, name string, id string, networks []string, volumes []string, ports []string, env []string, image string, args []string) (*container, error) {
+	if err := containerBackingAllowed(); err != nil {
+		return nil, err
+	}
 	if len(image) == 0 {
 		return nil, errors.New("cannot create container backing without an image")
 	}

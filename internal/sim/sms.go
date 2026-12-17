@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sentania/vcenter-api-simulator/internal/querylog"
+	"github.com/sentania/vcenter-api-simulator/internal/serve"
 	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25/types"
 	"github.com/vmware/govmomi/vim25/xml"
@@ -181,9 +182,9 @@ func (h *handler) serveSms(w http.ResponseWriter, r *http.Request) bool {
 	if r.URL.Path != smsPath || r.Method != http.MethodPost {
 		return false
 	}
-	body, err := readBody(r, maxLocalSOAPBody)
+	body, err := serve.Body(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		serve.BodyError(w, err)
 		return true
 	}
 	var req smsAboutRequest

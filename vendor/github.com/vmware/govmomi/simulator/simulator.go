@@ -72,6 +72,15 @@ type Service struct {
 	ServeMux *http.ServeMux
 	// RegisterEndpoints will initialize any endpoints added via RegisterEndpoint
 	RegisterEndpoints bool
+
+	// ConfigureServer, when set, may change the http.Server NewServer
+	// starts (its handler and timeouts) before it starts (vcsimulator local
+	// change).
+	ConfigureServer func(*http.Server)
+
+	// NoFileRoutes leaves the unauthenticated datastore, guest file, NFC
+	// and /about routes off the server's mux (vcsimulator local change).
+	NoFileRoutes bool
 }
 
 // Server provides a simulator Service over HTTP
@@ -186,7 +195,11 @@ func (s *Service) call(ctx *Context, method *Method) soap.HasFault {
 	if ctx.Map.Handler != nil {
 		h, fault := ctx.Map.Handler(ctx, method)
 		if fault != nil {
-			return &serverFaultBody{Reason: Fault("", fault)}
+			msg := ""
+			if ctx.Map.HandlerFaultString != nil {
+				msg = ctx.Map.HandlerFaultString(fault)
+			}
+			return &serverFaultBody{Reason: Fault(msg, fault)}
 		}
 		if h != nil {
 			handler = h
@@ -270,7 +283,13 @@ func (s *Service) call(ctx *Context, method *Method) soap.HasFault {
 		res = m.Call(args)
 	})
 
-	return res[0].Interface().(soap.HasFault)
+	out := res[0].Interface().(soap.HasFault)
+	if f := out.Fault(); f != nil {
+		if mf, ok := f.Detail.Fault.(types.BaseMethodFault); ok {
+			ctx.Map.showFile(mf)
+		}
+	}
+	return out
 }
 
 // internalSession is the session for use by the in-memory client (Service.RoundTrip)
@@ -764,10 +783,12 @@ func (s *Service) NewServer() *Server {
 	mux := s.ServeMux
 	mux.HandleFunc(ctx.Map.Path+"/vimServiceVersions.xml", s.ServiceVersions)
 	mux.HandleFunc(ctx.Map.Path+"/vsanServiceVersions.xml", s.ServiceVersionsVsan)
-	mux.HandleFunc(folderPrefix, s.ServeDatastore)
-	mux.HandleFunc(guestPrefix, ServeGuest)
-	mux.HandleFunc(nfcPrefix, ServeNFC)
-	mux.HandleFunc("/about", s.About)
+	if !s.NoFileRoutes {
+		mux.HandleFunc(folderPrefix, s.ServeDatastore)
+		mux.HandleFunc(guestPrefix, ServeGuest)
+		mux.HandleFunc(nfcPrefix, ServeNFC)
+		mux.HandleFunc("/about", s.About)
+	}
 
 	if s.Listen == nil {
 		s.Listen = new(url.URL)
@@ -830,6 +851,10 @@ func (s *Service) NewServer() *Server {
 		} else {
 			s.ServeMux.HandleFunc(f.pattern, f.handler)
 		}
+	}
+
+	if s.ConfigureServer != nil {
+		s.ConfigureServer(ts.Config)
 	}
 
 	if s.TLS != nil {

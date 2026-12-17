@@ -72,7 +72,7 @@ func (ds *Datastore) model(m *Model) error {
 // Note that VirtualDevice file backing paths must use the vSAN uuid.
 func (ds *Datastore) resolve(ctx *Context, p string, remove ...bool) string {
 	if p == "" || !internal.IsDatastoreVSAN(ds.Datastore) {
-		return path.Join(ds.Summary.Url, p)
+		return ds.join(ctx, p)
 	}
 
 	rm := len(remove) != 0 && remove[0]
@@ -110,7 +110,23 @@ func (ds *Datastore) resolve(ctx *Context, p string, remove ...bool) string {
 		}
 	}
 
-	return path.Join(ds.Summary.Url, p)
+	return ds.join(ctx, p)
+}
+
+// join places the datastore relative path p under the datastore's directory.
+//
+// vcsimulator local change: p never leaves that directory (a leading ".."
+// stops at its root). With the registry's FileRoot set, every datastore
+// directory is inside it: one that is not (a display URL such as
+// ds:///vmfs/volumes/<id>/, or any other path) is placed under
+// FileRoot/datastore-files instead of the working directory or wherever it
+// points.
+func (ds *Datastore) join(ctx *Context, p string) string {
+	root := path.Clean(ds.Summary.Url)
+	if ctx != nil && ctx.Map != nil && ctx.Map.FileRoot != "" {
+		root = ctx.Map.confine(root)
+	}
+	return path.Join(root, path.Clean("/"+p))
 }
 
 func parseDatastorePath(dsPath string) (*object.DatastorePath, types.BaseMethodFault) {
@@ -174,3 +190,7 @@ func (ds *Datastore) DestroyTask(ctx *Context, req *types.Destroy_Task) soap.Has
 		},
 	}
 }
+
+// DatastoreDir is the directory ds keeps its files under (vcsimulator local
+// change, for tests that check confinement).
+func DatastoreDir(ctx *Context, ds *Datastore) string { return ds.join(ctx, "") }

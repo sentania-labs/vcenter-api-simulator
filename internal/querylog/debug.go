@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	listener "github.com/sentania/vcenter-api-simulator/internal/serve"
 )
 
 // maxDebugBody bounds the scrubbed body written to the log.
@@ -515,11 +518,13 @@ func (c *Capture) debugWrap(next http.Handler) http.Handler {
 		var body []byte
 		cut := false
 		if r.Body != nil {
-			head, _ := io.ReadAll(io.LimitReader(r.Body, maxDebugScan+1))
-			r.Body = struct {
-				io.Reader
-				io.Closer
-			}{io.MultiReader(bytes.NewReader(head), r.Body), r.Body}
+			// the shared copy: no second read, and the layers behind
+			// this one still take it without one
+			head, err := listener.Body(r)
+			if errors.Is(err, listener.ErrBodyTooLarge) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			body = head
 			if len(body) > maxDebugScan {
 				body, cut = body[:maxDebugScan], true

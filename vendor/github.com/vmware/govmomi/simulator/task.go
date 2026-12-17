@@ -125,6 +125,7 @@ func (t *Task) Run(ctx *Context) types.ManagedObjectReference {
 		var fault any
 		if err != nil {
 			state = types.TaskInfoStateError
+			ctx.Map.showFile(err)
 			fault = types.LocalizedMethodFault{
 				Fault:            err,
 				LocalizedMessage: fmt.Sprintf("%T", err),

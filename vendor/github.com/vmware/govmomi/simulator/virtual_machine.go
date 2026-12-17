@@ -1184,7 +1184,9 @@ func (vm *VirtualMachine) createFile(ctx *Context, spec string, name string, reg
 			file = path.Dir(file) // vm.Config.Files.VmPathName can be a directory or full path to .vmx
 		}
 
-		file = path.Join(file, name)
+		// vcsimulator local change: the name (from the VM's name, which a
+		// client sets) cannot climb out of the directory it is joined to
+		file = path.Join(file, path.Clean("/"+name))
 	}
 
 	if register {

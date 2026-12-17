@@ -96,6 +96,37 @@ func HandlerType(s *Simulator, ref types.ManagedObjectReference) string {
 	return ""
 }
 
+// InternalURL is the address of vcsim's own loopback listener.
+func InternalURL(s *Simulator) string {
+	return s.server.URL.Scheme + "://" + s.server.URL.Host
+}
+
+// Home is the instance's temporary directory: every datastore file vcsim
+// writes belongs under it.
+func Home(s *Simulator) string { return s.home }
+
+// SetExtraConfigDirect sets a VM's extraConfig the way the simulator's own
+// build does, without passing vcsim's dispatch.
+func SetExtraConfigDirect(s *Simulator, vm types.ManagedObjectReference, key, value string) {
+	ctx := s.model.Service.Context
+	obj := ctx.Map.Get(vm).(*simulator.VirtualMachine)
+	ctx.WithLock(obj, func() {
+		obj.Config.ExtraConfig = append(obj.Config.ExtraConfig, &types.OptionValue{Key: key, Value: value})
+	})
+}
+
+// DatastoreRoots is the directory each datastore's files resolve under.
+func DatastoreRoots(s *Simulator) []string {
+	ctx := s.model.Service.Context
+	var roots []string
+	for _, obj := range ctx.Map.All("Datastore") {
+		if ds, ok := obj.(*simulator.Datastore); ok {
+			roots = append(roots, simulator.DatastoreDir(ctx, ds))
+		}
+	}
+	return roots
+}
+
 // HandlerCount is the number of update listeners in vcsim's registry.
 func HandlerCount(s *Simulator) int {
 	reg := reflect.ValueOf(s.model.Service.Context.Map).Elem()

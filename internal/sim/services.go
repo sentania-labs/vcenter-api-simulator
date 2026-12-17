@@ -8,13 +8,13 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/sentania/vcenter-api-simulator/internal/serve"
 	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/soap"
@@ -37,8 +37,6 @@ const (
 	licenseCookiePath = "/ls"
 	// licenseValueLength is the observed length of a license cookie value.
 	licenseValueLength = 36
-	// maxLocalSOAPBody bounds the body read for the locally answered services.
-	maxLocalSOAPBody = 32 << 20
 )
 
 // The wire types mirror the observed elements. LoginResponse and LogoutResponse
@@ -230,9 +228,9 @@ func (h *handler) serveLicense(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodPost {
 		return false
 	}
-	body, err := readBody(r, maxLocalSOAPBody)
+	body, err := serve.Body(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		serve.BodyError(w, err)
 		return true
 	}
 	op := soapOperation(body)
@@ -472,21 +470,9 @@ func isSOAPWrapper(local string) bool {
 }
 
 // readBody reads at most limit bytes of a request body.
-func readBody(r *http.Request, limit int64) ([]byte, error) {
-	if r.Body == nil {
-		return nil, nil
-	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, limit))
-	if err != nil {
-		return nil, err
-	}
-	rewind(r, data)
-	return data, nil
-}
-
 func rewind(r *http.Request, body []byte) {
 	if r.Body != nil {
-		r.Body = io.NopCloser(bytes.NewReader(body))
+		serve.SetBody(r, body)
 	}
 }
 

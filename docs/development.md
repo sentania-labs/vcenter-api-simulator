@@ -231,7 +231,7 @@ Go dependencies are checked into `vendor/` using `go mod vendor`, pinned by
 build use this tree. Do not build with `-mod=mod` or `-mod=readonly`: those modes
 bypass the local fix.
 
-There are three functional local dependency changes in govmomi v0.56.2, and a
+There are five functional local dependency changes in govmomi v0.56.2, and a
 list of later collector fixes after them. The
 second is in `simulator/virtual_machine.go`: a `StorageOverridden` field on
 `VirtualMachine` that makes `updateStorage` and `RefreshStorageInfo` return
@@ -270,6 +270,58 @@ has passed or the wait was cancelled. On an upgrade, reapply it if
 upstream still needs it and run the `TestWaitCost` tests (the ContainerView and
 folder-traversal sequence in `internal/sim/testdata/wait_cost_sequence.txt` was
 recorded on the unpatched code) and the `TestVersions` and `TestListView` tests.
+
+The fourth keeps vcsim's files inside the instance's temporary directory, in
+`simulator/datastore.go`, `simulator/registry.go`, `simulator/virtual_machine.go`,
+`simulator/host_datastore_system.go`, `simulator/simulator.go` and
+`simulator/task.go`. The simulator
+sets the new `Registry.FileRoot` to the instance's temporary directory.
+`Datastore.resolve` joins every datastore path through `Datastore.join`, which
+cleans the path from the datastore's root, so a `..` stops at the root, and
+`Registry.confine` places a root outside `FileRoot` under
+`FileRoot/datastore-files`. That covers the display form the simulator shows
+in `summary.url` (`ds:///vmfs/volumes/<id>/`, which vcsim uses as the
+directory and upstream resolves against the working directory) and any
+directory a datastore is given later. `VirtualMachine.createFile` cleans the
+file name it joins (made from the VM's name, which a client sets), and
+`createVsanDatastore` makes its directory under `FileRoot` whatever the
+datacenter is called or `vcsim.home` says. `DatastoreDir` exposes a
+datastore's directory to tests. Searching a generated datastore still answers
+`FileNotFound`, as before. The new `Service.NoFileRoutes` leaves vcsim's
+unauthenticated `/folder`, `/guestFile`, `/nfc` and `/about` routes off its
+mux, and `Service.ConfigureServer` lets the simulator give vcsim's loopback
+listener the API listener's guard and timeouts. `Registry.HandlerFaultString`
+gives a fault from the dispatch hook the text a vCenter sends with it.
+`Registry.showFile` names the file in a file fault, as `Service.call` answers
+it and as a task records it, by its datastore path (`[ds] dir/file`) rather
+than where the simulator keeps it on the host. A wait ending when its client
+disconnects is the collector fix "A wait ends with its request and its
+session" below. On an upgrade, reapply these, list every `os.` call in `simulator/` that takes a
+path and check each is built from `Datastore.resolve`, a confined name or a
+startup path, and run `TestDatastorePathStaysInsideDatastore`,
+`TestEntityNamesStayInsideDatastore`, `TestUnservedPathsAreNotFound`,
+`TestLoopbackListenerLimits`, `TestRefusalsAnswerAsVCenter`,
+`TestFileFaultsNameDatastorePaths`, `TestWaitEndsWhenClientLeaves` and
+`TestPaddedWaitsHoldNothing`.
+
+The fifth is in `simulator/container.go`: container backing is off unless the
+environment sets `VCSIM_CONTAINER_BACKING=1`. Until then `create`,
+`createVolume`, `createBridge`, `copyToGuest` and `copyFromGuest` return an
+error before they run `docker` or a shell, so a `RUN.container` setting that
+reaches a VM by any path runs nothing. The simulator never sets the switch.
+On an upgrade, reapply it, check for new `exec.Command` call sites in
+`simulator/`, and run `TestRunOptionsNeverReachAShell`.
+
+The simulator refuses the rest in vcsim's own dispatch hook, the upstream
+`Registry.Handler` field, which needs no local change: `internal/sim/deny.go`
+refuses the passwordless logins (`LoginByToken`, `LoginBySSPI`, the extension
+logins and `ImpersonateUser`), the file, virtual disk, vStorage, NFC lease,
+OVF, guest operations, datastore-creation and host-adding methods, and any
+option a client sends whose key begins `RUN.`, `guestinfo.` or `vcsim.`. A call
+without a session is left to vcsim, which answers `NotAuthenticated`. On an
+upgrade, compare the method lists there with vcsim's new methods and run
+`TestPasswordlessLoginsRefused`, `TestFileManagersRefused`,
+`TestOvfManagerRefused` and `TestAddHostRefused`.
 
 Later fixes to the vendored property collector, one entry each. On an upgrade,
 reapply each if upstream still needs it and run the tests it names:

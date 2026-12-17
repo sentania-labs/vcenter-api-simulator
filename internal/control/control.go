@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -555,11 +554,10 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body []byte
 	if r.Method == http.MethodPost && r.Body != nil {
 		var err error
-		if body, err = io.ReadAll(io.LimitReader(r.Body, 32<<20)); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		if body, err = serve.Body(r); err != nil {
+			serve.BodyError(w, err)
 			return
 		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
 		if soapSurface {
 			call.Method = activity.SDKMethod(body)
 		}
@@ -584,7 +582,8 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var safeBody string
 	if soapSurface && len(body) > 0 {
 		safeBody = querylog.RedactRequest(r, body)
-		call.Body = safeBody[:min(len(safeBody), activity.MaxBody)]
+		// a copy: a cut of safeBody would keep all of it alive in the log
+		call.Body = strings.Clone(safeBody[:min(len(safeBody), activity.MaxBody)])
 	}
 	if c.paused.Load() {
 		call.Reason = activity.ReasonPaused

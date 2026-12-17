@@ -8,6 +8,7 @@ import (
 
 	"github.com/vmware/govmomi/vim25/xml"
 
+	"github.com/sentania/vcenter-api-simulator/internal/serve"
 	"github.com/sentania/vcenter-api-simulator/internal/signon"
 )
 
@@ -71,9 +72,9 @@ func (h *handler) serveSSOAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if r.URL.Path != ssoAdminPath || r.Method != http.MethodPost {
 		return false
 	}
-	body, err := readBody(r, maxLocalSOAPBody)
+	body, err := serve.Body(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		serve.BodyError(w, err)
 		return true
 	}
 	switch soapOperation(body) {
