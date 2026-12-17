@@ -345,8 +345,8 @@ func TestEmptySnapshotWaitWakes(t *testing.T) {
 		if err := session.NewManager(e.client).Logout(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if r := receive(t, ch, 3*time.Second); !isFault[types.NotAuthenticated](r.err) {
-			t.Fatalf("got %+v, want NotAuthenticated at the cap", r)
+		if r := receive(t, ch, 3*time.Second); !isFault[types.RequestCanceled](r.err) {
+			t.Fatalf("got %+v, want RequestCanceled at the cap", r)
 		}
 	})
 

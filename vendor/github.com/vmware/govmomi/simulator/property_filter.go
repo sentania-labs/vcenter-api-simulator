@@ -72,12 +72,18 @@ func (f *PropertyFilter) collect(ctx *Context) (*types.RetrieveResult, types.Bas
 // update reports whether it forgot what the filter had sent.
 // Local change: it no longer collects (and discards) the filter itself;
 // the wait collects a resynced filter once, for its enters.
-func (f *PropertyFilter) update(ctx *Context) bool {
+// It records in undo how to take that back.
+func (f *PropertyFilter) update(ctx *Context, undo *roundUndo) bool {
 	resynced := false
 	ctx.WithLock(f, func() {
 		if f.sync {
 			f.sync = false
-			clear(f.refs)
+			sent := f.refs
+			f.refs = make(map[types.ManagedObjectReference]struct{})
+			undo.add(func() {
+				f.refs = sent
+				ctx.WithLock(f, func() { f.sync = true })
+			})
 			resynced = true
 		}
 	})

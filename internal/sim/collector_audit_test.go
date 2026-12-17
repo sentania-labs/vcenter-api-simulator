@@ -483,8 +483,8 @@ func TestIncrementalWaitEndsWithItsOwner(t *testing.T) {
 		if err := session.NewManager(e.client).Logout(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if err := answer(t, done); !isFault[types.NotAuthenticated](err) {
-			t.Fatalf("the wait of a logged-out session: err %v, want NotAuthenticated", err)
+		if err := answer(t, done); !isFault[types.RequestCanceled](err) {
+			t.Fatalf("the wait of a logged-out session: err %v, want RequestCanceled", err)
 		}
 		noWaitLeft(t, before)
 	})
@@ -516,4 +516,306 @@ func TestIncrementalWaitEndsWithItsOwner(t *testing.T) {
 		}
 		noWaitLeft(t, before)
 	})
+}
+
+// Tests for the findings of the review of the collector fixes.
+
+// serverWaitsEnd waits until no more than before waits run inside vcsim.
+func serverWaitsEnd(t *testing.T, before int) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); vendoredWaits() > before; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d waits still run in vcsim, want %d", vendoredWaits(), before)
+		}
+	}
+}
+
+// A wait whose client has gone by the time it gets the collector's round
+// takes no page: the next live wait gets it.
+func TestEndedWaitTakesNoPage(t *testing.T) {
+	ctx := context.Background()
+	// holdNext holds the next wait that is about to queue for a round of
+	// the given kind until that wait's context ends, and returns a channel
+	// closed when the wait is held.
+	holdNext := func(t *testing.T, first bool) <-chan struct{} {
+		var once sync.Once
+		held := make(chan struct{})
+		t.Cleanup(simulator.SetWaitRoundHook(func(wait context.Context, f bool) {
+			if f != first {
+				return
+			}
+			mine := false
+			once.Do(func() { mine = true })
+			if mine {
+				close(held)
+				<-wait.Done()
+			}
+		}))
+		return held
+	}
+	setup := func(t *testing.T, seed string) (*env, types.ManagedObjectReference, []types.ManagedObjectReference) {
+		e := start(t, seed)
+		created, err := methods.CreatePropertyCollector(ctx, e.client, &types.CreatePropertyCollector{This: e.client.ServiceContent.PropertyCollector})
+		if err != nil {
+			t.Fatal(err)
+		}
+		vms := e.cl().VMs[:4]
+		var objects []types.ObjectSpec
+		for _, vm := range vms {
+			objects = append(objects, types.ObjectSpec{Obj: vm})
+		}
+		createFilter(t, e.client, created.Returnval, vmNameSpec(objects...))
+		return e, created.Returnval, vms
+	}
+	onePage := func(t *testing.T, c *vim25.Client, pc types.ManagedObjectReference, version string) *types.UpdateSet {
+		t.Helper()
+		r, err := methods.WaitForUpdatesEx(ctx, c, &types.WaitForUpdatesEx{This: pc, Version: version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(1), MaxObjectUpdates: 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Returnval == nil {
+			t.Fatalf("the live wait at version %q got no page", version)
+		}
+		return r.Returnval
+	}
+	// gone starts a wait at version, lets it be held, disconnects its
+	// client and returns once the server has finished it.
+	gone := func(t *testing.T, e *env, pc types.ManagedObjectReference, version string, held <-chan struct{}, meanwhile func()) {
+		t.Helper()
+		before := vendoredWaits()
+		waitCtx, disconnect := context.WithCancel(ctx)
+		defer disconnect()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			methods.WaitForUpdatesEx(waitCtx, e.client, &types.WaitForUpdatesEx{This: pc, Version: version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(30)}})
+		}()
+		select {
+		case <-held:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the wait did not reach its round")
+		}
+		meanwhile()
+		disconnect()
+		<-done
+		serverWaitsEnd(t, before)
+	}
+
+	t.Run("a page pending when it arrives", func(t *testing.T) {
+		e, pc, vms := setup(t, "review-gone-first")
+		page := onePage(t, e.client, pc, "")
+		entered := 1
+		held := holdNext(t, true)
+		gone(t, e, pc, page.Version, held, func() {})
+		for page.Truncated != nil && *page.Truncated {
+			page = onePage(t, e.client, pc, page.Version)
+			entered += len(page.FilterSet[0].ObjectSet)
+		}
+		if entered != len(vms) {
+			t.Fatalf("the live client got %d of the snapshot's %d objects", entered, len(vms))
+		}
+	})
+	t.Run("a page left while it queued", func(t *testing.T) {
+		e, pc, vms := setup(t, "review-gone-round")
+		version, _ := waitOnce(t, e.client, pc, "")
+		held := holdNext(t, false)
+		var page *types.UpdateSet
+		gone(t, e, pc, version, held, func() {
+			rename(t, e.client, vms[0], "review-gone-a")
+			rename(t, e.client, vms[1], "review-gone-b")
+			page = onePage(t, e.client, pc, version)
+			if page.Truncated == nil || !*page.Truncated {
+				t.Fatalf("the first page of two renames is not truncated: %+v", page)
+			}
+		})
+		rest := onePage(t, e.client, pc, page.Version)
+		if len(rest.FilterSet) != 1 || len(rest.FilterSet[0].ObjectSet) != 1 || rest.FilterSet[0].ObjectSet[0].Obj == page.FilterSet[0].ObjectSet[0].Obj {
+			t.Fatalf("the second page: got %+v, want the other renamed VM", rest)
+		}
+	})
+}
+
+// A filter that faults does not cost the other filters what the failed wait
+// had collected: once the bad filter is gone, the same version gets it.
+func TestFilterFaultLosesNoUpdate(t *testing.T) {
+	e := start(t, "review-filter-fault")
+	ctx := context.Background()
+	pc := e.client.ServiceContent.PropertyCollector
+	a, b, c := e.cl().VMs[0], e.cl().VMs[1], e.cl().VMs[2]
+	createFilter(t, e.client, pc, vmNameSpec(types.ObjectSpec{Obj: a}))
+	version, got := waitOnce(t, e.client, pc, "")
+	wantKinds(t, "snapshot", got, a, types.ObjectUpdateKindEnter)
+
+	createFilter(t, e.client, pc, vmNameSpec(types.ObjectSpec{Obj: b}))
+	view, err := methods.CreateListView(ctx, e.client, &types.CreateListView{This: *e.client.ServiceContent.ViewManager, Obj: []types.ManagedObjectReference{c}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := createFilter(t, e.client, pc, vmNameSpec(throughListView(view.Returnval)))
+	if _, err := methods.DestroyView(ctx, e.client, &types.DestroyView{This: view.Returnval}); err != nil {
+		t.Fatal(err)
+	}
+	rename(t, e.client, a, "review-fault-renamed")
+	opts := &types.WaitOptions{MaxWaitSeconds: types.NewInt32(2)}
+	if r, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{This: pc, Version: version, Options: opts}); !isFault[types.ManagedObjectNotFound](err) {
+		t.Fatalf("with a filter over a destroyed view: got %+v (err %v), want ManagedObjectNotFound", r, err)
+	}
+	if _, err := methods.DestroyPropertyFilter(ctx, e.client, &types.DestroyPropertyFilter{This: bad}); err != nil {
+		t.Fatal(err)
+	}
+	_, got = waitOnce(t, e.client, pc, version)
+	wantKinds(t, "the healthy new filter", got, b, types.ObjectUpdateKindEnter)
+	wantKinds(t, "the change before the fault", got, a, types.ObjectUpdateKindModify)
+}
+
+// A resync that was dispatched before its session logged out does not put
+// the session's collector and filters back among the update listeners.
+func TestResyncAfterLogoutListensToNothing(t *testing.T) {
+	e := start(t, "review-resync-logout")
+	listeners := sim.HandlerCount(e.sim)
+	other, _ := secondSession(t, e)
+	pc := other.ServiceContent.PropertyCollector
+	createFilter(t, other, pc, vmNameSpec(types.ObjectSpec{Obj: e.cl().VMs[0]}))
+	waitOnce(t, other, pc, "")
+	if n := sim.HandlerCount(e.sim); n <= listeners {
+		t.Fatalf("%d update listeners after a snapshot, want more than %d", n, listeners)
+	}
+
+	admitted, logout := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	t.Cleanup(sim.SetResyncHook(func() {
+		once.Do(func() {
+			close(admitted)
+			<-logout
+		})
+	}))
+	done := make(chan error, 1)
+	go func() {
+		_, err := methods.WaitForUpdatesEx(context.Background(), other, &types.WaitForUpdatesEx{This: pc, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(2)}})
+		done <- err
+	}()
+	<-admitted
+	if err := session.NewManager(e.client).TerminateSession(context.Background(), []string{sessionKey(t, other)}); err != nil {
+		t.Fatal(err)
+	}
+	close(logout)
+	if err := <-done; !isFault[types.RequestCanceled](err) {
+		t.Errorf("the resync of an ended session: err %v, want RequestCanceled", err)
+	}
+	if n := sim.HandlerCount(e.sim); n != listeners {
+		t.Fatalf("%d update listeners after the session ended, want the %d from before it", n, listeners)
+	}
+}
+
+func sessionKey(t *testing.T, c *vim25.Client) string {
+	t.Helper()
+	s, err := session.NewManager(c).UserSession(context.Background())
+	if err != nil || s == nil {
+		t.Fatalf("session: %+v (err %v)", s, err)
+	}
+	return s.Key
+}
+
+// A terminated session's collectors and filters, the ones it created as
+// well as its default collector, stop listening, as on logout.
+func TestTerminatedSessionListensToNothing(t *testing.T) {
+	e := start(t, "review-terminate")
+	ctx := context.Background()
+	listeners := sim.HandlerCount(e.sim)
+	other, _ := secondSession(t, e)
+	created, err := methods.CreatePropertyCollector(ctx, other, &types.CreatePropertyCollector{This: other.ServiceContent.PropertyCollector})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pc := range []types.ManagedObjectReference{other.ServiceContent.PropertyCollector, created.Returnval} {
+		createFilter(t, other, pc, vmNameSpec(types.ObjectSpec{Obj: e.cl().VMs[0]}))
+		waitOnce(t, other, pc, "")
+	}
+	if err := session.NewManager(e.client).TerminateSession(ctx, []string{sessionKey(t, other)}); err != nil {
+		t.Fatal(err)
+	}
+	if n := sim.HandlerCount(e.sim); n != listeners {
+		t.Fatalf("%d update listeners after the session was terminated, want the %d from before it", n, listeners)
+	}
+}
+
+// A read of a collector's filter property while its filters are created and
+// destroyed sees a list of its own. Run with -race.
+func TestFilterPropertyReadDuringChurn(t *testing.T) {
+	e := start(t, "review-filter-read")
+	ctx := context.Background()
+	created, err := methods.CreatePropertyCollector(ctx, e.client, &types.CreatePropertyCollector{This: e.client.ServiceContent.PropertyCollector})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := created.Returnval
+	spec := vmNameSpec(types.ObjectSpec{Obj: e.cl().VMs[0]})
+	createFilter(t, e.client, pc, spec)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer close(stop)
+		for i := 0; i < 150; i++ {
+			f, err := methods.CreateFilter(ctx, e.client, &types.CreateFilter{This: pc, Spec: spec})
+			if err != nil {
+				t.Errorf("create: %v", err)
+				return
+			}
+			if _, err := methods.DestroyPropertyFilter(ctx, e.client, &types.DestroyPropertyFilter{This: f.Returnval}); err != nil {
+				t.Errorf("destroy: %v", err)
+				return
+			}
+		}
+	})
+	for i := 0; i < 2; i++ {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				r, err := methods.RetrievePropertiesEx(ctx, e.client, &types.RetrievePropertiesEx{This: e.client.ServiceContent.PropertyCollector, SpecSet: []types.PropertyFilterSpec{{
+					PropSet:   []types.PropertySpec{{Type: "PropertyCollector", PathSet: []string{"filter"}}},
+					ObjectSet: []types.ObjectSpec{{Obj: pc}},
+				}}})
+				if err != nil {
+					t.Errorf("read: %v", err)
+					return
+				}
+				seen := map[types.ManagedObjectReference]bool{}
+				for _, o := range r.Returnval.Objects {
+					for _, p := range o.PropSet {
+						for _, f := range p.Val.(types.ArrayOfManagedObjectReference).ManagedObjectReference {
+							if seen[f] {
+								t.Errorf("filter %s is listed twice", f)
+							}
+							seen[f] = true
+						}
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// A paged retrieval nobody continues is released when its token's lifetime
+// ends, with no other call on its collector.
+func TestAbandonedRetrievalIsReleased(t *testing.T) {
+	t.Cleanup(simulator.SetRetrieveTokenLifetime(50 * time.Millisecond))
+	e := start(t, "review-abandoned")
+	var objects []types.ObjectSpec
+	for _, vm := range e.cl().VMs[:4] {
+		objects = append(objects, types.ObjectSpec{Obj: vm})
+	}
+	held := sim.AbandonedRetrieval(e.sim, vmNameSpec(objects...))
+	if n := held(); n != 1 {
+		t.Fatalf("the collector holds %d tokens after a paged retrieval, want 1", n)
+	}
+	for deadline := time.Now().Add(2 * time.Second); held() != 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the collector still holds %d tokens long after their lifetime", held())
+		}
+	}
 }

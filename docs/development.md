@@ -322,10 +322,47 @@ reapply each if upstream still needs it and run the tests it names:
   on the background context, so an incremental wait went on, ticking every
   20 ms, after its client had disconnected and logged out. Its context is now
   a child of the caller's `Context` and ends with the HTTP request, and the
-  loop answers `NotAuthenticated` once the request's session is gone. A wait
+  loop answers `RequestCanceled` once the request's session is gone (the
+  fault the API documents for a session closed after the call was received;
+  `internal/sim` answers a parked wait the same way). A wait
   ended by its context answers without an update. `internal/sim` passes a
   context that also ends when the simulator closes (`untilClosed`). Test:
   `TestIncrementalWaitEndsWithItsOwner`.
+- **A wait that ended takes no page** (`simulator/property_collector.go`,
+  `firstRound`, `waitRound`). A wait could lose its client, or pass its
+  deadline, while it queued for `round`, and then took the pending page or
+  the updates that the next live wait should have had. Both rounds now check
+  the wait's context and its request (`waitEnded`) after they get the lock.
+  `SetWaitRoundHook` lets a test hold a wait just before it queues. Test:
+  `TestEndedWaitTakesNoPage`.
+- **A filter's fault costs the other filters nothing**
+  (`simulator/property_collector.go`, `simulator/property_filter.go`). A
+  fault in one filter discards the round's answer, but the filters before it
+  had marked their objects sent and the round's updates were dropped.
+  `roundUndo` records what a round marks (`applyFilter`, `PropertyFilter.update`,
+  a leave) and takes it back on a fault, and `waitRound` puts the updates
+  back. Test: `TestFilterFaultLosesNoUpdate`.
+- **Listeners end with their session**
+  (`simulator/session_manager.go`, `simulator/property_collector.go`).
+  `Logout` and `TerminateSession` (which the idle sign-out in `internal/sim`
+  uses) share `endSession`: it forgets the session and then removes the
+  listeners of its collectors and filters. `Context.AddSessionHandler`
+  registers a listener only while the request's session exists, under the
+  session lock, so a request that was dispatched before its session ended
+  cannot add one afterwards; `Listen`, `CreateFilter` and `internal/sim`'s
+  `addFilterListener` use it, and a first wait that cannot listen answers
+  `RequestCanceled`. Tests: `TestResyncAfterLogoutListensToNothing`,
+  `TestTerminatedSessionListensToNothing`.
+- **A property read gets a copy of the filter list**
+  (`simulator/property_collector.go`, `Get`; `internal/sim` returns it from
+  its own `Get`). The read used the live collector and its filter slice while
+  filters were created and destroyed. Test, with `-race`:
+  `TestFilterPropertyReadDuringChurn`.
+- **Unused tokens expire on an idle collector**
+  (`simulator/property_collector.go`, `sweepLater`). Expired pages were only
+  dropped by the collector's next retrieval call. A timer per collector, set
+  when a page is stored, now drops them. Test:
+  `TestAbandonedRetrievalIsReleased`.
 
 View re-entry (a ListView filter still collects its whole view when the view
 changes) and XML copy reduction remain separate follow-ups.

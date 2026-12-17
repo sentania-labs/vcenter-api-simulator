@@ -43,6 +43,8 @@ type PropertyCollector struct {
 	// Local change: the continuation pages of this collector's
 	// retrievals, by token; mu guards it.
 	pages map[string]retrievePropertiesExPage
+	// sweeping is set while the timer that expires pages runs.
+	sweeping bool
 }
 
 func NewPropertyCollector(ref types.ManagedObjectReference) object.Reference {
@@ -80,8 +82,11 @@ func (pc *PropertyCollector) listener(ctx *Context) collectorListener {
 	return collectorListener{pc, collectorListenerKey(ctx.Map, session, pc.Self)}
 }
 
-// Listen registers pc for the inventory's creates, changes and removals.
-func (pc *PropertyCollector) Listen(ctx *Context) { ctx.Map.AddHandler(pc.listener(ctx)) }
+// Listen registers pc for the inventory's creates, changes and removals,
+// and reports whether it did: not for a session that has ended.
+func (pc *PropertyCollector) Listen(ctx *Context) bool {
+	return ctx.AddSessionHandler(pc.listener(ctx))
+}
 
 // Unlisten removes the listener of pc's reference and session.
 func (pc *PropertyCollector) Unlisten(ctx *Context) { ctx.Map.RemoveHandler(pc.listener(ctx)) }
@@ -623,7 +628,7 @@ func (pc *PropertyCollector) CreateFilter(ctx *Context, c *types.CreateFilter) s
 		Returnval: filter.Self,
 	}
 
-	ctx.Map.AddHandler(filter)
+	ctx.AddSessionHandler(filter)
 
 	return body
 }
@@ -711,7 +716,33 @@ func (pc *PropertyCollector) storePage(page retrievePropertiesExPage) string {
 		pc.pages = make(map[string]retrievePropertiesExPage)
 	}
 	pc.pages[token] = page
+	pc.sweepLater()
 	return token
+}
+
+// sweepLater starts the timer that forgets the pages nobody used for the
+// token lifetime, unless it runs or there are none. Call it holding mu.
+// Local change: pages only expired on the collector's next retrieval call, so
+// an idle collector kept an abandoned result.
+func (pc *PropertyCollector) sweepLater() {
+	if pc.sweeping || len(pc.pages) == 0 {
+		return
+	}
+	lifetime := time.Duration(retrieveTokenLifetime.Load())
+	next := time.Now().Add(lifetime)
+	for _, page := range pc.pages {
+		if due := page.stored.Add(lifetime); due.Before(next) {
+			next = due
+		}
+	}
+	pc.sweeping = true
+	time.AfterFunc(time.Until(next)+time.Millisecond, func() {
+		pc.mu.Lock()
+		defer pc.mu.Unlock()
+		pc.sweeping = false
+		pc.expirePages(time.Now())
+		pc.sweepLater()
+	})
 }
 
 // takePage returns and forgets the page of token.
@@ -722,6 +753,14 @@ func (pc *PropertyCollector) takePage(token string) (retrievePropertiesExPage, b
 	page, ok := pc.pages[token]
 	delete(pc.pages, token)
 	return page, ok
+}
+
+// RetrieveTokens is the number of continuation tokens pc holds. It does not
+// expire any.
+func (pc *PropertyCollector) RetrieveTokens() int {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return len(pc.pages)
 }
 
 // expirePages forgets the pages older than the token lifetime. Call it
@@ -900,6 +939,13 @@ func (pc *PropertyCollector) Filters() []types.ManagedObjectReference {
 	return append([]types.ManagedObjectReference(nil), pc.Filter...)
 }
 
+// Get returns the collector's properties with a filter list of their own,
+// for a property read. Local change: the read took the collector itself and
+// read its filter list while CreateFilter and DestroyPropertyFilter wrote it.
+func (pc *PropertyCollector) Get() mo.Reference {
+	return &mo.PropertyCollector{Self: pc.Self, Filter: pc.Filters()}
+}
+
 // RenameFilter replaces old with ref in the collector's filter list.
 // Local change.
 func (pc *PropertyCollector) RenameFilter(old, ref types.ManagedObjectReference) {
@@ -956,12 +1002,29 @@ func (pc *PropertyCollector) RemoveObject(_ *Context, ref types.ManagedObjectRef
 }
 
 func (pc *PropertyCollector) apply(ctx *Context, update *types.UpdateSet) types.BaseMethodFault {
+	var undo roundUndo
 	for _, filter := range pc.ownFilters(ctx) {
-		if fault := pc.applyFilter(ctx, update, filter.Self, filter); fault != nil {
+		if fault := pc.applyFilter(ctx, update, filter.Self, filter, &undo); fault != nil {
+			undo.run()
 			return fault
 		}
 	}
 	return nil
+}
+
+// roundUndo takes back what a round recorded in its filters as sent. Local
+// change: a filter's fault discards the round's whole answer, but the filters
+// before it had already marked their objects sent, so the client never got
+// them.
+type roundUndo []func()
+
+func (u *roundUndo) add(f func()) { *u = append(*u, f) }
+
+func (u *roundUndo) run() {
+	for i := len(*u) - 1; i >= 0; i-- {
+		(*u)[i]()
+	}
+	*u = nil
 }
 
 // hasUncollected reports whether one of filters has never been collected.
@@ -977,12 +1040,14 @@ func hasUncollected(filters []*PropertyFilter) bool {
 
 // applyFilter adds to update the objects filter matches and has not sent.
 // Local change: apply's loop body, so that a wait can re-collect one filter.
-func (pc *PropertyCollector) applyFilter(ctx *Context, update *types.UpdateSet, ref types.ManagedObjectReference, filter *PropertyFilter) types.BaseMethodFault {
+func (pc *PropertyCollector) applyFilter(ctx *Context, update *types.UpdateSet, ref types.ManagedObjectReference, filter *PropertyFilter, undo *roundUndo) types.BaseMethodFault {
 	res, fault := filter.collect(ctx)
 	if fault != nil {
 		return fault
 	}
-	filter.uncollected.Store(false)
+	if filter.uncollected.CompareAndSwap(true, false) {
+		undo.add(func() { filter.uncollected.Store(true) })
+	}
 
 	fu := types.PropertyFilterUpdate{
 		Filter: ref,
@@ -1011,6 +1076,11 @@ func (pc *PropertyCollector) applyFilter(ctx *Context, update *types.UpdateSet, 
 
 	if len(fu.ObjectSet) != 0 {
 		update.FilterSet = append(update.FilterSet, fu)
+		undo.add(func() {
+			for _, ou := range fu.ObjectSet {
+				delete(filter.refs, ou.Obj)
+			}
+		})
 	}
 	return nil
 }
@@ -1054,6 +1124,29 @@ func pageUpdateSet(update *types.UpdateSet, max int) *types.UpdateSet {
 // > to something less than maxObjectUpdates.
 // Seems to be "may" == "will" and the default max is 100.
 const defaultMaxObjectUpdates = 100 // vCenter's default
+
+// waitRoundHook, set only by tests, runs in a wait that is about to queue
+// for the collector's round, with the wait's context; first is the round a
+// wait starts with.
+var waitRoundHook atomic.Pointer[func(wait context.Context, first bool)]
+
+// SetWaitRoundHook sets the hook and returns a func that removes it.
+func SetWaitRoundHook(f func(wait context.Context, first bool)) func() {
+	waitRoundHook.Store(&f)
+	return func() { waitRoundHook.Store(nil) }
+}
+
+func beforeRound(wait context.Context, first bool) {
+	if hook := waitRoundHook.Load(); hook != nil {
+		(*hook)(wait, first)
+	}
+}
+
+// waitEnded reports whether the wait's context, or the request it answers,
+// has ended. The request's end reaches the wait's context a moment later.
+func waitEnded(ctx *Context, wait context.Context) bool {
+	return wait.Err() != nil || ctx.req != nil && ctx.req.Context().Err() != nil
+}
 
 // errWaitCanceled is the cause of a wait ended by CancelWaitForUpdates.
 var errWaitCanceled = errors.New("wait canceled")
@@ -1101,7 +1194,7 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 		Returnval: set,
 	}
 
-	if pc.firstRound(ctx, r, body, set, maxObject) {
+	if pc.firstRound(ctx, wait, r, body, set, maxObject) {
 		return body
 	}
 
@@ -1132,15 +1225,14 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 				continue
 			}
 			// Local change: a wait whose session logged out, or was
-			// terminated, ends as a request without a session does.
-			if ctx.req != nil && ctx.Session != nil {
-				if _, ok := ctx.Map.SessionManager().getSession(ctx.Session.Key); !ok {
-					body.Fault_ = Fault("", new(types.NotAuthenticated))
-					body.Res = nil
-					return body
-				}
+			// terminated, ends with RequestCanceled, the fault the API
+			// documents for a session closed after the call was received.
+			if !ctx.sessionAlive() {
+				body.Fault_ = Fault("", new(types.RequestCanceled))
+				body.Res = nil
+				return body
 			}
-			if pc.waitRound(ctx, body, set, maxObject) {
+			if pc.waitRound(ctx, wait, body, set, maxObject) {
 				return body
 			}
 			if oneUpdate {
@@ -1155,10 +1247,17 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 // with the current state, and reports whether it did. Local change: it was
 // inline in WaitForUpdatesEx; it runs under round, so that concurrent waits
 // do not share a page or a first collection.
-func (pc *PropertyCollector) firstRound(ctx *Context, r *types.WaitForUpdatesEx, body *methods.WaitForUpdatesExBody, set *types.UpdateSet, maxObject int) bool {
+func (pc *PropertyCollector) firstRound(ctx *Context, wait context.Context, r *types.WaitForUpdatesEx, body *methods.WaitForUpdatesExBody, set *types.UpdateSet, maxObject int) bool {
+	beforeRound(wait, true)
 	pc.round.Lock()
 	defer pc.round.Unlock()
 
+	// Local change: a wait that ended while it queued for the round (its
+	// client gone, its deadline passed, cancelled) takes nothing; the
+	// loop answers it. It took the next page from the waits still alive.
+	if waitEnded(ctx, wait) {
+		return false
+	}
 	if pc.takePending(body, maxObject) {
 		return true
 	}
@@ -1166,7 +1265,13 @@ func (pc *PropertyCollector) firstRound(ctx *Context, r *types.WaitForUpdatesEx,
 		return false
 	}
 
-	pc.Listen(ctx) // Listen for create, update, delete of managed objects
+	// Listen for create, update, delete of managed objects. Local change:
+	// not for a session that ended since the request was dispatched.
+	if !pc.Listen(ctx) {
+		body.Fault_ = Fault("", new(types.RequestCanceled))
+		body.Res = nil
+		return true
+	}
 	// Collect current state
 	if fault := pc.apply(ctx, set); fault != nil {
 		body.Fault_ = Fault("", fault)
@@ -1195,10 +1300,16 @@ func (pc *PropertyCollector) takePending(body *methods.WaitForUpdatesExBody, max
 // a fault. Local change: it was the body of WaitForUpdatesEx's loop; it
 // runs under round, and a wait that finds a page another wait left pending
 // answers that page.
-func (pc *PropertyCollector) waitRound(ctx *Context, body *methods.WaitForUpdatesExBody, set *types.UpdateSet, maxObject int) bool {
+func (pc *PropertyCollector) waitRound(ctx *Context, wait context.Context, body *methods.WaitForUpdatesExBody, set *types.UpdateSet, maxObject int) bool {
+	beforeRound(wait, false)
 	pc.round.Lock()
 	defer pc.round.Unlock()
 
+	// Local change: as in firstRound, a wait that ended while it queued
+	// takes no page and no updates.
+	if waitEnded(ctx, wait) {
+		return false
+	}
 	if pc.takePending(body, maxObject) {
 		return true
 	}
@@ -1217,16 +1328,24 @@ func (pc *PropertyCollector) waitRound(ctx *Context, body *methods.WaitForUpdate
 
 	tracef("%s: applying %d updates to %d filters", pc.Self, len(updates), len(filters))
 
+	// Local change: what the round marks sent is taken back, and its
+	// updates kept for the next round, if a filter's fault discards the
+	// answer.
+	var undo roundUndo
 	for _, filter := range filters {
 		f := filter.Self
-		resynced := filter.update(ctx)
+		resynced := filter.update(ctx, &undo)
 		fu := types.PropertyFilterUpdate{Filter: f}
 
 		// Local change: collect this filter once for the round, and
 		// only if the updates can have added objects to it, instead
 		// of collecting every filter for every update.
 		if filter.uncollected.Load() || resynced || filter.mayGain(ctx, updates) {
-			if fault := pc.applyFilter(ctx, set, f, filter); fault != nil {
+			if fault := pc.applyFilter(ctx, set, f, filter, &undo); fault != nil {
+				undo.run()
+				pc.mu.Lock()
+				pc.updates = append(updates, pc.updates...)
+				pc.mu.Unlock()
 				body.Fault_ = Fault("", fault)
 				body.Res = nil
 				return true
@@ -1252,6 +1371,7 @@ func (pc *PropertyCollector) waitRound(ctx *Context, body *methods.WaitForUpdate
 					continue
 				}
 				delete(filter.refs, update.Obj)
+				undo.add(func() { filter.refs[update.Obj] = struct{}{} })
 				fu.ObjectSet = append(fu.ObjectSet, update)
 			}
 		}

@@ -99,12 +99,13 @@ func (p *propertyCollector) delegate() *simulator.PropertyCollector {
 	return &p.PropertyCollector
 }
 
-// Property reads must see the live delegate's filter list, including filters
-// destroyed directly through their stable references.
+// Property reads see the live delegate's filter list, including filters
+// destroyed directly through their stable references, as a copy: the read
+// goes on after this returns, while filters are created and destroyed.
 func (p *propertyCollector) Get() mo.Reference {
 	p.stateMu.RLock()
 	defer p.stateMu.RUnlock()
-	return p.delegate()
+	return p.delegate().Get()
 }
 
 // Cancellation can arrive while a wait is in progress. Keep the delegate
@@ -199,11 +200,12 @@ func addFilterListener(ctx *simulator.Context, f *simulator.PropertyFilter) {
 		}
 		ctx.WithLock(view, func() { l.members[set.Obj] = memberSet(view.View) })
 	}
+	// Neither is registered for a session that has ended.
 	if l == nil {
-		ctx.Map.AddHandler(f)
+		ctx.AddSessionHandler(f)
 		return
 	}
-	ctx.Map.AddHandler(l)
+	ctx.AddSessionHandler(l)
 }
 
 func (p *propertyCollector) DestroyPropertyCollector(ctx *simulator.Context, req *types.DestroyPropertyCollector) soap.HasFault {
@@ -348,6 +350,9 @@ func (p *propertyCollector) WaitForUpdatesEx(ctx *simulator.Context, req *types.
 func (p *propertyCollector) waitForUpdatesEx(ctx *simulator.Context, req *types.WaitForUpdatesEx) soap.HasFault {
 	var wake wakeups
 	if req.Version == "" {
+		if hook := resyncHook.Load(); hook != nil {
+			(*hook)()
+		}
 		// A resync must not queue behind an orphaned incremental long poll.
 		// Serialize delegate replacement and the snapshot, and cancel the
 		// old delegate's waits; an incremental wait runs without this lock.
@@ -430,7 +435,7 @@ func (p *propertyCollector) park(ctx *simulator.Context, req *types.WaitForUpdat
 		select {
 		case <-timer.C:
 			if !sessionActive(ctx) {
-				return notAuthenticated()
+				return sessionClosed()
 			}
 			return empty
 		case <-closed:
@@ -442,7 +447,7 @@ func (p *propertyCollector) park(ctx *simulator.Context, req *types.WaitForUpdat
 				(*hook)()
 			}
 			if !sessionActive(ctx) {
-				return notAuthenticated()
+				return sessionClosed()
 			}
 			// The same steps as a first wait, without cancelling this one.
 			// A destroy or cancel that came meanwhile wins: a destroy
@@ -486,8 +491,10 @@ func (p *propertyCollector) wakeOutcome(req *types.WaitForUpdatesEx, wake wakeup
 	}
 }
 
-func notAuthenticated() soap.HasFault {
-	return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.NotAuthenticated))}
+// sessionClosed answers a wait whose session ended after the call was
+// received: RequestCanceled, as the API documents it.
+func sessionClosed() soap.HasFault {
+	return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.RequestCanceled))}
 }
 
 // closedChannel is the simulator's close signal, held by the default
@@ -572,6 +579,10 @@ func shapeUpdates(ctx *simulator.Context, update *types.UpdateSet) {
 // filterWakeHook, set only by tests, runs after a parked wait chose a
 // filter wake and before it takes the snapshot again.
 var filterWakeHook atomic.Pointer[func()]
+
+// resyncHook, set only by tests, runs in an empty-version wait before it
+// restarts the collector.
+var resyncHook atomic.Pointer[func()]
 
 // versionState numbers the update sets one collector delivers, as vCenter
 // does: the truncated pages of a set started with an empty version carry
