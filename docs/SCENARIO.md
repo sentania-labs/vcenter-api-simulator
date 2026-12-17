@@ -79,7 +79,7 @@ vCenter identity, so give each its own. Every identity a client keys on (the vCe
 uuids, host node and hardware uuids, disk vsanUuids and ScsiLun uuids, VM
 uuids and instanceUuids, VM namespace paths) is derived, never stored: a
 UUID v5 of (namespace, kind, serial). The namespace comes from `seed`; the
-serial comes from the **identity registry**, `<data>/registry.json`, which
+serial comes from the **identity registry** in `<data>/console.json`, which
 maps every entity's logical key (`host/dc-01/cluster-03/esx02`) to the
 serial it was first given. Serials are never reused.
 
@@ -362,7 +362,7 @@ simulator started, the same on every start, so a tool never takes it for newly
 provisioned (idle-VM detection skips new VMs); a VM Activity adds is made now. A role does not
 follow Activity's CPU and memory dials, and Activity does not power off, remove
 or back up a VM with a role, so a role lasts while Activity runs. Each old
-snapshot gets its own reserved identity range in `registry.json`, so its MoRef
+snapshot gets its own reserved identity range in the registry, so its MoRef
 stays stable across restarts even after Activity adds or removes VMs (a data
 directory created with `oldSnapshots` on an earlier build of this branch gets
 new snapshot MoRefs once on first start, with all other identities unchanged). A snapshot's
@@ -474,8 +474,8 @@ the source cluster.
 The console (`-admin`, default `http://127.0.0.1:9090/`) edits the same
 model without touching the file. Each change is made when its button is
 pressed, or at a time later the same day. The served
-scenario is saved in `<data>/console.json` without the `auth` and `tls`
-sections. Console user changes are stored separately as password hashes in
+scenario is saved with its identity registry in `<data>/console.json` without
+the `auth` and `tls` sections. Console user changes are stored separately as password hashes in
 `<data>/vcenter-users.json`; they take precedence over scenario and environment
 credentials until the scenario file changes (accounts made when the deployment
 supplies none are kept even then). Changing or removing a user ends
@@ -528,7 +528,7 @@ later the same day, like any other console change. Its control API is
 - **It is a scenario file.** The downloaded document passed to `-scenario`
   builds the same environment: the same objects and names. Ids come from the
   identity registry, so to keep every id, start with this simulator's
-  `registry.json` beside it. On an empty data directory an object that was
+  `console.json` in the data directory. On an empty data directory an object that was
   never removed, replaced or added back gets the same ids; others may not.
 - **Applying it unchanged does nothing**: no rebuild, no history entry.
 - **Checking.** The scenario's own rules apply, and a setting the format does

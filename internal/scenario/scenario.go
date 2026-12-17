@@ -511,6 +511,9 @@ func Parse(b []byte) (*Scenario, error) {
 	case line > 0:
 		return nil, fmt.Errorf("scenario: line %d: this is a second document (after ---); give one document only", line)
 	}
+	if err := checkNumbers(b); err != nil {
+		return nil, err
+	}
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}

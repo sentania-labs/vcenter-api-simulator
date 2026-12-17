@@ -12,7 +12,7 @@ one session store and one model of the environment.
 | Part | Package | What it does |
 |---|---|---|
 | Topology | `internal/scenario`, `internal/topology` | Turns the [scenario file](SCENARIO.md) into one model of datacenters, clusters, hosts, VMs and storage. Each generated cluster draws its own counts from the seed |
-| Identity registry | `internal/registry` | `registry.json` maps each entity's key to a serial that is never reused. UUIDs are UUID v5 of (seed, kind, serial). MoRefs are reserved the same way |
+| Identity registry | `internal/registry` | The registry in `console.json` maps each entity's key to a serial that is never reused. UUIDs are UUID v5 of (seed, kind, serial). MoRefs are reserved the same way |
 | vCenter | `internal/sim` | Builds the vcsim inventory in registry order and shapes properties after a trimmed capture of a real vCenter 9.1.1. Enforces accounts. Answers the REST, lookup, sign-on, token and license requests |
 | vSAN and performance | `internal/vsanhealth`, `internal/perf`, `internal/catalog` | Performance values are a pure function of (telemetry seed, entity, counter, time bucket) inside the range the capture showed. Nothing is stored per sample |
 | Sign-on key | `internal/signon` | The RSA key the token service signs with. Made on first use |

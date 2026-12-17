@@ -268,6 +268,12 @@ func ReadDocumentRefusing(b []byte, refuse map[string]string) (*Scenario, *Doc, 
 	dec.KnownFields(true)
 	err := dec.Decode(&s)
 	if err == nil {
+		if probs := numberProblems(top); len(probs) > 0 {
+			for i := range probs {
+				probs[i].Key = d.pathAt(probs[i].Line)
+			}
+			return nil, d, Capped(probs)
+		}
 		return &s, d, nil
 	}
 	var te *yaml.TypeError

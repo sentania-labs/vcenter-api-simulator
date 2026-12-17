@@ -73,7 +73,7 @@ func TestAddVMSaysWhatCouldNotBeSaved(t *testing.T) {
 		survives  bool
 		want, not string
 	}{
-		{"the VM", "console.json.tmp", false, "The new VM could not be saved", "Activity's record"},
+		{"the VM", "console.json.previous", false, "The new VM could not be saved", "Activity's record"},
 		{"Activity's record", "life.json.tmp", true, "Activity's record of it could not be saved", "will be gone"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -85,8 +85,12 @@ func TestAddVMSaysWhatCouldNotBeSaved(t *testing.T) {
 				t.Fatalf("the state file is %s", c.statePath())
 			}
 			before := len(vmNamesOf(c))
+			// the state file is written under a random name, so its save is
+			// made to fail where it keeps the previous generation
 			tmp := filepath.Join(dir, tc.tmp)
-			if err := os.Symlink("/dev/full", tmp); err != nil {
+			if tc.tmp == "console.json.previous" {
+				obstructPreviousState(t, dir)
+			} else if err := os.Symlink("/dev/full", tmp); err != nil {
 				t.Fatal(err)
 			}
 			out, err := c.ActivityDoNow(c.applied().topo.Clusters()[0].Key, life.Adds, true)
