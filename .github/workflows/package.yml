@@ -232,7 +232,9 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           helm package charts/vcenter-api-simulator --version "$version" --app-version "$version" --destination "$RUNNER_TEMP"
-      - uses: sentania-labs/.github/.github/actions/tag-to-release@v1
+      # Pinned by commit like every other action: this job can write to the
+      # repository. It is the commit v1 named when v0.7.1 was released.
+      - uses: sentania-labs/.github/.github/actions/tag-to-release@59c808586db0cf6ab005d0379bd587600062542b # v1
       - name: attach chart to release
         env:
           GH_TOKEN: ${{ github.token }}
