@@ -69,6 +69,7 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 	if err != nil {
 		return false, err
 	}
+	dropUnusedVMSizes(nr)
 	c.reg = newReg
 	c.carryLife(old, nr, newReg != nil && (freshRegistry || next.Seed != old.sc.Seed))
 	c.cur.Store(nr)
