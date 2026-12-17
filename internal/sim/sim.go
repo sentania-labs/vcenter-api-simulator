@@ -398,6 +398,25 @@ func (s *Simulator) runReserved(ctx *simulator.Context, serial int, fn func() er
 	return nil
 }
 
+// builds reports whether this build makes the entity of a serial: one of
+// its steps, or an old snapshot that already has a serial.
+func (s *Simulator) builds(steps []step) func(serial int) bool {
+	made := make(map[int]bool, len(steps))
+	for _, st := range steps {
+		made[st.serial] = true
+	}
+	for _, dc := range s.Topology.Datacenters {
+		for _, cl := range dc.Clusters {
+			for _, vm := range cl.VMs {
+				if key := "snapshot/" + vm.Key; vm.Role == scenario.RoleOldSnapshot && s.registry.Has(key) {
+					made[s.registry.Serial(key)] = true
+				}
+			}
+		}
+	}
+	return func(serial int) bool { return made[serial] }
+}
+
 // takeReservedOldSnapshot creates a VM's old snapshot inside its own
 // reserved registry range so its MoRef stays stable across restarts.
 func (s *Simulator) takeReservedOldSnapshot(ctx *simulator.Context, obj *simulator.VirtualMachine, vm *topology.VM) error {
@@ -481,6 +500,11 @@ func (s *Simulator) build() error {
 				// topology places it on
 				steps = append(steps, step{serial: vm.Serial, order: vm.Serial, run: func() error { return s.createVM(ctx, refs, vm) }, vm: cl.Key})
 			}
+		}
+	}
+	if s.registry != nil {
+		if _, err := s.registry.Repair(s.builds(steps)); err != nil {
+			return err
 		}
 	}
 	sort.SliceStable(steps, func(i, j int) bool { return steps[i].order < steps[j].order })
