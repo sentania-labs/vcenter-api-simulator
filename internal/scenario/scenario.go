@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"math/rand/v2"
 	"os"
 	"regexp"
@@ -502,10 +503,36 @@ func Parse(b []byte) (*Scenario, error) {
 		}
 		return nil, fmt.Errorf("scenario: %w", err)
 	}
+	// one document only, as in the YAML editor: what follows a second ---
+	// would otherwise be ignored, readable or not
+	switch line, err := secondDocument(dec); {
+	case err != nil:
+		return nil, fmt.Errorf("scenario: after ---, a second document starts, and it cannot be read; give one document only: %w", err)
+	case line > 0:
+		return nil, fmt.Errorf("scenario: line %d: this is a second document (after ---); give one document only", line)
+	}
+	if err := checkNumbers(b); err != nil {
+		return nil, err
+	}
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
 	return &s, nil
+}
+
+// secondDocument reads on after a decoder's first document. It reports the
+// line a second document starts at (0 when there is none), or the error
+// when one starts and cannot be read.
+func secondDocument(dec *yaml.Decoder) (int, error) {
+	var more yaml.Node
+	switch err := dec.Decode(&more); {
+	case err == nil:
+		return max(more.Line, 1), nil
+	case errors.Is(err, io.EOF):
+		return 0, nil
+	default:
+		return 0, err
+	}
 }
 
 // Phase1 is the built-in scenario: one datacenter, one four-host ESA cluster
@@ -739,6 +766,9 @@ func (s *Scenario) Validate() error {
 		if c.VMHigh < 0 {
 			return fmt.Errorf("scenario: clusters[%s]: vmHigh must not be negative", c.Key)
 		}
+		if c.VMHigh > MaxVMNumber {
+			return fmt.Errorf("scenario: clusters[%s]: vmHigh must not be above %s, the highest VM number", c.Key, group(MaxVMNumber))
+		}
 		for n, role := range c.VMRoles {
 			if !ValidRole(role) {
 				return fmt.Errorf("scenario: clusters[%s]: vmRoles: %d: %q is not a valid role (roles: normal, idle, poweredOff, oversized, undersized, oldSnapshot)", c.Key, n, role)
@@ -757,6 +787,9 @@ func (s *Scenario) Validate() error {
 			for _, n := range list {
 				if n < 1 || seen[n] {
 					return fmt.Errorf("scenario: clusters[%s]: %s: %d is not a VM number, or is listed twice", c.Key, name, n)
+				}
+				if n > MaxVMNumber {
+					return fmt.Errorf("scenario: clusters[%s]: %s: %d is above %s, the highest VM number", c.Key, name, n, group(MaxVMNumber))
 				}
 				seen[n] = true
 			}
@@ -1128,6 +1161,12 @@ func (s *Scenario) clusterVMNumbers(key string) (numbers []int, high int) {
 	liveHosts := spec.Hosts - len(s.RemovedHosts(key))
 	return s.VMNumbers(key, liveHosts*Int(spec.VMs.PerHost))
 }
+
+// MaxVMNumber is the highest number a VM of a cluster may have. vmHigh,
+// addedVMs and removedVMs stay at or below it, and what hosts generate is
+// far below it (MaxObjects), so the number after a cluster's highest is
+// always one that can be written down and read back.
+const MaxVMNumber = 1_000_000_000
 
 // VMNumbers is the VM numbers a cluster has, in order: the ones its hosts
 // generate (1..generated) and the ones Activity added, without the ones it

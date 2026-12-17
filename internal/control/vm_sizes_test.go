@@ -12,11 +12,111 @@ import (
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/session"
 	"github.com/vmware/govmomi/vim25"
+	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/soap"
 	"github.com/vmware/govmomi/vim25/types"
 
 	"github.com/sentania/vcenter-api-simulator/internal/scenario"
 )
+
+func TestResizeCannotSucceedOnReplacedInventory(t *testing.T) {
+	sc := lively(t)
+	sc.Auth.AnyLogin = true
+	dir := t.TempDir()
+	c := newCtl(t, sc, dir, "resize-cutover")
+	old := c.applied()
+	ref := old.sim.Clusters[0].VMs[0]
+	server := httptest.NewServer(c)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	connect := func() *object.VirtualMachine {
+		t.Helper()
+		u, err := soap.ParseURL(server.URL + "/sdk")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := vim25.NewClient(ctx, soap.NewClient(u, true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := session.NewManager(client).Login(ctx, url.UserPassword("test-user", "placeholder")); err != nil {
+			t.Fatal(err)
+		}
+		return object.NewVirtualMachine(client, ref)
+	}
+	resize := func(vm *object.VirtualMachine, cpus int32) error {
+		task, err := vm.Reconfigure(ctx, types.VirtualMachineConfigSpec{NumCPUs: cpus})
+		if err != nil {
+			return err
+		}
+		return task.Wait(ctx)
+	}
+	readCPUs := func(vm *object.VirtualMachine) int32 {
+		t.Helper()
+		var props mo.VirtualMachine
+		if err := vm.Properties(ctx, ref, []string{"config.hardware.numCPU"}, &props); err != nil {
+			t.Fatal(err)
+		}
+		return props.Config.Hardware.NumCPU
+	}
+	vm := connect()
+	if err := resize(vm, 6); err != nil {
+		t.Fatal(err)
+	}
+	key := old.topo.Clusters()[0].Key
+	number := old.topo.Clusters()[0].VMs[0].Index + 1
+	for c.applied().sc.VMSizes(key)[number].CPUs != 6 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("first resize was not kept")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	// Hold the rebuild lock while an SDK request targets the old vCenter.
+	// Previously the task could complete while its callback waited here.
+	c.mu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- resize(vm, 8) }()
+	var resizeErr error
+	var completed bool
+	select {
+	case resizeErr = <-done:
+		completed = true
+	case <-time.After(250 * time.Millisecond):
+	}
+	next := clone(c.applied().sc)
+	next.Defaults.Hosts++
+	rebuilt, err := c.applyScenario(next, false)
+	c.mu.Unlock()
+	if err != nil || !rebuilt {
+		t.Fatalf("rebuild: %v, %v", rebuilt, err)
+	}
+	if !completed {
+		resizeErr = <-done
+	}
+	live := readCPUs(connect())
+	var want int32 = 6
+	if resizeErr == nil {
+		want = 8
+	} else {
+		if !soap.IsSoapFault(resizeErr) {
+			t.Fatalf("resize failed without a vCenter fault: %v", resizeErr)
+		}
+		if _, ok := soap.ToSoapFault(resizeErr).VimFault().(types.InvalidState); !ok {
+			t.Fatalf("resize fault: %v", resizeErr)
+		}
+	}
+	if live != want {
+		t.Fatalf("replacement serves %d CPUs, want %d after resize result %v", live, want, resizeErr)
+	}
+	c.Close()
+	again := newCtl(t, sc, dir, "resize-cutover")
+	if got := again.applied().sc.VMSizes(key)[number].CPUs; got != int(want) {
+		t.Fatalf("restart kept %d CPUs, want %d", got, want)
+	}
+}
 
 // A VM a tool resized (a rightsizing action) stays that size: the
 // controller keeps the size in the scenario, a restart builds the VM at

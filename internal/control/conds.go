@@ -204,6 +204,9 @@ func (c *Controller) armExpiry() {
 // says so in the history, and brings the performance service flags up to
 // date. c.mu is held.
 func (c *Controller) sweep() {
+	if c.stopping.Load() {
+		return
+	}
 	now := c.now()
 	r := c.applied()
 	var keep []scenario.Condition

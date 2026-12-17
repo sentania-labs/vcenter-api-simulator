@@ -217,6 +217,9 @@ func (c *Controller) TaskRun(kind string, raw json.RawMessage, at *time.Time, co
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.stopping.Load() {
+		return nil, invalid("The simulator is stopping.")
+	}
 	c.sweep()
 	p, err := t.plan(c, raw, who)
 	if err != nil {
@@ -481,6 +484,9 @@ func (c *Controller) take(id int) *Scheduled {
 func (c *Controller) fire(id int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.stopping.Load() {
+		return
+	}
 	if s := c.take(id); s != nil {
 		_, _ = c.runScheduled(s)
 	}

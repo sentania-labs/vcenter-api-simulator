@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/sentania/vcenter-api-simulator/internal/credentials"
 )
@@ -70,6 +72,18 @@ func toolAddrs(ts []ToolView) string {
 	return listAnd(a)
 }
 
+// sameName is the existing user a new name would be confused with: the
+// same name, or one that differs only in upper and lower case, as a real
+// vCenter treats the two as one account. "" means there is none.
+func sameName(s credentials.Snapshot, name string) string {
+	for _, u := range s.Users() {
+		if strings.EqualFold(u.Name, name) {
+			return u.Name
+		}
+	}
+	return ""
+}
+
 func formAddUser(c *Controller, _ map[string]string, _ Caller) (*Form, error) {
 	snapshot := c.auth.Snapshot()
 	name := ""
@@ -95,15 +109,20 @@ func planAddUser(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 		p.bad("name", "Type a username, for example tool-1@vsphere.local.")
 	case strings.ContainsAny(name, " \t\r\n"):
 		p.bad("name", "A username cannot contain spaces.")
+	case strings.ContainsFunc(name, unicode.IsControl) || !utf8.ValidString(name):
+		p.bad("name", "A username cannot contain control characters.")
 	case len(name) > 256:
 		p.bad("name", "That username is too long. Use 256 characters or fewer.")
-	case snapshot.Has(name):
-		p.bad("name", "There is already a user called %s. Choose another name, or change that user instead.", name)
+	case sameName(snapshot, name) != "":
+		p.bad("name", "There is already a user called %s. Choose another name, or change that user instead.", sameName(snapshot, name))
 	}
 	if msg := passwordProblem(in.PW, `or press "Make one for me".`); msg != "" {
 		p.bad("pw", "%s", msg)
 	}
 	if _, ok := roleOf[in.Role]; !ok {
+		if in.Role != "" {
+			p.bad("role", "%q is not an access level. Use full or read.", in.Role)
+		}
 		in.Role = "read"
 	}
 	shown := name
@@ -120,8 +139,8 @@ func planAddUser(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 	p.text = fmt.Sprintf("Add user %s (%s)", name, access[in.Role])
 	p.apply = func() (*Outcome, error) {
 		next := c.auth.Snapshot()
-		if next.Has(name) {
-			return nil, invalid("There is already a user called %s", name)
+		if same := sameName(next, name); same != "" {
+			return nil, invalid("There is already a user called %s", same)
 		}
 		if err := next.Put(name, in.PW, roleOf[in.Role]); err != nil {
 			return nil, &Invalid{upper1(err.Error())}
@@ -166,14 +185,18 @@ func planChangeUser(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error)
 	}
 	p := &Plan{Go: "Save changes", dest: "/users"}
 	cur := accessOf[snapshot.Role(in.Name)]
+	badRole := ""
 	if _, ok := roleOf[in.Role]; !ok {
-		in.Role = cur
+		badRole, in.Role = in.Role, cur
 	}
 	newPW := in.PW != ""
 	if newPW {
 		if msg := passwordProblem(in.PW, "or leave it empty to keep the current password."); msg != "" {
 			p.bad("pw", "%s", msg)
 		}
+	}
+	if badRole != "" {
+		p.bad("role", "%q is not an access level. Use full or read.", badRole)
 	}
 	if in.Role != cur {
 		p.Sum = append(p.Sum, say("%s changes from %s to %s.", in.Name, access[cur], bold(access[in.Role])))
@@ -229,6 +252,16 @@ func planChangeUser(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error)
 	return p, nil
 }
 
+// hasFullAccess reports whether any user in the set has full access.
+func hasFullAccess(s credentials.Snapshot) bool {
+	for _, u := range s.Users() {
+		if u.Role == "administrator" {
+			return true
+		}
+	}
+	return false
+}
+
 // RemoveUser removes a user at once. A tool signed in as that user is
 // signed out, and from then on every screen says why it is not connected.
 func (c *Controller) RemoveUser(name string) (done, tone string, err error) {
@@ -238,8 +271,12 @@ func (c *Controller) RemoveUser(name string) (done, tone string, err error) {
 	if !next.Has(name) {
 		return "", "", invalid("There is no user called %s. It may have been removed already.", name)
 	}
+	full := next.Role(name) == "administrator"
 	if err := next.Delete(name); err != nil {
 		return "", "", &Invalid{err.Error()}
+	}
+	if full && !next.AnyLogin && !hasFullAccess(next) {
+		return "", "", invalid("%s is the only user with full access. Add another user with full access first, then remove this one.", name)
 	}
 	live := c.toolsAs(name)
 	if err := c.commitUsers(next); err != nil {
