@@ -28,11 +28,17 @@ type pagingEnv struct {
 
 func startPaging(t *testing.T) *pagingEnv {
 	t.Helper()
+	return startPagingOptions(t, sim.Options{})
+}
+
+func startPagingOptions(t *testing.T, opts sim.Options) *pagingEnv {
+	t.Helper()
 	sc := scenario.Phase1("wait-paging")
 	sc.Datacenters[0].Clusters = 2
 	sc.Defaults.Hosts = 8
 	sc.Defaults.VMs.PerHost = scenario.IntPtr(20)
-	e := startTopology(t, topology.Generate(sc, registry.InMemory(sc.Seed)))
+	opts.Topology = topology.Generate(sc, registry.InMemory(sc.Seed))
+	e := startOptions(t, opts)
 	p := &pagingEnv{env: e}
 	for _, cl := range e.sim.Clusters {
 		p.vms = append(p.vms, cl.VMs...)
@@ -138,6 +144,35 @@ func TestListViewAddEntersOnlyNew(t *testing.T) {
 	}
 	if total != 320 {
 		t.Fatalf("%d VMs entered in total, want 320", total)
+	}
+}
+
+// A read-only account builds the same subscription: it creates, fills, resets
+// and destroys its own ListView, and still cannot change the inventory.
+func TestReadOnlyListViewPaging(t *testing.T) {
+	p := startPagingOptions(t, sim.Options{UserRole: func(string) string { return "read-only" }})
+	ctx := context.Background()
+	view := p.listView(t, nil)
+	p.viewFilter(t, view, "ListView")
+	p.modify(t, view, p.vms[:40])
+	version, enters := drain(t, p.client, p.pc, "")
+	wantEnters(t, "first 40", enters, p.vms[:40])
+	for i := 40; i < len(p.vms); i += 40 {
+		p.modify(t, view, p.vms[i:i+40])
+		version, enters = drain(t, p.client, p.pc, version)
+		wantEnters(t, "batch", enters, p.vms[i:i+40])
+	}
+	if _, err := methods.ResetListView(ctx, p.client, &types.ResetListView{This: view, Obj: p.vms[:1]}); err != nil {
+		t.Errorf("ResetListView refused for read-only user: %v", err)
+	}
+	if _, err := methods.DestroyView(ctx, p.client, &types.DestroyView{This: view}); err != nil {
+		t.Errorf("DestroyView refused for read-only user: %v", err)
+	}
+	if _, err := methods.CreateFolder(ctx, p.client, &types.CreateFolder{This: p.client.ServiceContent.RootFolder, Name: "denied"}); err == nil {
+		t.Error("read-only user created a folder")
+	}
+	if _, err := methods.PowerOffVM_Task(ctx, p.client, &types.PowerOffVM_Task{This: p.vms[0]}); err == nil {
+		t.Error("read-only user powered a VM off")
 	}
 }
 

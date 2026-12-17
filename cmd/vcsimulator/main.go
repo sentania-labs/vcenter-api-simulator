@@ -6,7 +6,7 @@
 //
 // The scenario file (package scenario) describes the inventory, who may log
 // in, the certificate and the failure and latency knobs. The data directory
-// holds the identity registry (registry.json) and, unless the scenario names
+// holds the identity registry in console.json and, unless the scenario names
 // a certificate, the self-signed key pair (tls/cert.pem, tls/key.pem); both
 // persist across restarts so identities and the pinned certificate do not
 // change. Without -scenario the built-in Phase 1 scenario (one four-host
@@ -107,7 +107,7 @@ func run() error {
 	adminSecure := flag.Bool("admin-secure-cookie", false, "mark console session cookies Secure behind a TLS-terminating proxy")
 	adminReset := flag.Bool("admin-reset", false, "remove the console password and exit; stop the console first")
 	adminHosts := flag.String("admin-allowed-hosts", "", "comma-separated Host names the control console answers to besides localhost, 127.0.0.1 and ::1; any other Host gets 403 (env VCSIM_ADMIN_ALLOWED_HOSTS)")
-	sessionTimeout := flag.Duration("session-timeout", 0, "idle session timeout (0: sessions never expire)")
+	sessionTimeout := flag.Duration("session-timeout", time.Hour, "idle session timeout (0: sessions never expire)")
 	applianceDNS := flag.String("appliance-dns-servers", "", "comma-separated appliance DNS server IPs (default: /etc/resolv.conf)")
 	applianceIPv4 := flag.String("appliance-ipv4", "", "appliance IPv4 address with prefix, e.g. 10.0.0.2/24 (default: local interface)")
 	publicURL := flag.String("public-url", "", "the address tools should use, shown in the console (env VCSIM_PUBLIC_URL; default https://<name>:<port>)")
@@ -222,10 +222,6 @@ func run() error {
 		}
 	}()
 
-	cert, err := certificate(sc, *dataDir, *tlsDir, *tlsCert, *tlsKey, *names, *tlsManaged)
-	if err != nil {
-		return err
-	}
 	if _, err := sc.Credentials(); err != nil {
 		return err
 	}
@@ -245,15 +241,24 @@ func run() error {
 	}
 	health := &serve.Health{}
 	health.SetVersions(vimVersions(vc))
-	ls, err := serve.Listen(listen, health, cert)
-	if err != nil {
-		return err
-	}
-	defer ls.Close()
+	var ls *serve.Listeners
+	defer func() {
+		if ls != nil {
+			ls.Close()
+		}
+	}()
 	start := time.Now()
 	ctl, err := control.New(control.Options{
 		Scenario: sc, SourceHash: sourceHash(*scenarioPath, sc), DataDir: *dataDir, Regenerate: *regenerate,
-		Credentials: extra, CredentialRole: *role, SessionTimeout: *sessionTimeout, AnyLogin: *anyLogin, Certificate: cert,
+		Credentials: extra, CredentialRole: *role, SessionTimeout: *sessionTimeout, AnyLogin: *anyLogin,
+		PrepareCertificate: func() (*serve.Certificate, error) {
+			cert, err := certificate(sc, *dataDir, *tlsDir, *tlsCert, *tlsKey, *names, *tlsManaged)
+			if err != nil {
+				return nil, err
+			}
+			ls, err = serve.Listen(listen, health, cert)
+			return cert, err
+		},
 		Version: version, Commit: commit, Endpoint: endpointName(*names), APIAddrs: listen, AdminAddr: *adminAddr,
 		ApplianceNetwork: sim.ApplianceNetwork{DNSServers: splitNonempty(*applianceDNS), IPv4: *applianceIPv4},
 		PublicURL:        *publicURL, ReportURL: *reportURL, LookupTrustFile: *lookupTrust,
@@ -294,11 +299,11 @@ func run() error {
 			fmt.Printf("vcsimulator: control console not started: %v (set -admin to another address)\n", err)
 			*adminAddr = ""
 		default:
-			adminHandler, err := admin.ProtectedHandler(ctl, strings.Split(*adminHosts, ","), *dataDir, os.Getenv("VCSIM_ADMIN_PASSWORD"), *adminSecure)
+			adminHandler, err := admin.ProtectedHandler(ctl, strings.Split(*adminHosts, ","), *dataDir, os.Getenv("VCSIM_ADMIN_PASSWORD"), *adminSecure, !loopback(ln.Addr().String()))
 			if err != nil {
 				return err
 			}
-			adminSrv = &http.Server{Handler: adminHandler, ReadHeaderTimeout: 30 * time.Second}
+			adminSrv = serve.NewServer(adminHandler)
 			go func() {
 				if err := adminSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					fmt.Println("admin:", err)
@@ -373,9 +378,16 @@ func endpointName(names string) string {
 	return "localhost"
 }
 
-func adminNote(addr string) string {
+// loopback reports whether a listen address can only be reached from this
+// host.
+func loopback(addr string) bool {
 	host, _, _ := net.SplitHostPort(addr)
-	if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+	ip := net.ParseIP(host)
+	return host == "localhost" || (ip != nil && ip.IsLoopback())
+}
+
+func adminNote(addr string) string {
+	if loopback(addr) {
 		return "loopback only"
 	}
 	return "reachable beyond this host: use TLS when accessing remotely"

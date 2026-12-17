@@ -2,6 +2,7 @@ package scenario
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/sentania/vcenter-api-simulator/internal/catalog"
@@ -153,10 +154,20 @@ func (c Condition) FaultKind() string {
 	return ""
 }
 
+// MaxConditionID is the highest id a condition may be given. Ids are handed
+// out upwards from the highest one in use, so one near the top of the
+// number range would leave none for the next.
+const MaxConditionID = math.MaxInt32
+
 func (s *Scenario) validateConditions(cat *catalog.Catalog, generated map[string]bool, noVSAN []string) error {
 	ids := map[int]bool{}
 	for i, c := range s.Conditions {
 		where := fmt.Sprintf("scenario: conditions[%d]", i)
+		// zero means "give it one"; the console turns a condition off by
+		// its id and cannot name one below zero
+		if c.ID < 0 || c.ID > MaxConditionID {
+			return fmt.Errorf("%s: id %d is not between 0 and %d (leave id out and the simulator gives it one)", where, c.ID, MaxConditionID)
+		}
 		if c.ID != 0 {
 			if ids[c.ID] {
 				return fmt.Errorf("%s: id %d is used twice", where, c.ID)

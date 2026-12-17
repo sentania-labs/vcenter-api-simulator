@@ -798,3 +798,87 @@ test('a long key in the problem list wraps inside the card', async () => {
   assert.match(rule('.y-errs li > span'), /min-width: 0/);
   assert.match(rule('.y-errs li'), /min-width: 0/);
 });
+
+// ---- answers that never arrive ---------------------------------------------------
+// answers plays the simulator: each entry is an answer, or 'lost' for a
+// request whose answer never arrives.
+const lostFetch = (sent, answers) => async (url, o = {}) => {
+  const body = JSON.parse(o.body || '{}');
+  if (url.endsWith('/preview')) {
+    const data = { go: 'Apply', extra: { valid: true, danger: 0 }, sum: [{ t: 'One change.' }] };
+    return { ok: true, status: 200, json: async () => data };
+  }
+  sent.push(body);
+  const a = answers(body, sent.length);
+  if (a === 'lost') throw new TypeError('network');
+  return { ok: true, status: 200, json: async () => a };
+};
+const taskCtx = (screen, F, more = {}) => ({ ...ctxOf(homeView), F, data: { form: { crumbs: [['Clusters', '/clusters']] } }, screen, rerender() {}, go() {}, confirm: async () => true, ...more });
+
+test('a confirmed change whose answer is lost is asked again under the same name', async () => {
+  const realFetch = globalThis.fetch, realWindow = globalThis.window, sent = [];
+  globalThis.window = { scrollTo() {} };
+  // the box, then the confirmed request (made, answer lost), then the retry
+  globalThis.fetch = lostFetch(sent, (body, n) => n === 2 ? 'lost' : body.confirmed || n > 2 ? { outcome: { tone: 'ok', done: 'Replaced.' }, dest: '/clusters' } : { confirm: { title: 'Replace?', ok: 'Yes', body: ['Everything is replaced.'] } });
+  try {
+    const screen = taskScreen('replace-everything', {}, 'clusters', 'Replace');
+    const F = { start: 'tiny', key: 'lab-b' };
+    let gone = '';
+    const ctx = taskCtx(screen, F, { go: (d) => { gone = d; } });
+    await screen.actions.taskGo(ctx);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].confirmed, true);
+    assert.ok(sent[1].submission, 'the confirmed request has a name');
+    const told = F._err._;
+    await screen.actions.taskGo(ctx);
+    assert.equal(sent.length, 3, 'the retry is one request: the simulator answers by name');
+    assert.equal(sent[2].submission, sent[1].submission, 'the retry carries the name of the request that may have been made');
+    assert.deepEqual(sent[2].params, sent[1].params);
+    assert.equal(gone, '/clusters');
+    assert.match(told, /may or may not have been made/, 'the screen says the outcome is not known');
+  } finally { globalThis.fetch = realFetch; globalThis.window = realWindow; }
+});
+
+test('a form changed after a lost answer is sent as a new change, the same form as the same one', async () => {
+  const realFetch = globalThis.fetch, realWindow = globalThis.window, sent = [];
+  globalThis.window = { scrollTo() {} };
+  globalThis.fetch = lostFetch(sent, (body, n) => n <= 2 ? 'lost' : { outcome: { tone: 'ok', done: 'Added.' }, dest: '/clusters' });
+  try {
+    const screen = taskScreen('add-hosts', {}, 'clusters', 'Add hosts');
+    const F = { cluster: 'dc-01/cluster-03', n: 2 };
+    const ctx = taskCtx(screen, F);
+    await screen.actions.taskGo(ctx);
+    await screen.actions.taskGo(ctx);
+    assert.equal(sent[1].submission, sent[0].submission, 'the same form is the same change');
+    assert.deepEqual(sent[1].params, sent[0].params);
+    F.n = 3;
+    await screen.actions.taskGo(ctx);
+    assert.equal(sent[2].params.n, 3);
+    assert.ok(sent[2].submission && sent[2].submission !== sent[0].submission, 'changed values are not sent under the name of the first change');
+    // once answered, the next press is a change of its own
+    await screen.actions.taskGo(ctx);
+    assert.notEqual(sent[3].submission, sent[2].submission);
+  } finally { globalThis.fetch = realFetch; globalThis.window = realWindow; }
+});
+
+test('the YAML page names its change, and asks again by that name after a lost answer', async () => {
+  const realFetch = globalThis.fetch, realDocument = globalThis.document, realWindow = globalThis.window, sent = [], said = [];
+  globalThis.window = { scrollTo() {} };
+  globalThis.document = { getElementById: () => null, querySelector: () => null };
+  const at = '2026-12-14T23:30:00Z';
+  globalThis.fetch = lostFetch(sent, (body, n) => n <= 2 ? 'lost' : { scheduled: { id: 1, at: body.at } });
+  try {
+    const screen = config.screen(['config'], {});
+    const F = { text: 'seed: lab\n', base: 'seed: lab\nx: 1\n', print: 'abc', checked: null, from: '', when: 'later', at };
+    const ctx = { ...ctxOf(homeView), F, rerender() {}, say: (tone, t) => said.push(t), reload: async () => {} };
+    await screen.actions.yApply(ctx);
+    assert.ok(sent[0].submission, 'the request has a name');
+    assert.match(said.join(' '), /may or may not have been/);
+    await screen.actions.yApply(ctx);
+    assert.equal(sent[1].submission, sent[0].submission, 'the same document and time are the same change');
+    F.text = 'seed: other\n';
+    await screen.actions.yApply(ctx);
+    assert.equal(sent[2].params.yaml, 'seed: other\n');
+    assert.ok(sent[2].submission && sent[2].submission !== sent[0].submission, 'another document is another change');
+  } finally { globalThis.fetch = realFetch; globalThis.document = realDocument; globalThis.window = realWindow; }
+});

@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -68,6 +69,9 @@ type Options struct {
 	SessionTimeout time.Duration
 	AnyLogin       bool
 	Certificate    *serve.Certificate
+	// PrepareCertificate configures the API certificate and may start the
+	// discovery listener after the data directory is locked.
+	PrepareCertificate func() (*serve.Certificate, error)
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 
@@ -102,6 +106,8 @@ const DefaultReportURL = "https://github.com/sentania-labs/vcenter-api-simulator
 // set-up gives it a password; nothing accepts it before then.
 const DefaultUsername = "administrator@vsphere.local"
 
+var errDataDirectoryInUse = errors.New("data directory is already in use")
+
 // running is one built vCenter.
 type running struct {
 	version int
@@ -123,12 +129,15 @@ type Controller struct {
 	cat  *catalog.Catalog
 	now  func() time.Time
 
-	cur    atomic.Pointer[running]
-	paused atomic.Bool
-	Log    *activity.Log
-	auth   *credentials.Store
-	tools  *toolbook
-	trust  *sim.TrustSource
+	cur       atomic.Pointer[running]
+	paused    atomic.Bool
+	Log       *activity.Log
+	auth      *credentials.Store
+	tools     *toolbook
+	trust     *sim.TrustSource
+	dataLock  *os.File
+	closeOnce sync.Once
+	stopping  atomic.Bool
 
 	// Capture is the request capture, when the process has one. The
 	// Requests screen and Home read it.
@@ -140,6 +149,11 @@ type Controller struct {
 	// ConsoleManaged reports whether the console password comes from the
 	// deployment, so it cannot be changed here.
 	ConsoleManaged func() bool
+
+	// answers kept for retried submissions (TaskSubmit); subMu is taken
+	// before mu, never under it
+	subMu     sync.Mutex
+	submitted []submission
 
 	mu       sync.Mutex // guards everything below
 	reg      *registry.Registry
@@ -166,7 +180,10 @@ type Controller struct {
 	lifeSeq   int64     // the engine's last log id that was seen
 	lifeDirty bool      // there is something to save
 	lifeSaved time.Time // when life.json was last written
-	lifeStop  chan struct{}
+	// lifeUnsaved is why life.json could not be written, while it cannot:
+	// Activity's state is saved apart from the rest, so it is told apart
+	lifeUnsaved string
+	lifeStop    chan struct{}
 
 	drainMu  sync.Mutex // guards the two below
 	draining map[*sim.Simulator]bool
@@ -174,7 +191,7 @@ type Controller struct {
 }
 
 // New builds the simulated vCenter and the control plane around it.
-func New(opts Options) (*Controller, error) {
+func New(opts Options) (_ *Controller, retErr error) {
 	cat, err := catalog.Load()
 	if err != nil {
 		return nil, err
@@ -187,6 +204,27 @@ func New(opts Options) (*Controller, error) {
 	}
 	now := opts.Now
 	c := &Controller{opts: opts, cat: cat, now: func() time.Time { return now().UTC() }, base: opts.Scenario, signins: map[string]time.Time{}}
+	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
+		return nil, err
+	}
+	c.dataLock, err = lockDataDirectory(opts.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("control: lock data directory %s: %w", opts.DataDir, err)
+	}
+	defer func() {
+		if retErr != nil {
+			c.dataLock.Close()
+		}
+	}()
+	if err := removeAbandonedStateTemps(opts.DataDir); err != nil {
+		log.Printf("control: could not remove abandoned console save files: %v", err)
+	}
+	if opts.PrepareCertificate != nil {
+		c.opts.Certificate, err = opts.PrepareCertificate()
+		if err != nil {
+			return nil, err
+		}
+	}
 	c.started = c.now()
 	c.tools = newToolbook()
 	if opts.LookupTrustFile != "" {
@@ -208,7 +246,11 @@ func New(opts Options) (*Controller, error) {
 	}
 	fromFile := true
 	if st != nil {
-		c.timeline = st.Timeline
+		timeline := st.Timeline
+		if len(timeline) > historyLimit {
+			timeline = timeline[len(timeline)-historyLimit:]
+		}
+		c.timeline = append([]TimelineEntry(nil), timeline...)
 		c.seq = st.Seq
 		if st.Source == opts.SourceHash && st.Scenario != nil {
 			restored, err := decodeScenarioJSON(st.Scenario, opts.Scenario)
@@ -269,7 +311,18 @@ func New(opts Options) (*Controller, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.reg, err = registry.Open(filepath.Join(opts.DataDir, "registry.json"), sc.Seed, opts.Regenerate)
+	if st != nil && (st.Format != 0 || st.Registry != nil) {
+		c.reg, err = registry.Decode(st.Registry, sc.Seed, opts.Regenerate)
+		if errors.Is(err, registry.ErrSeedChanged) {
+			return nil, fmt.Errorf("control: registry in %s: %w", c.statePath(), err)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("control: registry in %s: %w (keep a copy of the damaged file, then restore console.json.previous or a data directory backup)", c.statePath(), err)
+		}
+	} else {
+		// Older installations stored the registry separately.
+		c.reg, err = registry.Open(filepath.Join(opts.DataDir, "registry.json"), sc.Seed, opts.Regenerate)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -285,10 +338,10 @@ func New(opts Options) (*Controller, error) {
 	if st != nil && fromFile {
 		started = "The scenario file was changed, so the simulator started again from the file. It has " + plural(cl, "cluster") + ", " + plural(h, "host") + " and " + plural(v, "VM") + "."
 	}
-	c.timeline = append(c.timeline, TimelineEntry{At: c.now(), Text: started})
+	c.addHistory(started)
 	if st != nil {
 		for _, s := range st.Scheduled {
-			c.timeline = append(c.timeline, TimelineEntry{At: c.now(), Text: fmt.Sprintf("Not done: the change scheduled for %s (%s) was dropped because the simulator restarted.", timeToken(s.At), lower1(s.Text))})
+			c.addHistory(fmt.Sprintf("Not done: the change scheduled for %s (%s) was dropped because the simulator restarted.", timeToken(s.At), lower1(s.Text)))
 		}
 	}
 	c.save()
@@ -383,8 +436,22 @@ func dropVanishedHostVersions(sc *scenario.Scenario) {
 
 // Close stops the running vCenter and every scheduled change.
 func (c *Controller) Close() {
-	c.closeLife()
+	c.closeOnce.Do(c.close)
+}
+
+func (c *Controller) close() {
 	c.mu.Lock()
+	if r := c.applied(); r != nil {
+		resumeVMResizes := r.sim.PauseVMResizes()
+		c.keepVMSizes(r)
+		resumeVMResizes(true)
+	}
+	c.stopping.Store(true)
+	if c.lifeStop != nil {
+		close(c.lifeStop)
+		c.lifeStop = nil
+	}
+	c.saveLife(true)
 	for _, s := range c.sched {
 		if s.timer != nil {
 			s.timer.Stop()
@@ -408,6 +475,7 @@ func (c *Controller) Close() {
 	for s := range left {
 		s.Close()
 	}
+	c.dataLock.Close()
 }
 
 // drain lets a replaced vCenter keep answering the requests that were in
@@ -468,6 +536,9 @@ func (c *Controller) Probe() http.Handler {
 // records each request with the reason it was answered as it was, keeps the
 // list of connected tools, and refuses every connection while paused.
 func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if c.stopping.Load() {
+		panic(http.ErrAbortHandler)
+	}
 	cur := c.cur.Load()
 	if r.UserAgent() == checkAgent {
 		if c.paused.Load() {
@@ -502,7 +573,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case soapOp == "Login":
 		call.User, signIn = activity.LoginUser(body), true
-	case surface == activity.SurfaceREST && r.URL.Path == "/api/session" && r.Method == http.MethodPost:
+	case surface == activity.SurfaceREST && restSessionPath(r.URL.Path) && r.Method == http.MethodPost:
 		call.User, _, _ = r.BasicAuth()
 		signIn = true
 	}
@@ -510,8 +581,9 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if surface == activity.SurfaceVsan {
 		call.Family, call.Cluster = env.Target(body)
 	}
+	var safeBody string
 	if soapSurface && len(body) > 0 {
-		safeBody := querylog.Redact(body)
+		safeBody = querylog.RedactRequest(r, body)
 		call.Body = safeBody[:min(len(safeBody), activity.MaxBody)]
 	}
 	if c.paused.Load() {
@@ -525,10 +597,16 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	call.Bytes, call.Status = capture.Bytes, capture.Status
 	call.Entities, call.Empty = capture.Entities, capture.Empty
 	typ, msg, faulted := capture.Fault()
+	if querylog.Unrecognised(typ) {
+		// an operation the simulator does not know: its elements are kept,
+		// their text is not
+		safeBody = querylog.Shape(safeBody)
+		call.Body = safeBody[:min(len(safeBody), activity.MaxBody)]
+	}
 	if faulted || capture.Status >= 400 {
 		// A server fault can echo input. Do not keep its text when the request
 		// contained credentials, a session value, or an unparseable body.
-		if len(body) > 0 && querylog.Redact(body) != string(body) {
+		if len(body) > 0 && querylog.RedactRequest(r, body) != string(body) {
 			msg = ""
 		}
 		call.Fault, call.Message = typ, msg
@@ -669,10 +747,12 @@ type persistedSchedule struct {
 }
 
 type persisted struct {
+	Format    int                 `json:"format,omitempty"`
 	Version   int                 `json:"version"`
 	AppliedAt time.Time           `json:"appliedAt"`
 	Source    string              `json:"source"`
 	Scenario  json.RawMessage     `json:"scenario"`
+	Registry  json.RawMessage     `json:"registry,omitempty"`
 	Seq       int                 `json:"seq,omitempty"`
 	Scheduled []persistedSchedule `json:"scheduled,omitempty"`
 	Timeline  []TimelineEntry     `json:"timeline"`
@@ -690,10 +770,32 @@ func loadState(path string) (*persisted, error) {
 	if err := json.Unmarshal(b, &p); err != nil {
 		return nil, fmt.Errorf("control: %s: %w", path, err)
 	}
+	if p.Format != 0 && p.Format != 1 {
+		return nil, fmt.Errorf("control: %s: unknown state format %d", path, p.Format)
+	}
 	return &p, nil
 }
 
-// persist writes the served scenario and the history atomically. Called with
+var stateTempName = regexp.MustCompile(`^\.console-[0-9]+\.tmp(\.previous)?$`)
+
+// removeAbandonedStateTemps discards staging left by a crash. The data
+// directory lock is held, so no other writer can be using these files.
+func removeAbandonedStateTemps(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && stateTempName.MatchString(entry.Name()) {
+			if removeErr := os.Remove(filepath.Join(dir, entry.Name())); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+	}
+	return err
+}
+
+// persist publishes the scenario, history and registry as one generation. Called with
 // c.mu held or from New. Scheduled changes are saved as their time and words
 // only: they do not survive a restart, and the history says so when one
 // happens.
@@ -703,27 +805,53 @@ func (c *Controller) persist() error {
 	if err != nil {
 		return err
 	}
-	tl := c.timeline
-	if len(tl) > 500 {
-		tl = tl[len(tl)-500:]
+	identities, err := c.reg.Encode()
+	if err != nil {
+		return err
 	}
 	var waiting []persistedSchedule
 	for _, s := range c.sched {
 		waiting = append(waiting, persistedSchedule{At: s.At, Text: s.Text})
 	}
-	out, err := json.MarshalIndent(persisted{Version: r.version, AppliedAt: r.at, Source: c.opts.SourceHash,
-		Scenario: b, Seq: c.seq, Scheduled: waiting, Timeline: tl}, "", " ")
+	out, err := json.MarshalIndent(persisted{Format: 1, Version: r.version, AppliedAt: r.at, Source: c.opts.SourceHash,
+		Scenario: b, Registry: identities, Seq: c.seq, Scheduled: waiting, Timeline: c.timeline}, "", " ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(c.opts.DataDir, 0o700); err != nil {
+	path := c.statePath()
+	f, err := os.CreateTemp(c.opts.DataDir, ".console-*.tmp")
+	if err != nil {
 		return err
 	}
-	tmp := c.statePath() + ".tmp"
-	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
+	defer os.Remove(f.Name())
+	_, err = f.Write(append(out, '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.statePath())
+
+	// Keep the last generation available, including when publication fails.
+	// Linking saves space and leaves the current file in place until commit.
+	previous := f.Name() + ".previous"
+	switch err := os.Link(path, previous); {
+	case err == nil:
+		defer os.Remove(previous)
+		if err := os.Rename(previous, path+".previous"); err != nil {
+			return err
+		}
+		if err := syncStateDirectory(c.opts.DataDir); err != nil {
+			return err
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return syncStateDirectory(c.opts.DataDir)
 }
 
 // injectedType is the SOAP fault type a fault kind produces.
@@ -760,6 +888,9 @@ func (c *Controller) loadSignins() {
 func (c *Controller) noteSignin(user string, at time.Time) {
 	c.signMu.Lock()
 	defer c.signMu.Unlock()
+	if c.stopping.Load() {
+		return
+	}
 	c.signins[user] = at
 	c.saveSignins(false)
 }

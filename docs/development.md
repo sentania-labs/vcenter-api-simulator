@@ -12,7 +12,7 @@ one session store and one model of the environment.
 | Part | Package | What it does |
 |---|---|---|
 | Topology | `internal/scenario`, `internal/topology` | Turns the [scenario file](SCENARIO.md) into one model of datacenters, clusters, hosts, VMs and storage. Each generated cluster draws its own counts from the seed |
-| Identity registry | `internal/registry` | `registry.json` maps each entity's key to a serial that is never reused. UUIDs are UUID v5 of (seed, kind, serial). MoRefs are reserved the same way |
+| Identity registry | `internal/registry` | The registry in `console.json` maps each entity's key to a serial that is never reused. UUIDs are UUID v5 of (seed, kind, serial). MoRefs are reserved the same way |
 | vCenter | `internal/sim` | Builds the vcsim inventory in registry order and shapes properties after a trimmed capture of a real vCenter 9.1.1. Enforces accounts. Answers the REST, lookup, sign-on, token and license requests |
 | vSAN and performance | `internal/vsanhealth`, `internal/perf`, `internal/catalog` | Performance values are a pure function of (telemetry seed, entity, counter, time bucket) inside the range the capture showed. Nothing is stored per sample |
 | Sign-on key | `internal/signon` | The RSA key the token service signs with. Made on first use |
@@ -61,8 +61,9 @@ screen, Home and request capture are all counted from it.
 | A week of Activity at the large size | `VCSIM_LARGE=7 go test ./internal/control -run TestActivityADayAtTheLargeSize -v` | By hand. Builds 5,009 VMs. [Numbers](sizing.md#measurements) |
 | A property collector subscription across the large size, two simulated hours of Activity | `VCSIM_LARGE_UPDATES=1 go test ./internal/control -run TestActivityLargePropertyStream -v` | By hand. Builds 5,009 VMs |
 | The reference pack's collector and `mp-test` against every cluster of a scenario | `tools/mp-harness/harness.py`, `tools/mp-harness/mp_test_run.py` | Manual `mp-acceptance` workflow |
-| The read-only vCenter walk | `tools/probe/test_probe.py` | By hand. See [`tools/probe/README.md`](../tools/probe/README.md) |
-| Scale replay | `tools/bench/bench.py` | By hand. See [`tools/bench/README.md`](../tools/bench/README.md) |
+| The read-only vCenter walk against the built simulator | `python3 tools/probe/test_probe.py` | CI `tools` job. See [`tools/probe/README.md`](../tools/probe/README.md) |
+| Scale replay: the projections and one pass of the four-host scenario | `python3 tools/bench/test_bench.py` | CI `tools` job |
+| Scale replay at size | `tools/bench/bench.py` | By hand. See [`tools/bench/README.md`](../tools/bench/README.md) |
 
 Locally, with govc installed:
 

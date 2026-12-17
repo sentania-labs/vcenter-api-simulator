@@ -539,3 +539,38 @@ func TestFilterWakeKeepsCancel(t *testing.T) {
 		})
 	}
 }
+
+// A wait for changes that names no maxWaitSeconds, or a very long one, does
+// not hold its request for as long as the client asks: at the ceiling it is
+// answered without returnval, as when maxWaitSeconds runs out, and the client
+// asks again with the same version.
+func TestWaitForChangesHasACeiling(t *testing.T) {
+	t.Cleanup(sim.SetWaitCeiling(time.Second))
+	e := start(t, "wait-ceiling")
+	ctx := context.Background()
+	pc := e.client.ServiceContent.PropertyCollector
+	clusterFilter(t, e, e.client, pc)
+	first := receive(t, waitEx(ctx, e.client, pc, "", types.NewInt32(5)), 5*time.Second)
+	if first.err != nil || first.update == nil {
+		t.Fatalf("first wait: %+v", first)
+	}
+	// the failing case would leave a wait behind that Close waits for
+	t.Cleanup(func() {
+		_, _ = methods.CancelWaitForUpdates(ctx, e.client, &types.CancelWaitForUpdates{This: pc})
+	})
+	for name, maxWait := range map[string]*int32{"no maxWaitSeconds": nil, "an hour": types.NewInt32(3600)} {
+		r := receive(t, waitEx(ctx, e.client, pc, first.update.Version, maxWait), 4*time.Second)
+		if r.err != nil || r.update != nil || r.elapsed < 900*time.Millisecond {
+			t.Errorf("%s: answered %+v after %v, want no returnval at the 1s ceiling", name, r, r.elapsed)
+		}
+	}
+	// a shorter wait the client asked for is kept
+	if r := receive(t, waitEx(ctx, e.client, pc, first.update.Version, types.NewInt32(0)), 4*time.Second); r.err != nil || r.update != nil || r.elapsed > 900*time.Millisecond {
+		t.Errorf("maxWaitSeconds 0: answered %+v after %v, want at once", r, r.elapsed)
+	}
+	// WaitForUpdates has no empty answer: at the ceiling it repeats the version
+	old, err := methods.WaitForUpdates(ctx, e.client, &types.WaitForUpdates{This: pc, Version: first.update.Version})
+	if err != nil || old.Returnval.Version != first.update.Version || len(old.Returnval.FilterSet) != 0 {
+		t.Errorf("WaitForUpdates at the ceiling: %+v, %v", old, err)
+	}
+}

@@ -369,19 +369,39 @@ func (p *propertyCollector) waitForUpdatesEx(ctx *simulator.Context, req *types.
 	if req.Version != "" {
 		waitCtx, stop := untilClosed(ctx)
 		defer stop()
-		return shapeResponse(ctx, delegate.WaitForUpdatesEx(waitCtx, req))
+		return shapeResponse(ctx, delegate.WaitForUpdatesEx(waitCtx, withCeiling(req)))
 	}
 	// The snapshot does not block. It is taken before another first wait
 	// can restart the collector, so that each first wait collects, and
 	// listens with, the filters it made.
 	response := func() soap.HasFault {
 		defer p.waitMu.Unlock()
-		return delegate.WaitForUpdatesEx(ctx, req)
+		return delegate.WaitForUpdatesEx(ctx, withCeiling(req))
 	}()
 	if shapeResponse(ctx, response); emptySnapshot(response) {
 		return p.park(ctx, req, wake)
 	}
 	return response
+}
+
+// withCeiling is req with maxWaitSeconds no longer than waitCeiling, so that
+// no request is held for as long as a client cares to ask. Running out
+// answers without returnval, which a client that named no maxWaitSeconds
+// must expect as well: the server may answer early.
+func withCeiling(req *types.WaitForUpdatesEx) *types.WaitForUpdatesEx {
+	ceiling := int32(time.Duration(waitCeiling.Load()) / time.Second)
+	var options types.WaitOptions
+	if req.Options != nil {
+		options = *req.Options
+	}
+	// a negative wait is one without a limit to vcsim
+	if max := options.MaxWaitSeconds; max != nil && *max >= 0 && *max <= ceiling {
+		return req
+	}
+	capped := *req
+	options.MaxWaitSeconds = &ceiling
+	capped.Options = &options
+	return &capped
 }
 
 func shapeResponse(ctx *simulator.Context, response soap.HasFault) soap.HasFault {
@@ -401,6 +421,11 @@ func emptySnapshot(response soap.HasFault) bool {
 	set := body.Res.Returnval
 	return len(set.FilterSet) == 0 && (set.Truncated == nil || !*set.Truncated)
 }
+
+// waitCeiling bounds a wait for changes, whatever maxWaitSeconds asks for.
+var waitCeiling atomic.Int64
+
+func init() { waitCeiling.Store(int64(15 * time.Minute)) }
 
 // emptyWaitCap bounds a parked wait. Answering empty before the client's
 // maxWaitSeconds is valid: the client asks again.

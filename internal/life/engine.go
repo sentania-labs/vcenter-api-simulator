@@ -113,10 +113,15 @@ func (e *Engine) Step(now time.Time, w World) {
 }
 
 // Skip moves the engine's clock to now without playing anything, for the
-// time the simulator spent paused.
-func (e *Engine) Skip(now time.Time) {
+// time the simulator spent paused. Everything it is waiting for waits that
+// much longer: a pause uses up nobody's time. (What follows the calendar,
+// like the night a backup runs, stays where it is.) It reports whether
+// anything was put off, which then has to be saved.
+func (e *Engine) Skip(now time.Time) (shifted bool) {
 	m := now.Unix() / 60
 	if d := m - e.State.At; e.State.At != 0 && d > 0 {
+		j := e.State.Jobs
+		shifted = (j.Patch != nil && j.Patch.Host != "") || len(j.Crashes)+len(j.Snapshots)+len(e.State.Off)+len(e.State.Maint) > 0
 		if p := e.State.Jobs.Patch; p != nil && p.Host != "" {
 			p.Due += d
 		}
@@ -127,8 +132,16 @@ func (e *Engine) Skip(now time.Time) {
 		for i := range e.State.Jobs.Snapshots {
 			e.State.Jobs.Snapshots[i].Until += d
 		}
+		for i := range e.State.Off {
+			e.State.Off[i].On += d
+		}
+		for i := range e.State.Maint {
+			e.State.Maint[i].Since += d
+			e.State.Maint[i].Until += d
+		}
 	}
 	e.State.At = m
+	return shifted
 }
 
 func (e *Engine) minute(t int64, w World) {

@@ -16,6 +16,7 @@ import argparse
 import html
 import json
 import os
+import secrets
 import ssl
 import shutil
 import xml.etree.ElementTree as ET
@@ -177,7 +178,7 @@ def moref_values(text, kind):
             and el.get("type") == kind and el.text]
 
 
-def start_sim(port, scenario, data_dir):
+def start_sim(port, scenario, data_dir, user, pw):
     data_dir = os.path.abspath(data_dir)
     exe = os.path.join(data_dir, "vcsimulator")
     subprocess.run(["go", "build", "-o", exe, os.path.join(ROOT, "cmd/vcsimulator")],
@@ -186,6 +187,8 @@ def start_sim(port, scenario, data_dir):
     proc = subprocess.Popen(
         [exe, "-query-log", os.path.join(data_dir, "queries.jsonl"), "-scenario", os.path.abspath(scenario), "-data", data_dir,
          "-listen", f"127.0.0.1:{port}"],
+        # The account the replay signs in with: the simulator has no default one.
+        env=dict(os.environ, VCSIM_USERNAME=user, VCSIM_PASSWORD=pw, VCSIM_ROLE="administrator"),
         stdout=open(log, "w"), stderr=subprocess.STDOUT)
     described = None
     for _ in range(4000):
@@ -332,7 +335,7 @@ def run(args):
     os.makedirs(args.out, exist_ok=True)
     data_dir = os.path.join(args.out, "data")
     os.makedirs(data_dir)
-    proc, described = start_sim(args.port, args.scenario, data_dir)
+    proc, described = start_sim(args.port, args.scenario, data_dir, args.username, args.password)
     base = f"https://127.0.0.1:{args.port}"
     runs = []
     try:
@@ -431,9 +434,12 @@ def main():
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--out", default="bench-out")
     ap.add_argument("--keep", action="store_true", help="keep the data directory")
-    ap.add_argument("--username", default="administrator@vsphere.local")
-    ap.add_argument("--password", default="VMware1!")
+    ap.add_argument("--username", default="administrator@vsphere.local",
+                    help="account the simulator is started with and the replay signs in as")
+    ap.add_argument("--password", help="its password; made up for the run when omitted")
     args = ap.parse_args()
+    if not args.password:
+        args.password = secrets.token_hex(16)
     if args.runs < 1:
         ap.error("--runs must be positive")
     run(args)

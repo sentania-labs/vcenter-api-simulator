@@ -312,7 +312,7 @@ func TestRemoveHostsUsesStorageKindReason(t *testing.T) {
 			}
 			dc := &topology.Datacenter{Clusters: []*topology.Cluster{cl}}
 			c := &Controller{}
-			c.cur.Store(&running{topo: &topology.Topology{Datacenters: []*topology.Datacenter{dc}}})
+			c.cur.Store(&running{sc: &scenario.Scenario{}, topo: &topology.Topology{Datacenters: []*topology.Datacenter{dc}}})
 			p, err := planRemoveHosts(c, params(t, map[string]any{"cluster": cl.Key, "pick": []string{"esx01"}}), Caller{})
 			if err != nil {
 				t.Fatal(err)
@@ -919,52 +919,72 @@ func TestToolThatSignsOutIsNotConnected(t *testing.T) {
 		connected(c, "signed in again")
 	})
 
-	t.Run("REST DELETE /api/session", func(t *testing.T) {
-		c := newCtl(t, small(t), "", "t")
-		tool := newTool(t, c, "rest-collector/1.0")
-		rest := func(method, path, token string) (int, string) {
-			req, err := http.NewRequest(method, tool.srv.URL+path, nil)
-			if err != nil {
-				t.Fatal(err)
+	// the session resource under both of its spellings: /api, and the older
+	// /rest one whose answers are wrapped in a value
+	for _, api := range []struct{ session, read string }{
+		{"/api/session", "/api/vcenter/cluster"},
+		{"/rest/com/vmware/cis/session", "/rest/vcenter/vm"},
+	} {
+		t.Run("REST DELETE "+api.session, func(t *testing.T) {
+			c := newCtl(t, small(t), "", "t")
+			tool := newTool(t, c, "rest-collector/1.0")
+			rest := func(method, path, token string) (int, string) {
+				req, err := http.NewRequest(method, tool.srv.URL+path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("User-Agent", tool.agent)
+				if token == "" {
+					req.SetBasicAuth(user, pass)
+				} else {
+					req.Header.Set("vmware-api-session-id", token)
+				}
+				res, err := tool.hc.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				b, _ := io.ReadAll(res.Body)
+				return res.StatusCode, string(b)
 			}
-			req.Header.Set("User-Agent", tool.agent)
-			if token == "" {
-				req.SetBasicAuth(user, pass)
-			} else {
-				req.Header.Set("vmware-api-session-id", token)
+			signIn := func() string {
+				st, body := rest(http.MethodPost, api.session, "")
+				var token string
+				var wrapped struct{ Value string }
+				if json.Unmarshal([]byte(body), &wrapped) == nil {
+					token = wrapped.Value
+				} else {
+					_ = json.Unmarshal([]byte(body), &token)
+				}
+				if st/100 != 2 || token == "" {
+					t.Fatalf("REST sign-in: %d %s", st, body)
+				}
+				if st, body := rest(http.MethodGet, api.read, token); st != 200 {
+					t.Fatalf("GET %s: %d %s", api.read, st, body)
+				}
+				return token
 			}
-			res, err := tool.hc.Do(req)
-			if err != nil {
-				t.Fatal(err)
+			if _, ok := c.lastSignin(user); ok {
+				t.Fatal("a last sign-in before any sign-in")
 			}
-			defer res.Body.Close()
-			b, _ := io.ReadAll(res.Body)
-			return res.StatusCode, string(b)
-		}
-		signIn := func() string {
-			st, body := rest(http.MethodPost, "/api/session", "")
-			var token string
-			if st/100 != 2 || json.Unmarshal([]byte(body), &token) != nil || token == "" {
-				t.Fatalf("REST sign-in: %d %s", st, body)
+			token := signIn()
+			connected(c, "signed in")
+			if _, ok := c.lastSignin(user); !ok {
+				t.Error("the sign-in left no last sign-in for the user")
 			}
-			if st, body := rest(http.MethodGet, "/api/vcenter/cluster", token); st != 200 {
-				t.Fatalf("list clusters: %d %s", st, body)
+			if st, body := rest(http.MethodDelete, api.session, token); st/100 != 2 {
+				t.Fatalf("DELETE %s: %d %s", api.session, st, body)
 			}
-			return token
-		}
-		token := signIn()
-		connected(c, "signed in")
-		if st, body := rest(http.MethodDelete, "/api/session", token); st/100 != 2 {
-			t.Fatalf("DELETE /api/session: %d %s", st, body)
-		}
-		out := lastCall(c)
-		if out.Method != "DELETE /api/session" || out.User != user {
-			t.Fatalf("the sign-out was recorded as %+v", out)
-		}
-		left(c, "after DELETE /api/session", out.Time)
-		signIn()
-		connected(c, "signed in again")
-	})
+			out := lastCall(c)
+			// the request is recorded under the path the tool used
+			if out.Method != "DELETE "+api.session || out.User != user {
+				t.Fatalf("the sign-out was recorded as %+v", out)
+			}
+			left(c, "after DELETE "+api.session, out.Time)
+			signIn()
+			connected(c, "signed in again")
+		})
+	}
 }
 
 // A tool that holds two sessions and signs out of one is still connected
@@ -1428,6 +1448,69 @@ func TestStartupRefusesSavedNoVSANScenario(t *testing.T) {
 	}
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(state) {
 		t.Fatalf("startup changed saved state or removed it: %v", err)
+	}
+}
+
+func TestDataDirectoryAllowsOneWriter(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{Scenario: small(t), SourceHash: "writer", DataDir: dir}
+	first, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	other := opts
+	other.DataDir = alias
+	second, err := New(other)
+	if second != nil {
+		second.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("second controller with the same data directory: %v", err)
+	}
+
+	first.Close()
+	second, err = New(other)
+	if err != nil {
+		t.Fatalf("start after the first controller closed: %v", err)
+	}
+	defer second.Close()
+	first.Close() // Cleanup may call Close after another controller took over.
+	third, err := New(opts)
+	if third != nil {
+		third.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("second Close released the new controller's lock: %v", err)
+	}
+}
+
+func TestHistoryKeepsLatest500AcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	clk := &clock{t: time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)}
+	c := newCtlAt(t, small(t), dir, "history", clk.now)
+	for i := range 506 {
+		clk.add(time.Second)
+		c.SetPaused(i%2 == 0)
+	}
+	before := c.History()
+	if len(before) != 500 || c.Home().HistoryCount != 500 {
+		t.Fatalf("live history has %d entries, want 500", len(before))
+	}
+	if !before[0].At.Equal(clk.now()) || !before[499].At.Equal(clk.now().Add(-499*time.Second)) {
+		t.Fatal("live history did not keep the newest entries")
+	}
+	c.Close()
+
+	clk.add(time.Second)
+	after := newCtlAt(t, small(t), dir, "history", clk.now).History()
+	if len(after) != 500 || !after[0].At.Equal(clk.now()) || after[1] != before[0] || after[499] != before[498] {
+		t.Fatal("restarted history did not keep the newest entries and add the startup event")
 	}
 }
 

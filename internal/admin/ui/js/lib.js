@@ -144,6 +144,29 @@ export class ApiError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 export const polling = { active: false };
+
+// ---- one name per change ------------------------------------------------------------
+// Every request that makes a change carries a name (submission), and the
+// simulator makes a named change once: asked again by the same name, it gives
+// the first answer. A change keeps its name until an answer to it arrives,
+// so pressing the button again after a lost answer asks about the same
+// change, confirmed or not. The name belongs to the values it was sent with:
+// a form altered in between is another change, under another name.
+const changeOf = (body) => JSON.stringify([body.params, body.at || null]);
+export function named(F, body) {
+  const lost = F._lost;
+  body.submission = lost && lost.change === changeOf(body) ? lost.name : Date.now().toString(36) + Math.random().toString(36).slice(2);
+  return body;
+}
+// unanswered remembers a request that got no answer, and says what to tell
+// the person: whether the change was made is not known when the simulator
+// could not be reached or failed while answering.
+export function unanswered(F, body, e) {
+  F._lost = { change: changeOf(body), name: body.submission };
+  if (e.status && e.status < 500) return e.message;
+  return `${e.message} No answer came back, so the change may or may not have been made. Press the button again as it is to find out: the same change is not made twice. If you alter anything first, it is sent as a new change.`;
+}
+export const answered = (F) => { delete F._lost; };
 export async function api(path, opts = {}) {
   const init = { method: opts.method || 'GET', headers: { 'X-Console': '1' }, cache: 'no-store' };
   if (polling.active && init.method === 'GET') init.headers['X-Console-Poll'] = '1';
