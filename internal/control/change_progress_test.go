@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sentania/vcenter-api-simulator/internal/scenario"
 )
 
 // slowBuild makes every build after it wait until release is called, and
@@ -269,5 +271,89 @@ func TestStopDuringAChangeKeepsTheSavedState(t *testing.T) {
 	now, _ := os.ReadFile(filepath.Join(dir, "console.json"))
 	if !bytes.Equal(saved, now) {
 		t.Error("the saved state changed after the simulator was stopped")
+	}
+}
+
+// Review of PR 133: a timed fault that runs out while a change is being
+// built stops at once, and is cleared when the build ends, even a failed one.
+func TestTimedFaultEndsDuringAChange(t *testing.T) {
+	ck := &clock{t: time.Date(2026, 11, 12, 14, 0, 0, 0, time.UTC)}
+	c := newCtlAt(t, small(t), "", "t", ck.now)
+	must(t, c, "fault", map[string]string{"preset": "perfdown"}, map[string]any{"until": "15m"})
+	cl := c.applied().topo.Clusters()[0]
+	if cl.PrimaryOnline() {
+		t.Fatal("the performance service was not switched off")
+	}
+	started, release := slowBuild(t)
+	done := startChange(t, c, started)
+	ck.add(16 * time.Minute)
+	// what the expiry timer does
+	c.mu.Lock()
+	c.sweep()
+	c.mu.Unlock()
+	if !cl.PrimaryOnline() {
+		t.Error("the performance service stayed off after its time, during a change")
+	}
+	release(errors.New("the build failed"))
+	waitResult(t, done)
+	if n := len(c.applied().sc.Conditions); n != 0 {
+		t.Errorf("%d conditions still listed after the build ended", n)
+	}
+	wantContains(t, history(c), "A fault turned itself off.")
+}
+
+// Review of PR 133: a tool's license marker set during a build is kept only
+// when the change left the marker alone; when both changed it, the change
+// is refused and the tool's marker stays.
+func TestLicenseMarkerSetDuringAChange(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		c := newCtl(t, small(t), "", "t")
+		started, release := slowBuild(t)
+		next := clone(c.applied().sc)
+		next.Defaults.Hosts++
+		if both {
+			next.Licensing.Manager = &scenario.LicenseManager{Identity: "from-the-document", URL: "https://ops-a.test"}
+		}
+		errs := make(chan error, 1)
+		go func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			_, err := c.applyScenario(next, false)
+			errs <- err
+		}()
+		<-started
+		c.mu.Lock()
+		tool := clone(c.applied().sc)
+		tool.Licensing.Manager = &scenario.LicenseManager{Identity: "from-a-tool", URL: "https://ops-b.test"}
+		r := c.applied()
+		c.cur.Store(&running{version: r.version, at: r.at, sc: tool, topo: r.topo, sim: r.sim})
+		c.mu.Unlock()
+		release(nil)
+		err := <-errs
+		got := c.applied().sc.Licensing.Manager
+		if got == nil || got.Identity != "from-a-tool" {
+			t.Errorf("both=%v: the tool's marker was not kept: %+v", both, got)
+		}
+		if both && err == nil {
+			t.Error("a change that set the marker was applied over the one a tool set meanwhile")
+		}
+		if !both && (err != nil || c.applied().sc.Defaults.Hosts != next.Defaults.Hosts) {
+			t.Errorf("a change that left the marker alone was not made: %v", err)
+		}
+		buildHook = nil
+	}
+}
+
+// Review of PR 133: Activity's limits cannot be changed while a change is
+// built, since the swap sets them from the new inventory.
+func TestActivityLimitsRefusedDuringAChange(t *testing.T) {
+	c := newCtl(t, small(t), "", "t")
+	started, release := slowBuild(t)
+	done := startChange(t, c, started)
+	_, err := c.ActivityLimits(0, 99)
+	release(nil)
+	waitResult(t, done)
+	if err == nil || !strings.Contains(err.Error(), "Another change is being made") {
+		t.Fatalf("limits changed during a change: %v", err)
 	}
 }

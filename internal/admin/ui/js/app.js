@@ -30,6 +30,8 @@ export const ctx = {
   go(path) { const h = '#' + path; if (location.hash === h) navigate(); else location.hash = h; },
   rerender() { render(); },
   async reload() { await Promise.all([loadHome(), loadScreen()]); render(); },
+  // holdChanges greys out the change buttons in a part redrawn in place
+  holdChanges(el) { if (el) holdChanges(el); },
   // refreshHome reads Home again soon, so a change just sent shows its bar
   refreshHome(ms = 600) { setTimeout(async () => { await loadHome(); render(); }, ms); },
   // say shows a green (or warning) line at the top of the current screen

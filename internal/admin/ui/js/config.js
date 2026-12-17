@@ -69,6 +69,7 @@ function refresh(ctx) {
   set('sum', summary(F));
   set('y-errs', problemList(F));
   set('gowrap', goButtons(F));
+  ctx.holdChanges?.(document.getElementById('gowrap'));
   const st = document.getElementById('y-st');
   if (st) st.outerHTML = String(status(F));
   sync();

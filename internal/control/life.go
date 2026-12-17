@@ -1152,6 +1152,10 @@ func (c *Controller) ActivityDial(req ActDial) (*ActDone, error) {
 func (c *Controller) ActivityLimits(lo, hi int) (*ActDone, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// a change in progress sets them from the inventory it builds
+	if err := c.busy(); err != nil {
+		return nil, err
+	}
 	vms := 0
 	for _, cl := range c.lifeWorld().Clusters() {
 		vms += cl.VMs

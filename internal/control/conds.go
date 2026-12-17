@@ -225,7 +225,9 @@ func (c *Controller) sweep() {
 		return
 	}
 	if c.changing != nil {
-		// cleared after the change in progress, which arms the timer again
+		// it stops now; it leaves the list when the change in progress
+		// ends, whether or not that is made
+		c.syncConditions(r)
 		return
 	}
 	next := clone(r.sc)

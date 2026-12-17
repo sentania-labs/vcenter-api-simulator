@@ -10,6 +10,7 @@ import (
 
 	"github.com/sentania/vcenter-api-simulator/internal/registry"
 	"github.com/sentania/vcenter-api-simulator/internal/scenario"
+	"github.com/sentania/vcenter-api-simulator/internal/sim"
 )
 
 // drainGrace is how long the replaced vCenter keeps answering requests that
@@ -135,8 +136,12 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 	nr, took, err := c.build(next, newReg, old.version+1)
 	c.mu.Lock()
 	c.changing = nil
-	// what fell due while it was built runs now, after it, each once
-	defer c.runDueLater()
+	// what fell due while it was built is done now, after it, each once:
+	// faults that ran out are cleared, then scheduled changes run
+	defer func() {
+		c.sweep()
+		c.runDueLater()
+	}()
 	if err != nil {
 		return false, err
 	}
@@ -153,6 +158,12 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 		if !onlyLicenseMarkerMoved(old.sc, cur.sc) {
 			nr.sim.Close()
 			return false, errors.New("the environment changed while the new one was being built, so it was not swapped in")
+		}
+		// the tool's marker is kept when this change left the marker alone;
+		// when both changed it, neither silently wins over the other
+		if !sim.SameLicenseManager(next.Licensing.Manager, old.sc.Licensing.Manager) {
+			nr.sim.Close()
+			return false, errors.New("a tool changed the license marker while the new environment was being built, and this change sets the marker too, so it was not swapped in")
 		}
 		next.Licensing.Manager = cur.sc.Licensing.Manager
 		nr.sim.SetLicensing(next.Licensing)
