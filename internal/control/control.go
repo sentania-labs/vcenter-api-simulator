@@ -316,7 +316,8 @@ func New(opts Options) (_ *Controller, retErr error) {
 	if err != nil {
 		return nil, err
 	}
-	if st != nil && (st.Format != 0 || st.Registry != nil) {
+	combined := st != nil && (st.Format != 0 || st.Registry != nil)
+	if combined {
 		c.reg, err = registry.Decode(st.Registry, sc.Seed, opts.Regenerate)
 		if errors.Is(err, registry.ErrSeedChanged) {
 			return nil, fmt.Errorf("control: registry in %s: %w", c.statePath(), err)
@@ -336,6 +337,18 @@ func New(opts Options) (_ *Controller, retErr error) {
 		return nil, err
 	}
 	c.buildMs = took.Milliseconds()
+	if moved, built := c.reg.Repaired(); moved > 0 {
+		// The save below writes the repaired registry into console.json
+		// atomically. What it replaces stays beside it: console.json.previous,
+		// or the legacy registry.json, which is never written. If that save
+		// fails, the next start makes the same repair.
+		previous := c.statePath() + ".previous"
+		if !combined {
+			previous = filepath.Join(opts.DataDir, "registry.json")
+		}
+		log.Printf("control: registry repaired: %d of %d entries reserved the same references as another and were given new ones (%d of them in the inventory, whose references change); every other reference is unchanged; the previous registry is kept in %s",
+			moved, c.reg.Len(), built, previous)
+	}
 	c.cur.Store(r)
 	c.syncConditions(r)
 	c.initLife(r)

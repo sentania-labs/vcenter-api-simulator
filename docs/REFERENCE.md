@@ -89,6 +89,15 @@ save combines the scenario and registry in `console.json`. The legacy
 pre-upgrade backup before starting an older version to keep its scenario and
 registry in sync.
 
+A registry written by a release before v0.6.0 can hold reference ranges that
+overlap. It still loads. Where two VMs reserve the same range, which would
+give both one reference, the VM in the inventory keeps the range and the
+other entry gets a new range above all the others. One log line says how
+many entries were repaired. Every other reference stays as the older release
+served it. The repaired registry is saved in `console.json`, and the file it
+replaces is kept beside it, as `console.json.previous` or the legacy
+`registry.json`.
+
 If the volume is full, the simulator keeps serving from memory and says so in
 its log and on Home. The environment may be lost at the next restart, and a
 certificate that could not be saved changes then.
