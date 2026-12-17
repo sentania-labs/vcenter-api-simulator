@@ -69,6 +69,7 @@ function refresh(ctx) {
   set('sum', summary(F));
   set('y-errs', problemList(F));
   set('gowrap', goButtons(F));
+  ctx.holdChanges?.(document.getElementById('gowrap'));
   const st = document.getElementById('y-st');
   if (st) st.outerHTML = String(status(F));
   sync();
@@ -240,7 +241,7 @@ async function apply(ctx, sent) {
     named(F, body);
   }
   const later = !!body.at;
-  F._busy = true; ctx.rerender();
+  F._busy = true; ctx.rerender(); ctx.refreshHome?.();
   let r;
   try { r = await api('/task/config', { body }); } catch (e) {
     F._busy = false;

@@ -113,6 +113,11 @@ test('Home says what is running, who is connected and what needs attention', () 
   assert.match(text(fresh), /Point your tool at it/);
   assert.match(text(fresh), /Nothing has connected yet/);
 
+  // a scheduled change whose time came during another change waits for it
+  const due = home.screen(['home']).render(ctxOf({ ...homeView, scheduled: [{ ...homeView.scheduled[0], due: true }] }));
+  clean(due, 'Home, scheduled change due');
+  assert.match(text(due), /It was due at .* and runs as soon as the change being made is finished\./);
+
   const gone = home.screen(['home']).render(ctxOf({ ...homeView, running: false, pausedAt: now, tools: [{ ...homeView.tools[0], state: 'paused', since: now, unknown: 0, fault: 0 }] }));
   clean(gone, 'Home, paused');
   assert.match(text(gone), /The simulator is paused/);

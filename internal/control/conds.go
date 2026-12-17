@@ -224,6 +224,12 @@ func (c *Controller) sweep() {
 		c.pruneEnded()
 		return
 	}
+	if c.changing != nil {
+		// it stops now; it leaves the list when the change in progress
+		// ends, whether or not that is made
+		c.syncConditions(r)
+		return
+	}
 	next := clone(r.sc)
 	next.Conditions = keep
 	if _, err := c.applyScenario(next, false); err != nil {

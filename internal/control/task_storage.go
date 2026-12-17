@@ -791,6 +791,9 @@ func planDisconnect(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error)
 func (c *Controller) storageChange(id, text string, change func(*scenario.Scenario, store), done, history func(store) string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.busy(); err != nil {
+		return "", err
+	}
 	c.sweep()
 	old := c.applied()
 	s, ok := findStore(old.sc, id)
@@ -799,7 +802,10 @@ func (c *Controller) storageChange(id, text string, change func(*scenario.Scenar
 	}
 	next := clone(old.sc)
 	change(next, s)
-	if _, err := c.applyScenario(next, false); err != nil {
+	c.applying = text + " " + s.Name
+	_, err := c.applyScenario(next, false)
+	c.applying = ""
+	if err != nil {
 		c.fail(text+" "+s.Name, err, "", nil, "/storage/"+id)
 		return "", err
 	}

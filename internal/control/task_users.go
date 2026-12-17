@@ -267,6 +267,9 @@ func hasFullAccess(s credentials.Snapshot) bool {
 func (c *Controller) RemoveUser(name string) (done, tone string, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.busy(); err != nil {
+		return "", "", err
+	}
 	next := c.auth.Snapshot()
 	if !next.Has(name) {
 		return "", "", invalid("There is no user called %s. It may have been removed already.", name)
@@ -301,6 +304,9 @@ func (c *Controller) RemoveUser(name string) (done, tone string, err error) {
 func (c *Controller) SetAnyLogin(on bool) (done, tone string, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := c.busy(); err != nil {
+		return "", "", err
+	}
 	next := c.auth.Snapshot()
 	if next.AnyLogin == on {
 		return "", "", invalid("It is already %s.", map[bool]string{true: "on", false: "off"}[on])

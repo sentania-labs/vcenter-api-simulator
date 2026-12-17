@@ -90,8 +90,29 @@ the console's settings and the request log across restarts. The claim survives
 identities and a new certificate, which breaks anything a tool pinned.
 
 `persistence.size` defaults to 1Gi. That holds the state files and the request
-log's cap (24 MiB). Larger inventories need more memory, not more disk: see
-[sizing](../../docs/sizing.md).
+log's cap (24 MiB). Larger inventories need more memory, not more disk.
+
+## Memory
+
+The default limit, `resources.limits.memory: 512Mi`, is enough for about 100
+clusters of 4 hosts or about 800 VMs. A change to clusters, hosts, storage or
+versions builds a second copy of the inventory before it swaps, so memory peaks
+at about twice what the pod uses when idle, and more while tools collect. Over the
+limit, the pod is killed during the change and tools see 503 until it has started
+again.
+
+| Environment | `resources.limits.memory` |
+|---|---|
+| Up to about 100 clusters of 4 hosts, or about 800 VMs | 512Mi |
+| About 300 clusters of 4 hosts | 1Gi |
+| About 5,000 VMs | 2Gi |
+| About 20,000 VMs | 4Gi |
+| About 60,000 VMs | 12Gi |
+
+Before a change that adds clusters or hosts, the console says how much memory to
+allow and warns when that is more than the pod's limit. Every such change also
+signs connected tools out once. The measurements are in
+[sizing](../../docs/sizing.md#what-a-change-costs).
 
 ### Upgrading
 

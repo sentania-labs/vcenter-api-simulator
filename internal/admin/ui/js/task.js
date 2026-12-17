@@ -342,7 +342,7 @@ export function taskScreen(kind, query, tab, title) {
       // twice. A request sent after its box (sent) keeps the name it had.
       named(F, body);
     }
-    F._busy = true; ctx.rerender();
+    F._busy = true; ctx.rerender(); ctx.refreshHome?.();
     let r;
     try { r = await api(`/task/${kind}`, { body }); }
     catch (e) { F._busy = false; F._err = { _: unanswered(F, body, e) }; ctx.rerender(); window.scrollTo(0, 0); return; }

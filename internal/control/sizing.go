@@ -10,12 +10,54 @@ import (
 
 const mib int64 = 1 << 20
 
-// MemoryRequired is a conservative planning budget, not a heap prediction.
-// It allows two collectors, transient SOAP buffers, and overlapping old/new
-// inventories during rebuild. See docs/sizing.md for the measured envelope.
+// The memory a vCenter of a given size needs, from measurements of the real
+// binary (issue 116: vSAN ESA clusters of 4 hosts, the default VM shape, RSS
+// as the operating system reports it, in decimal units):
+//
+//	idle RSS  = 48 MB + 175 kB a host + 30 kB a VM
+//	change    = 48 MB + 2.2 * (175 kB a host + 30 kB a VM)
+//
+// A change builds a whole second vCenter beside the running one, so the part
+// that grows with the inventory exists twice, plus the build's own garbage:
+// 2.2 times. The fixed 48 MB (the Go runtime, the catalog) is not copied.
+// Checked against the measured peaks (estimate / measured):
+//
+//	  40 hosts,     40 VMs:   48 + 2.2 * (  7.0 +    1.2) =   66 /   82 MB  -19%
+//	 200 hosts,    200 VMs:   48 + 2.2 * ( 35.0 +    6.0) =  138 /  156 MB  -11%
+//	 400 hosts,    400 VMs:   48 + 2.2 * ( 70.0 +   12.0) =  228 /  257 MB  -11%
+//	1200 hosts,  1,200 VMs:   48 + 2.2 * (210.0 +   36.0) =  589 /  596 MB   -1%
+//	 100 hosts,  5,000 VMs:   48 + 2.2 * ( 17.5 +  150.0) =  417 /  455 MB   -8%
+//	 200 hosts, 20,000 VMs:   48 + 2.2 * ( 35.0 +  600.0) = 1445 / 1356 MB   +7%
+//	 400 hosts, 60,000 VMs:   48 + 2.2 * ( 70.0 + 1800.0) = 4162 / 4104 MB   +1%
+//
+// TestMemoryEstimateMatchesMeasurements keeps it within 30% of each.
+//
+// Tools that collect need memory on top, and it grows with the inventory:
+// two clients reading every property of every object with full request
+// capture (docs/sizing.md) added 98 MiB at 800 VMs and 547 MiB at 5,009 VMs,
+// about 112 KiB a VM. The allowance for two collectors is 32 MiB plus that.
+const (
+	baseBytes        = 48_000_000
+	hostBytes        = 175_000
+	vmBytes          = 30_000
+	changeTenths     = 22 // the change factor, 2.2, in tenths
+	collectorBase    = 32 * mib
+	collectorVMBytes = 112 << 10
+)
+
+// changePeak is the memory a change to a vCenter of this size peaks at,
+// before any tool collects.
+func changePeak(p *Projection) int64 {
+	grows := int64(p.Hosts)*hostBytes + int64(p.VMs)*vmBytes
+	return baseBytes + grows*changeTenths/10
+}
+
+// MemoryRequired is the memory to allow for a vCenter of this size: a change
+// in progress while two tools collect everything, rounded up to 64 MiB. It is
+// a planning figure from measurements, not a promise: see docs/sizing.md.
 func MemoryRequired(p *Projection) int64 {
-	n := 128*mib + int64(p.Hosts)*2*mib + int64(p.VMs)*256*1024 + int64(p.NVMe+p.LocalDisks)*16*1024
-	return ((n + 255*mib) / (256 * mib)) * 256 * mib
+	n := changePeak(p) + collectorBase + int64(p.VMs)*collectorVMBytes
+	return (n + 64*mib - 1) / (64 * mib) * 64 * mib
 }
 
 // memoryLimit walks this process's cgroup v2 ancestry because a parent slice

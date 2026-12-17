@@ -5,8 +5,11 @@
 | Environment | Memory limit | CPUs | Data volume |
 |---|---|---|---|
 | The default: 1 cluster, 4 hosts, 4 VMs | 512Mi | 1 | 100Mi |
-| Up to about 800 VMs (4 clusters, 32 hosts) | 512Mi | 1 | 1Gi |
+| Up to about 100 clusters of 4 hosts, or about 800 VMs | 512Mi | 1 | 1Gi |
+| About 300 clusters of 4 hosts (1,200 hosts, 1,200 VMs) | 1Gi | 1 | 1Gi |
 | **215 hosts and 5,009 VMs** (7 clusters) | **2Gi** | **2** | **1Gi** |
+| About 20,000 VMs | 4Gi | 2 | 1Gi |
+| About 60,000 VMs | 12Gi | 2 | 1Gi |
 
 For the large size, request 1Gi and one CPU if you reserve capacity separately
 from limits. Memory is what runs out first: 512Mi is not enough for the large
@@ -18,11 +21,55 @@ Kubernetes volume needs a storage class that allows it
 ([chart's README](../charts/vcenter-api-simulator/README.md#upgrading)).
 
 The console helps you plan. Before a change that adds clusters or hosts, it shows
-a memory estimate (128Mi plus 2Mi per host, 256Ki per VM and 16Ki per physical
-device, rounded up to 256Mi). Where it can read the container's memory limit, it
-warns before a change that would not fit. It is a planning number, not a
-guarantee. Different tools, several collecting at once, more disks per VM, a
-rebuild while tools collect and full request capture can all need more.
+how much memory to allow. That is what a change was measured to peak at (48 MB,
+plus 175 kB a host and 30 kB a VM, times 2.2 because a change builds a second
+copy), plus 32Mi and 112Ki a VM for two tools that read everything. It is rounded
+up to 64Mi. Where it can read the container's memory limit, it warns before a
+change that would not fit. It is a planning number, not a guarantee. More disks
+per VM, more than two tools collecting at once and full request capture can need
+more. The collectors' part was measured up to 5,009 VMs; above that it is the
+same rule carried on, and tools that read less than everything need less.
+
+## What a change costs
+
+Every change to clusters, hosts, storage, versions or the domain builds a whole
+second vCenter next to the running one, then swaps them. That takes about as long
+as starting up, and memory roughly doubles until the swap.
+
+**Every rebuild signs connected tools out.** After the swap, every request on a
+session made before it is refused (`NotAuthenticated` on SOAP, 401 on REST), at
+every size. Signing in again works at once, and ids stay the same. A
+`WaitForUpdatesEx` parked on the old vCenter is cut, not answered: about 30 seconds
+after the swap the connection drops with no reply. A tool that signs in again
+when its session ends recovers within one collection. Slowness, faults, licensing
+and Activity change the running vCenter in place and sign nobody out.
+
+While the new vCenter is built, the API keeps answering from the old one at
+normal speed, and so does the console. Home and a bar on every screen say what is
+being changed, since when, and how long the last rebuild took. Every other change
+is refused with a message until it is finished, and its buttons are greyed out. A
+scheduled change that comes due meanwhile runs once, right after. Activity waits
+and catches up. If the build fails, or the simulator is stopped during it, the
+running vCenter and what was saved stay as they were, and the console says why.
+
+Measured on loopback with 6 CPUs and no caps, vSAN ESA clusters of 4 hosts, the
+default VM shape, and no tool collecting. "One change" is the console's "add one
+cluster". Memory is RSS as the operating system reports it.
+
+| Size | Hosts | VMs | Start-up | One change | Memory idle | Peak during the change | Console allows |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 10 clusters | 40 | 40 | 0.9 s | 0.5 s | 55 MB | 82 MB | 128Mi |
+| 50 clusters | 200 | 200 | 2.6 s | 2.1 s | 83 MB | 156 MB | 192Mi |
+| 100 clusters | 400 | 400 | 3.3 s | 3.5 s | 126 MB | 257 MB | 320Mi |
+| 300 clusters | 1,200 | 1,200 | 10.8 s | 11.6 s | 290 MB | 596 MB | 768Mi |
+| 25 clusters | 100 | 5,000 | 6.9 s | 7.5 s | 209 MB | 455 MB | 1,024Mi |
+| 50 clusters | 200 | 20,000 | 26.2 s | 31.5 s | 662 MB | 1,356 MB | 3,648Mi |
+| 100 clusters | 400 | 60,000 | 137 s | 112 s | 1,874 MB | 4,104 MB | 10,624Mi |
+
+"Console allows" includes two tools reading everything, which this run did not
+have. Memory stays near the peak for a while after a change: Go returns freed
+memory to the system slowly, and the old vCenter keeps answering requests that
+were in flight for 30 seconds before it closes.
 
 ## Measurements
 
