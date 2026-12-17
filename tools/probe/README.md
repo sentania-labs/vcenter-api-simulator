@@ -19,7 +19,8 @@ your disk, and only when you pass `--zip`.
 # print the call plan only, no connection and no credential needed
 python3 tools/probe/probe.py --dry-run
 
-# walk the simulator on 127.0.0.1:18443
+# walk the simulator on 127.0.0.1:18443, started with the same account
+# (VCSIM_USERNAME=u VCSIM_PASSWORD=p; it has no default login)
 export VCENTER_URL=https://127.0.0.1:18443 VCENTER_USER=u VCENTER_PASSWORD=p
 python3 tools/probe/probe.py https://127.0.0.1:18443 --out /tmp
 
@@ -112,8 +113,11 @@ port with the `phase1` scenario, runs the walk three times, and asserts the
 tree is complete: the inventory types, the performance-service families, the
 fault records, that the sanitized copy keeps type names and masks names, the
 login user, hardware identifiers and credentials, that the tarball holds no
-raw tree, and that a run without `--zip` leaves only the tarball. It needs
-`go` and exits non-zero on any failure.
+raw tree, and that a run without `--zip` leaves only the tarball. The simulator
+has no default login, so each run makes up a read-only account, starts the
+simulator with it (`VCSIM_USERNAME`, `VCSIM_PASSWORD`, `VCSIM_ROLE`) and signs
+the walk in with the same one. It needs `go` and exits non-zero on any failure.
+CI runs it.
 
 ```sh
 python3 tools/probe/test_probe.py [work-dir]

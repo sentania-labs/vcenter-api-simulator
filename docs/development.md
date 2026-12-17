@@ -61,8 +61,9 @@ screen, Home and request capture are all counted from it.
 | A week of Activity at the large size | `VCSIM_LARGE=7 go test ./internal/control -run TestActivityADayAtTheLargeSize -v` | By hand. Builds 5,009 VMs. [Numbers](sizing.md#measurements) |
 | A property collector subscription across the large size, two simulated hours of Activity | `VCSIM_LARGE_UPDATES=1 go test ./internal/control -run TestActivityLargePropertyStream -v` | By hand. Builds 5,009 VMs |
 | The reference pack's collector and `mp-test` against every cluster of a scenario | `tools/mp-harness/harness.py`, `tools/mp-harness/mp_test_run.py` | Manual `mp-acceptance` workflow |
-| The read-only vCenter walk | `tools/probe/test_probe.py` | By hand. See [`tools/probe/README.md`](../tools/probe/README.md) |
-| Scale replay | `tools/bench/bench.py` | By hand. See [`tools/bench/README.md`](../tools/bench/README.md) |
+| The read-only vCenter walk against the built simulator | `python3 tools/probe/test_probe.py` | CI `tools` job. See [`tools/probe/README.md`](../tools/probe/README.md) |
+| Scale replay: the projections and one pass of the four-host scenario | `python3 tools/bench/test_bench.py` | CI `tools` job |
+| Scale replay at size | `tools/bench/bench.py` | By hand. See [`tools/bench/README.md`](../tools/bench/README.md) |
 
 Locally, with govc installed:
 

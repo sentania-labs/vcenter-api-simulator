@@ -27,6 +27,7 @@ import io
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -36,7 +37,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-USER, PASSWORD = "ro-user", "VMware1-sim"
+# There is no published default login. Each run makes up a read-only account,
+# gives it to the simulator it starts and signs the walk in with it.
+USER, PASSWORD = "ro-" + secrets.token_hex(4), secrets.token_hex(16)
 MASKED_KEYS = ("serialNumber", "model", "vendor")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -67,6 +70,7 @@ def start(binary: str, out_dir: str, port: int):
     proc = subprocess.Popen(
         [binary, "-scenario", os.path.join(ROOT, "examples/scenarios/phase1.yaml"),
          "-data", os.path.join(out_dir, "data"), "-listen", f"127.0.0.1:{port}"],
+        env=dict(os.environ, VCSIM_USERNAME=USER, VCSIM_PASSWORD=PASSWORD, VCSIM_ROLE="read-only"),
         cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
     for _ in range(60):
         try:

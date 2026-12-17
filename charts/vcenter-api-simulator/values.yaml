@@ -196,6 +196,8 @@ ingress:
     - /rest
     - /stats
     - /wcp
+    - /pbm
+    - /sms
   pathType: Prefix
   tls:
     # Terminate TLS at the ingress with this Secret (cert-manager annotations
