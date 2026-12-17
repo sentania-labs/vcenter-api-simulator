@@ -370,7 +370,7 @@ func (c *Controller) Home() *HomeView {
 	return v
 }
 
-// History returns everything that was changed, newest first.
+// History returns up to the last 500 entries, newest first.
 func (c *Controller) History() []TimelineEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()

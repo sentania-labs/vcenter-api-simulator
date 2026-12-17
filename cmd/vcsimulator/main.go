@@ -6,7 +6,7 @@
 //
 // The scenario file (package scenario) describes the inventory, who may log
 // in, the certificate and the failure and latency knobs. The data directory
-// holds the identity registry (registry.json) and, unless the scenario names
+// holds the identity registry in console.json and, unless the scenario names
 // a certificate, the self-signed key pair (tls/cert.pem, tls/key.pem); both
 // persist across restarts so identities and the pinned certificate do not
 // change. Without -scenario the built-in Phase 1 scenario (one four-host
@@ -222,10 +222,6 @@ func run() error {
 		}
 	}()
 
-	cert, err := certificate(sc, *dataDir, *tlsDir, *tlsCert, *tlsKey, *names, *tlsManaged)
-	if err != nil {
-		return err
-	}
 	if _, err := sc.Credentials(); err != nil {
 		return err
 	}
@@ -245,15 +241,24 @@ func run() error {
 	}
 	health := &serve.Health{}
 	health.SetVersions(vimVersions(vc))
-	ls, err := serve.Listen(listen, health, cert)
-	if err != nil {
-		return err
-	}
-	defer ls.Close()
+	var ls *serve.Listeners
+	defer func() {
+		if ls != nil {
+			ls.Close()
+		}
+	}()
 	start := time.Now()
 	ctl, err := control.New(control.Options{
 		Scenario: sc, SourceHash: sourceHash(*scenarioPath, sc), DataDir: *dataDir, Regenerate: *regenerate,
-		Credentials: extra, CredentialRole: *role, SessionTimeout: *sessionTimeout, AnyLogin: *anyLogin, Certificate: cert,
+		Credentials: extra, CredentialRole: *role, SessionTimeout: *sessionTimeout, AnyLogin: *anyLogin,
+		PrepareCertificate: func() (*serve.Certificate, error) {
+			cert, err := certificate(sc, *dataDir, *tlsDir, *tlsCert, *tlsKey, *names, *tlsManaged)
+			if err != nil {
+				return nil, err
+			}
+			ls, err = serve.Listen(listen, health, cert)
+			return cert, err
+		},
 		Version: version, Commit: commit, Endpoint: endpointName(*names), APIAddrs: listen, AdminAddr: *adminAddr,
 		ApplianceNetwork: sim.ApplianceNetwork{DNSServers: splitNonempty(*applianceDNS), IPv4: *applianceIPv4},
 		PublicURL:        *publicURL, ReportURL: *reportURL, LookupTrustFile: *lookupTrust,

@@ -231,7 +231,7 @@ func (c *Controller) recordVM(cluster string, number int, added bool) {
 func (c *Controller) lifeStep() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.life == nil {
+	if c.life == nil || c.stopping.Load() {
 		return
 	}
 	r := c.applied()
@@ -277,17 +277,6 @@ func (c *Controller) saveLife(force bool) {
 		return
 	}
 	c.lifeDirty, c.lifeSaved = false, time.Now()
-}
-
-// closeLife stops the clock and saves.
-func (c *Controller) closeLife() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.lifeStop != nil {
-		close(c.lifeStop)
-		c.lifeStop = nil
-	}
-	c.saveLife(true)
 }
 
 // ---------------------------------------------------------------------------
