@@ -90,6 +90,17 @@ func (s *restSessions) valid(token string) bool {
 	return true
 }
 
+// expire drops the sessions that have been idle for timeout.
+func (s *restSessions) expire(timeout time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for token, session := range s.tokens {
+		if time.Since(session.last) >= timeout {
+			delete(s.tokens, token)
+		}
+	}
+}
+
 func (s *restSessions) serve(w http.ResponseWriter, r *http.Request) bool {
 	// The older API returns the same reads inside a value envelope.
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/rest/") && r.URL.Path != legacySessionPath {

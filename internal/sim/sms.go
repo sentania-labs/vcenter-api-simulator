@@ -133,6 +133,9 @@ func (h *handler) checkSession(key string, use bool) string {
 		}
 		return ""
 	}
+	if _, ok := h.timedOut[key]; ok {
+		return "expired"
+	}
 	return "unknown-session"
 }
 

@@ -238,6 +238,7 @@ func New(opts Options) (*Simulator, error) {
 	vsanhealth.Install(m.Service, s.Env)
 	h := &handler{mux: m.Service.ServeMux, cat: cat, env: s.Env, strictLogin: len(creds) > 0 || opts.Authenticate != nil, role: opts.UserRole, registry: m.Service.Context.Map, rest: restSessions{tokens: map[string]restSession{}, credentials: creds, check: opts.Authenticate, registry: m.Service.Context.Map, catalog: cat, publicAddress: opts.PublicAddress, network: network}, license: *newLicenseSessions(creds, opts.Authenticate), tls: opts.Certificate}
 	h.timeout.Store(int64(opts.SessionTimeout))
+	h.reapKick, h.reaped = make(chan struct{}, 1), make(chan struct{})
 	h.rest.timeout = &h.timeout
 	h.rest.access = &h.accessMu
 	h.license.timeout = &h.timeout
@@ -248,6 +249,7 @@ func New(opts Options) (*Simulator, error) {
 	h.rest.bearer = h.bearerUser
 	h.rest.exchange = h.exchangeToken
 	s.Handler = h
+	go h.reapLoop(s.closed)
 	s.SetLicensing(opts.Licensing)
 	return s, nil
 }
@@ -260,6 +262,8 @@ func (s *Simulator) Close() {
 	s.closeOnce.Do(func() { close(s.closed) })
 	if h, ok := s.Handler.(*handler); ok {
 		h.rest.closeStats()
+		// the sweep sends vcsim a Logout: let one in progress finish
+		<-h.reaped
 	}
 	if s.server != nil {
 		s.server.Close()
@@ -1029,9 +1033,16 @@ type handler struct {
 	// cookie: Login, LoginByToken and CloneSession. A clone ticket is never
 	// one of them, though govmomi keeps it in the same session list. The
 	// value is when a storage service last answered the session, which
-	// vcsim's own last-active time does not see; zero if never.
+	// vcsim's own last-active time does not see; zero if never. timedOut
+	// holds the keys of sessions that were ended for being idle, so that a
+	// refusal can still say so; pruneSignedIn bounds both.
 	signedMu sync.Mutex
 	signedIn map[string]time.Time
+	timedOut map[string]struct{}
+	// reapKick restarts reapLoop's wait after a timeout change; reaped is
+	// closed when the loop has ended.
+	reapKick chan struct{}
+	reaped   chan struct{}
 	tls      *serve.Certificate
 
 	sim       *Simulator
@@ -1124,7 +1135,12 @@ func (s *Simulator) SessionUser(r *http.Request) string {
 
 // SetSessionTimeout changes the idle timeout for both existing and new sessions.
 func (s *Simulator) SetSessionTimeout(timeout time.Duration) {
-	s.Handler.(*handler).timeout.Store(int64(timeout))
+	h := s.Handler.(*handler)
+	h.timeout.Store(int64(timeout))
+	select {
+	case h.reapKick <- struct{}{}:
+	default:
+	}
 }
 
 func (h *handler) expireSOAPSession(r *http.Request) {
@@ -1136,12 +1152,9 @@ func (h *handler) expireSOAPSession(r *http.Request) {
 	if err != nil {
 		return
 	}
-	sm := h.registry.SessionManager()
-	probe := &simulator.Session{Map: h.registry, Registry: simulator.NewRegistry()}
-	view := probe.Get(sm.Reference()).(*simulator.SessionManager)
-	for _, session := range view.SessionList {
+	for _, session := range h.soapSessions() {
 		if session.Key == cookie.Value && time.Since(h.lastActive(session)) >= timeout {
-			sm.TerminateSession(&simulator.Context{Session: &simulator.Session{}, Map: h.registry}, &types.TerminateSession{SessionId: []string{session.Key}})
+			h.endSOAPSession(session)
 			return
 		}
 	}
@@ -1290,7 +1303,7 @@ func (h *handler) noteLogins(w http.ResponseWriter) {
 			if _, ok := h.signedIn[c.Value]; !ok {
 				h.signedIn[c.Value] = time.Time{}
 			}
-			if len(h.signedIn) > 4096 {
+			if len(h.signedIn)+len(h.timedOut) > 4096 {
 				h.pruneSignedIn()
 			}
 			h.signedMu.Unlock()
@@ -1312,6 +1325,7 @@ func (h *handler) pruneSignedIn() {
 			delete(h.signedIn, k)
 		}
 	}
+	clear(h.timedOut)
 }
 
 // invalidTicket answers LoginBySessionTicket the way a real vCenter answers a
