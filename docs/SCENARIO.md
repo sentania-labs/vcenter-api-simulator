@@ -89,7 +89,7 @@ serial it was first given. Serials are never reused.
 | add clusters, hosts or VMs | existing ones unchanged; new ones get new serials | existing ones unchanged; new objects are created last (VMs that rebalance onto a new host keep their MoRef: they are created in their own order and moved afterwards) |
 | add devices to an existing host | existing ones unchanged | existing ones unchanged; each new local datastore takes MoRefs from fresh space past every reservation |
 | remove entities | the rest unchanged; a removed cluster, host, VM or device keeps its serial for a later re-add | the rest unchanged; a removed object's references stay reserved for it |
-| change `seed` | refused at start unless `-regenerate` is given; then every identity changes | all change |
+| change `seed` | refused at start unless `-regenerate` is given; then every uuid changes | not necessarily: MoRefs do not depend on the seed. The same topology built again from an empty registry is numbered in the same order, so its objects can get the same MoRefs as before (`vm-NN`, `host-NN`, ...) under their new uuids |
 | change `telemetrySeed` | unchanged (every metric value changes) | unchanged |
 | change `domain` | unchanged | unchanged (host and guest names change; ids do not) |
 
@@ -101,7 +101,10 @@ their MoRefs across applies and restarts. A cluster, host, VM or device
 removed and later added back under the same seed and name gets its previous
 UUIDs and MoRefs back, unless its registry entries were retired by an
 explicit regeneration. `-regenerate` discards the registry; the same seed
-reproduces the same identities, so change the seed to mint new ones.
+reproduces the same identities, so change the seed to mint new UUIDs. A new
+seed does not mint new MoRefs: references are counter values reserved in
+creation order, whatever the seed, so a client that must see a different
+vCenter should key on the instance uuid, not on a MoRef having changed.
 
 ## Reference
 
