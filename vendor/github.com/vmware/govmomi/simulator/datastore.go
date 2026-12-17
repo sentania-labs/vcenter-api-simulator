@@ -72,7 +72,7 @@ func (ds *Datastore) model(m *Model) error {
 // Note that VirtualDevice file backing paths must use the vSAN uuid.
 func (ds *Datastore) resolve(ctx *Context, p string, remove ...bool) string {
 	if p == "" || !internal.IsDatastoreVSAN(ds.Datastore) {
-		return path.Join(ds.Summary.Url, p)
+		return ds.join(ctx, p)
 	}
 
 	rm := len(remove) != 0 && remove[0]
@@ -110,7 +110,21 @@ func (ds *Datastore) resolve(ctx *Context, p string, remove ...bool) string {
 		}
 	}
 
-	return path.Join(ds.Summary.Url, p)
+	return ds.join(ctx, p)
+}
+
+// join places the datastore relative path p under the datastore's directory.
+//
+// vcsimulator local change: p never leaves that directory (a leading ".."
+// stops at its root), and a directory that is not an absolute local path,
+// such as a display URL ds:///vmfs/volumes/<id>/, is placed under the
+// registry's FileRoot instead of the process working directory.
+func (ds *Datastore) join(ctx *Context, p string) string {
+	root := ds.Summary.Url
+	if !path.IsAbs(root) && ctx != nil && ctx.Map != nil && ctx.Map.FileRoot != "" {
+		root = path.Join(ctx.Map.FileRoot, path.Clean("/"+root))
+	}
+	return path.Join(root, path.Clean("/"+p))
 }
 
 func parseDatastorePath(dsPath string) (*object.DatastorePath, types.BaseMethodFault) {

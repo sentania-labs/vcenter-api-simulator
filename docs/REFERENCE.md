@@ -495,8 +495,20 @@ gaps be closed from what Operations really sends.
 - A licensed vCenter, license assignment, session tickets and the unfiltered lookup
   list ([above](#what-is-not-built-and-what-is-unverified)).
 - Events and tasks beyond what Activity and the build of the inventory make.
+- Files: the file manager, virtual disk manager, vStorage objects, OVF and NFC
+  import and export, guest operations and datastore creation answer
+  `NotSupported`. Datastore uploads and downloads (`/folder`) are not served.
+  Searching a datastore answers `FileNotFound`.
+- Sign-in by token, certificate, SSPI or impersonation answers `InvalidLogin`.
+  A VM or host option whose key begins `RUN.` or `guestinfo.` answers
+  `InvalidArgument`.
+- Only the services listed on this page are served: any other path answers 404
+  before it reaches the simulator, so it is not on the Requests screen. A
+  request body over 4 MiB answers 413, and one nested more than 64 levels deep
+  answers 400.
 
-The console's Requests screen shows what your tool asked for that got no answer.
+The console's Requests screen shows what your tool asked for on a served path
+that got no answer.
 
 ## Standard vSphere performance
 

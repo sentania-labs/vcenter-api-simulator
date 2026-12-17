@@ -230,7 +230,7 @@ Go dependencies are checked into `vendor/` using `go mod vendor`, pinned by
 build use this tree. Do not build with `-mod=mod` or `-mod=readonly`: those modes
 bypass the local fix.
 
-There are three functional local dependency changes in govmomi v0.56.2. The
+There are five functional local dependency changes in govmomi v0.56.2. The
 second is in `simulator/virtual_machine.go`: a `StorageOverridden` field on
 `VirtualMachine` that makes `updateStorage` and `RefreshStorageInfo` return
 early, so a client's refresh leaves the modelled VM storage figures and layout
@@ -268,6 +268,37 @@ has passed or the wait was cancelled. On an upgrade, reapply it if
 upstream still needs it and run the `TestWaitCost` tests (the ContainerView and
 folder-traversal sequence in `internal/sim/testdata/wait_cost_sequence.txt` was
 recorded on the unpatched code) and the `TestVersions` and `TestListView` tests.
+
+The fourth keeps vcsim's files inside the instance's temporary directory, in
+`simulator/datastore.go`, `simulator/registry.go` and `simulator/simulator.go`.
+`Datastore.resolve` joins every datastore path through `Datastore.join`, which
+cleans the path from the datastore's root, so a `..` stops at the root instead
+of climbing out of it. The simulator shows each datastore's `summary.url` in the
+form a vCenter reports (`ds:///vmfs/volumes/<id>/`), and vcsim uses that field
+as the directory; a root that is not an absolute local path now goes under the
+new `Registry.FileRoot` (the simulator sets `<instance temp dir>/datastore-files`)
+instead of the working directory. Searching a generated datastore still
+answers `FileNotFound`, as before. The new `Service.NoFileRoutes` leaves
+vcsim's unauthenticated `/folder`, `/guestFile`, `/nfc` and `/about` routes off
+its mux, on its loopback listener as well. On an upgrade, reapply these and
+run `TestDatastorePathStaysInsideDatastore` and `TestUnservedPathsAreNotFound`.
+
+The fifth is in `simulator/container.go`: container backing is off unless the
+environment sets `VCSIM_CONTAINER_BACKING=1`. Until then `create`,
+`createVolume`, `createBridge`, `copyToGuest` and `copyFromGuest` return an
+error before they run `docker` or a shell, so a `RUN.container` setting that
+reaches a VM by any path runs nothing. The simulator never sets the switch.
+On an upgrade, reapply it, check for new `exec.Command` call sites in
+`simulator/`, and run `TestRunOptionsNeverReachAShell`.
+
+The simulator refuses the rest in vcsim's own dispatch hook, the upstream
+`Registry.Handler` field, which needs no local change: `internal/sim/deny.go`
+refuses the passwordless logins (`LoginByToken`, `LoginBySSPI`, the extension
+logins and `ImpersonateUser`), the file, virtual disk, vStorage, NFC lease,
+guest operations and datastore-creation methods, and any option a client
+sends whose key begins `RUN.` or `guestinfo.`. On an upgrade, compare the
+method lists there with vcsim's new methods and run
+`TestPasswordlessLoginsRefused` and `TestFileManagersRefused`.
 
 View re-entry (a ListView filter still collects its whole view when the view
 changes) and XML copy reduction remain separate follow-ups.

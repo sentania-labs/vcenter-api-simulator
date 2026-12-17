@@ -10,6 +10,14 @@ import (
 	"time"
 )
 
+// ReadTimeout bounds the time to read one request, headers and body, on the
+// API and console listeners. A request body is at most MaxRequestBody.
+const ReadTimeout = 2 * time.Minute
+
+// IdleTimeout closes a kept-alive connection that sends nothing for this
+// long. Collectors poll every few minutes and reconnect when they need to.
+const IdleTimeout = 10 * time.Minute
+
 // Listeners serves one handler on several TLS addresses.
 type Listeners struct {
 	servers []*http.Server
@@ -32,6 +40,11 @@ func Listen(addrs []string, handler http.Handler, cert *Certificate) (*Listeners
 			Handler:           handler,
 			TLSConfig:         &tls.Config{GetCertificate: cert.GetCertificate, MinVersion: tls.VersionTLS12},
 			ReadHeaderTimeout: 30 * time.Second,
+			// reading a request, body included, takes at most ReadTimeout;
+			// answering it has no limit, so a WaitForUpdatesEx held open
+			// for many minutes is never cut
+			ReadTimeout: ReadTimeout,
+			IdleTimeout: IdleTimeout,
 		}
 		l.servers = append(l.servers, srv)
 		l.Addrs = append(l.Addrs, ln.Addr().String())

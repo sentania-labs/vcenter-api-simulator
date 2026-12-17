@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -484,11 +483,10 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body []byte
 	if r.Method == http.MethodPost && r.Body != nil {
 		var err error
-		if body, err = io.ReadAll(io.LimitReader(r.Body, 32<<20)); err != nil {
+		if body, err = serve.Body(r); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
 		if soapSurface {
 			call.Method = activity.SDKMethod(body)
 		}

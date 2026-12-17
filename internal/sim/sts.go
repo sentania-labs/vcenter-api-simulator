@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/vmware/govmomi/vim25/xml"
 
+	"github.com/sentania/vcenter-api-simulator/internal/serve"
 	"github.com/sentania/vcenter-api-simulator/internal/signon"
 )
 
@@ -79,7 +80,7 @@ func (h *handler) serveSTS(w http.ResponseWriter, r *http.Request) bool {
 	if (r.URL.Path != stsPath && r.URL.Path != "/sts/STSService") || r.Method != http.MethodPost {
 		return false
 	}
-	body, err := readBody(r, maxLocalSOAPBody)
+	body, err := serve.Body(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return true

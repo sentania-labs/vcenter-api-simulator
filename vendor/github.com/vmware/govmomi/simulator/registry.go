@@ -74,6 +74,11 @@ type Registry struct {
 	Handler   func(*Context, *Method) (mo.Reference, types.BaseMethodFault)
 	Cookie    func(*Context) string
 
+	// FileRoot, when set, is the directory under which a datastore whose
+	// URL is not an absolute local path keeps its files (vcsimulator local
+	// change; upstream uses the working directory).
+	FileRoot string
+
 	tagManager tagManager
 
 	// ContainerImages maps VM config attributes to OCI container images.

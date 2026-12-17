@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/sentania/vcenter-api-simulator/internal/serve"
 	"github.com/vmware/govmomi/vim25/xml"
 )
 
@@ -92,7 +93,7 @@ func (h *handler) servePbm(w http.ResponseWriter, r *http.Request) bool {
 	if r.URL.Path != pbmPath || r.Method != http.MethodPost {
 		return false
 	}
-	body, err := readBody(r, maxLocalSOAPBody)
+	body, err := serve.Body(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return true

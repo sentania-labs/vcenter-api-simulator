@@ -21,7 +21,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -205,6 +204,13 @@ func New(opts Options) (*Simulator, error) {
 
 	m.Service.RegisterEndpoints = true
 	m.Service.Listen = &url.URL{Host: "127.0.0.1:0"}
+	// vcsim's unauthenticated file routes stay off its mux, and every SOAP
+	// call on every listener passes denyMethod; datastore files that vcsim
+	// would place under the working directory go under this instance's own
+	// temporary directory
+	m.Service.NoFileRoutes = true
+	m.Service.Context.Map.Handler = denyMethod
+	m.Service.Context.Map.FileRoot = filepath.Join(s.home, "datastore-files")
 	creds := opts.Credentials
 	if opts.Username != "" {
 		// Fold the single user into a copy of the map (the caller's stays
@@ -236,7 +242,7 @@ func New(opts Options) (*Simulator, error) {
 	s.server = m.Service.NewServer()
 	signOnSettings(m, opts.PublicAddress)
 	vsanhealth.Install(m.Service, s.Env)
-	h := &handler{mux: m.Service.ServeMux, cat: cat, env: s.Env, strictLogin: len(creds) > 0 || opts.Authenticate != nil, role: opts.UserRole, registry: m.Service.Context.Map, rest: restSessions{tokens: map[string]restSession{}, credentials: creds, check: opts.Authenticate, registry: m.Service.Context.Map, catalog: cat, publicAddress: opts.PublicAddress, network: network}, license: *newLicenseSessions(creds, opts.Authenticate), tls: opts.Certificate}
+	h := &handler{mux: m.Service.ServeMux, cat: cat, env: s.Env, role: opts.UserRole, registry: m.Service.Context.Map, rest: restSessions{tokens: map[string]restSession{}, credentials: creds, check: opts.Authenticate, registry: m.Service.Context.Map, catalog: cat, publicAddress: opts.PublicAddress, network: network}, license: *newLicenseSessions(creds, opts.Authenticate), tls: opts.Certificate}
 	h.timeout.Store(int64(opts.SessionTimeout))
 	h.rest.timeout = &h.timeout
 	h.rest.access = &h.accessMu
@@ -1012,19 +1018,18 @@ func relocateVM(ctx *simulator.Context, vref, hostRef types.ManagedObjectReferen
 // everything else from vcsim. Before dispatch it applies the scenario's
 // /sdk latency and the /vsanHealth latency and timeout holds (outside
 // vcsim's per-object lock, so one cluster's hold never stalls another),
-// and with configured users it refuses the token and certificate logins
-// vcsim would otherwise accept from anyone.
+// and it answers only the paths serve.APIPath allows. The passwordless
+// logins and file methods are refused inside vcsim's dispatch (denyMethod).
 type handler struct {
-	mux         *http.ServeMux
-	cat         *catalog.Catalog
-	env         *vsanhealth.Env
-	strictLogin bool
-	accessMu    sync.RWMutex
-	timeout     atomic.Int64
-	role        func(string) string
-	registry    *simulator.Registry
-	rest        restSessions
-	license     licenseSessions
+	mux      *http.ServeMux
+	cat      *catalog.Catalog
+	env      *vsanhealth.Env
+	accessMu sync.RWMutex
+	timeout  atomic.Int64
+	role     func(string) string
+	registry *simulator.Registry
+	rest     restSessions
+	license  licenseSessions
 	// signedIn holds the keys of sessions an /sdk answer set as the login
 	// cookie: Login, LoginByToken and CloneSession. A clone ticket is never
 	// one of them, though govmomi keeps it in the same session list.
@@ -1145,13 +1150,13 @@ func (h *handler) expireSOAPSession(r *http.Request) {
 	}
 }
 
-// otherLogins are vcsim's alternative login methods: LoginByToken takes
-// any unsigned SAML assertion and LoginExtensionByCertificate any client
-// certificate the listener would present, neither of which a vCenter with
-// real users accepts from a stranger.
-var otherLogins = regexp.MustCompile(`<(?:[A-Za-z0-9_]+:)?(LoginByToken|LoginBySSPI|LoginExtensionByCertificate|LoginExtensionBySubjectName)\b`)
-
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// the listener's Guard answers these first; this keeps any other route
+	// to the handler from reaching vcsim's mux with a path it does not serve
+	if !serve.APIPath(r.URL.Path) {
+		http.NotFound(w, r)
+		return
+	}
 	// Serialize session creation with credential changes, without making a
 	// slow inventory or performance query delay an administrative update.
 	if (r.URL.Path == "/api/session" || r.URL.Path == legacySessionPath) && r.Method == http.MethodPost {
@@ -1198,12 +1203,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, h.cat.VsanServiceVersions)
 	default:
 		if r.Method == http.MethodPost && (strings.HasPrefix(r.URL.Path, "/sdk") || strings.HasPrefix(r.URL.Path, "/vsanHealth")) {
-			body, err := io.ReadAll(r.Body)
+			body, err := serve.Body(r)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
 			if strings.HasPrefix(r.URL.Path, "/sdk") && bytes.Contains(body, []byte("SessionManager")) {
 				h.accessMu.RLock()
 				defer h.accessMu.RUnlock()
@@ -1221,10 +1225,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case strings.HasPrefix(r.URL.Path, "/sdk"):
 				defer h.noteLogins(w)
-				if h.strictLogin && otherLogins.Match(body) {
-					invalidLogin(w)
-					return
-				}
 				if bytes.Contains(body, []byte("LoginBySessionTicket")) && soapOperation(body) == "LoginBySessionTicket" {
 					invalidTicket(w)
 					return
@@ -1393,13 +1393,6 @@ func noPermission(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 	w.WriteHeader(http.StatusInternalServerError)
 	fmt.Fprint(w, `<?xml version="1.0"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><soapenv:Fault><faultcode>ServerFaultCode</faultcode><faultstring>Permission denied</faultstring><detail><NoPermissionFault xmlns="urn:vim25"/></detail></soapenv:Fault></soapenv:Body></soapenv:Envelope>`)
-}
-
-// invalidLogin answers a refused login the way vcsim's Login does.
-func invalidLogin(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-	w.WriteHeader(http.StatusInternalServerError)
-	fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><soapenv:Fault><faultcode>ServerFaultCode</faultcode><faultstring>Login failure</faultstring><detail><InvalidLoginFault xmlns="urn:vim25" xsi:type="InvalidLogin"></InvalidLoginFault></detail></soapenv:Fault></soapenv:Body></soapenv:Envelope>`)
 }
 
 // attachDisks adds a VM's disks to its SCSI controller. A controller has

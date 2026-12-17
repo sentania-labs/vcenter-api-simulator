@@ -72,6 +72,10 @@ type Service struct {
 	ServeMux *http.ServeMux
 	// RegisterEndpoints will initialize any endpoints added via RegisterEndpoint
 	RegisterEndpoints bool
+
+	// NoFileRoutes leaves the unauthenticated datastore, guest file, NFC
+	// and /about routes off the server's mux (vcsimulator local change).
+	NoFileRoutes bool
 }
 
 // Server provides a simulator Service over HTTP
@@ -764,10 +768,12 @@ func (s *Service) NewServer() *Server {
 	mux := s.ServeMux
 	mux.HandleFunc(ctx.Map.Path+"/vimServiceVersions.xml", s.ServiceVersions)
 	mux.HandleFunc(ctx.Map.Path+"/vsanServiceVersions.xml", s.ServiceVersionsVsan)
-	mux.HandleFunc(folderPrefix, s.ServeDatastore)
-	mux.HandleFunc(guestPrefix, ServeGuest)
-	mux.HandleFunc(nfcPrefix, ServeNFC)
-	mux.HandleFunc("/about", s.About)
+	if !s.NoFileRoutes {
+		mux.HandleFunc(folderPrefix, s.ServeDatastore)
+		mux.HandleFunc(guestPrefix, ServeGuest)
+		mux.HandleFunc(nfcPrefix, ServeNFC)
+		mux.HandleFunc("/about", s.About)
+	}
 
 	if s.Listen == nil {
 		s.Listen = new(url.URL)

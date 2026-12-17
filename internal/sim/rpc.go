@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/sentania/vcenter-api-simulator/internal/serve"
 )
 
 // serveRPC implements the vAPI bindings' session and empty tagging flow.
@@ -29,7 +31,7 @@ func (s *restSessions) serveRPC(w http.ResponseWriter, r *http.Request) bool {
 			} `json:"ctx"`
 		} `json:"params"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLocalSOAPBody)).Decode(&req) != nil || req.Method != "invoke" || req.JSONRPC != "2.0" || len(req.ID) == 0 {
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, serve.MaxRequestBody)).Decode(&req) != nil || req.Method != "invoke" || req.JSONRPC != "2.0" || len(req.ID) == 0 {
 		restError(w, 400, "INVALID_ARGUMENT")
 		return true
 	}

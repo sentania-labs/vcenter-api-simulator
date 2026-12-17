@@ -245,7 +245,7 @@ func run() error {
 	}
 	health := &serve.Health{}
 	health.SetVersions(vimVersions(vc))
-	ls, err := serve.Listen(listen, health, cert)
+	ls, err := serve.Listen(listen, serve.Guard(health), cert)
 	if err != nil {
 		return err
 	}
@@ -298,7 +298,7 @@ func run() error {
 			if err != nil {
 				return err
 			}
-			adminSrv = &http.Server{Handler: adminHandler, ReadHeaderTimeout: 30 * time.Second}
+			adminSrv = &http.Server{Handler: adminHandler, ReadHeaderTimeout: 30 * time.Second, ReadTimeout: serve.ReadTimeout, IdleTimeout: serve.IdleTimeout}
 			go func() {
 				if err := adminSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					fmt.Println("admin:", err)
