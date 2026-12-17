@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -108,7 +109,9 @@ func serve(w http.ResponseWriter, r *http.Request, next http.Handler, enabled fu
 		}
 		rec.Unanswered = rw.status == 404 || rw.status == 405 || isUnansweredFault(rec.Fault) || (rw.status >= 500 && rec.Fault == "")
 		if Unrecognised(rec.Fault) {
-			rec.Request, rec.Properties = Shape(rec.Request), nil
+			// the object's type is read from an attribute, and goes with
+			// the others
+			rec.Request, rec.Properties, rec.ObjectType = Shape(rec.Request), nil, ""
 		}
 		if verdict.set {
 			// the handler knows why it answered as it did: a refused sign-in,
@@ -129,11 +132,11 @@ func serve(w http.ResponseWriter, r *http.Request, next http.Handler, enabled fu
 		}
 		r.Body = io.NopCloser(bytes.NewReader(data))
 		body = data
-		rec.Operation, rec.ObjectType, rec.Properties, rec.Request = inspect(data)
 		key := sessionKey(r)
-		rec.ObjectType, rec.Request = hideSession(rec.ObjectType, key), hideSession(rec.Request, key)
+		rec.Operation, rec.ObjectType, rec.Properties, rec.Request = inspect(data, key)
+		rec.ObjectType = hideRead(rec.ObjectType, key)
 		for i, p := range rec.Properties {
-			rec.Properties[i] = hideSession(p, key)
+			rec.Properties[i] = hideRead(p, key)
 		}
 	}
 	next.ServeHTTP(rw, r)
@@ -228,7 +231,12 @@ func Shape(body string) string {
 		}
 	}
 }
-func inspect(data []byte) (op, target string, props []string, body string) {
+
+// inspect reads a request body: the operation, the type of the object it is
+// sent to, the properties it asks for, and the body as it may be kept. key
+// is the key of the session the request is made in, or empty; the body is
+// returned without it. The properties and the type are returned as read.
+func inspect(data []byte, key string) (op, target string, props []string, body string) {
 	if len(data) == 0 {
 		return
 	}
@@ -238,7 +246,15 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 	inBody := false
 	opDepth := 0
 	propDepth := 0
-	var current string
+	// open are the elements being read, innermost last, each with its own
+	// text as far as it was read. The text of one element can come in
+	// pieces (around a comment, a CDATA section or an element inside it)
+	// which a reader puts together, so it is judged whole, when it ends.
+	type element struct {
+		name string
+		text strings.Builder
+	}
+	var open []*element
 	isSOAP := false
 	sessionOp := false
 	sessionTarget := false
@@ -255,6 +271,7 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 		switch t := tok.(type) {
 		case xml.StartElement:
 			depth++
+			open = append(open, &element{name: t.Name.Local})
 			if t.Name.Local == "Envelope" {
 				isSOAP = true
 			}
@@ -302,22 +319,27 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 				}
 				spans = append(spans, [2]int64{before, d.InputOffset()})
 				depth--
+				open = open[:len(open)-1]
 				continue
 			}
-			current = t.Name.Local
 		case xml.CharData:
-			if inBody && current == "type" && propDepth > 0 {
-				if v := strings.TrimSpace(string(t)); v != "" {
-					target = v
-				}
-			}
-			if inBody && (current == "pathSet" || (op == "Fetch" && current == "prop") || ((op == "QueryOptions" || op == "FindExtension") && (current == "name" || current == "extensionKey"))) {
-				v := strings.TrimSpace(string(t))
-				if v != "" {
-					props = append(props, v)
+			if len(open) > 0 && inBody {
+				switch open[len(open)-1].name {
+				case "type", "pathSet", "prop", "name", "extensionKey":
+					open[len(open)-1].text.Write(t)
 				}
 			}
 		case xml.EndElement:
+			if len(open) > 0 {
+				current, v := open[len(open)-1].name, strings.TrimSpace(open[len(open)-1].text.String())
+				open = open[:len(open)-1]
+				if inBody && v != "" && current == "type" && propDepth > 0 {
+					target = v
+				}
+				if inBody && v != "" && (current == "pathSet" || (op == "Fetch" && current == "prop") || ((op == "QueryOptions" || op == "FindExtension") && (current == "name" || current == "extensionKey"))) {
+					props = append(props, v)
+				}
+			}
 			if depth == propDepth {
 				propDepth = 0
 			}
@@ -328,7 +350,6 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 				inBody = false
 			}
 			depth--
-			current = ""
 		}
 	}
 	if !isSOAP || op == "" || sessionTarget || sessionOp {
@@ -342,17 +363,18 @@ func inspect(data []byte) (op, target string, props []string, body string) {
 		at = s[1]
 	}
 	out.Write(data[at:])
-	return op, target, props, hideSession(out.String(), "")
+	return op, target, props, hideSessionXML(out.String(), key)
 }
 
 // Redact returns a safe SOAP request body, or an empty string when the body
 // cannot be parsed safely or belongs to a session operation.
-func Redact(data []byte) string { _, _, _, body := inspect(data); return body }
+func Redact(data []byte) string { _, _, _, body := inspect(data, ""); return body }
 
 // RedactRequest is Redact for the body of r, which also loses the key of
 // the session r is made in wherever else the body carries it.
 func RedactRequest(r *http.Request, data []byte) string {
-	return hideSession(Redact(data), sessionKey(r))
+	_, _, _, body := inspect(data, sessionKey(r))
+	return body
 }
 
 // A reference to an object that belongs to a session (a property collector
@@ -375,10 +397,10 @@ func sessionKey(r *http.Request) string {
 	return ""
 }
 
-// hideSession removes session keys from text that is about to be kept: the
-// key part of every session reference, and key itself (when there is one)
-// wherever else it stands, such as in a reference whose brackets were
-// written as character references.
+// hideSession removes session keys from text as it is written: the key
+// part of every session reference, and key itself (when there is one)
+// wherever else it stands. Text that is XML goes through hideSessionXML,
+// which also finds a key that is not written out.
 func hideSession(s, key string) string {
 	if strings.Contains(s, "session[") {
 		s = sessionRef.ReplaceAllLiteralString(s, hiddenSession)
@@ -387,6 +409,151 @@ func hideSession(s, key string) string {
 		s = strings.ReplaceAll(s, key, "redacted")
 	}
 	return s
+}
+
+// readRef is a session reference in text an XML reader has put together,
+// where nothing is markup any more.
+var readRef = regexp.MustCompile(`session\[[^\]]*\]`)
+
+// hideRead is hideSession for text as an XML reader hands it over.
+func hideRead(s, key string) string {
+	if strings.Contains(s, "session[") {
+		s = readRef.ReplaceAllLiteralString(s, hiddenSession)
+	}
+	if key != "" && strings.Contains(s, key) {
+		s = strings.ReplaceAll(s, key, "redacted")
+	}
+	return s
+}
+
+// hideSessionXML removes session keys from an XML body that is about to be
+// kept, judging by what a reader of the body gets and not by how it is
+// written. A reference can be spelled so that no search of the text finds
+// it: its brackets or any letter of the key as character references, or the
+// key cut in two by a comment, a CDATA section or an element. A reader puts
+// all of these together into the same reference, and the simulator takes it.
+//
+// So the text of each element is put together as a reader would, and each
+// attribute's value is read; where either holds a session reference or key,
+// it is written back plainly without the key. Everything else is kept to
+// the letter. Text that is not XML is searched as it stands.
+func hideSessionXML(s, key string) string {
+	if !strings.ContainsAny(s, "<&") {
+		return hideSession(s, key)
+	}
+	data := []byte(s)
+	d := xml.NewDecoder(bytes.NewReader(data))
+	d.Strict = false
+	type edit struct {
+		from, to int64
+		with     string
+	}
+	// one element's own text: what it reads as, and where its pieces stand
+	type element struct {
+		text   strings.Builder
+		pieces [][2]int64
+	}
+	var edits []edit
+	open := []*element{{}} // the first is for text outside every element
+	closeElement := func(e *element) {
+		read := e.text.String()
+		hidden := hideRead(read, key)
+		if hidden == read {
+			return
+		}
+		// the whole text goes where its first piece stood
+		for i, p := range e.pieces {
+			with := ""
+			if i == 0 {
+				with = escapeXML(hidden, false)
+			}
+			edits = append(edits, edit{p[0], p[1], with})
+		}
+	}
+	name := func(n xml.Name) string {
+		if n.Space != "" {
+			return n.Space + ":" + n.Local
+		}
+		return n.Local
+	}
+	end := int64(len(data))
+	tail := ""
+	for {
+		before := d.InputOffset()
+		tok, err := d.RawToken()
+		if err != nil {
+			if err != io.EOF {
+				// what cannot be read is not kept when the text is XML;
+				// other text (JSON, a form) is searched as it stands
+				end = before
+				if trimmed := bytes.TrimLeft(data, " \t\r\n\xef\xbb\xbf"); len(trimmed) > 0 && trimmed[0] == '<' {
+					tail = placeholder("unparsed", len(data)-int(before))
+				} else {
+					tail = string(data[before:])
+				}
+			}
+			break
+		}
+		after := d.InputOffset()
+		switch t := tok.(type) {
+		case xml.StartElement:
+			rewrite := false
+			for _, a := range t.Attr {
+				if hideRead(a.Value, key) != a.Value {
+					rewrite = true
+				}
+			}
+			if rewrite {
+				var tag strings.Builder
+				tag.WriteString("<" + name(t.Name))
+				for _, a := range t.Attr {
+					tag.WriteString(" " + name(a.Name) + `="` + escapeXML(hideRead(a.Value, key), true) + `"`)
+				}
+				if bytes.HasSuffix(data[before:after], []byte("/>")) {
+					tag.WriteString("/")
+				}
+				tag.WriteString(">")
+				edits = append(edits, edit{before, after, tag.String()})
+			}
+			open = append(open, &element{})
+		case xml.EndElement:
+			if len(open) > 1 {
+				closeElement(open[len(open)-1])
+				open = open[:len(open)-1]
+			}
+		case xml.CharData:
+			e := open[len(open)-1]
+			e.text.Write(t)
+			e.pieces = append(e.pieces, [2]int64{before, after})
+		}
+	}
+	for _, e := range open {
+		closeElement(e)
+	}
+	if len(edits) == 0 && tail == "" && end == int64(len(data)) {
+		return hideSession(s, key)
+	}
+	sort.Slice(edits, func(i, j int) bool { return edits[i].from < edits[j].from })
+	var out strings.Builder
+	at := int64(0)
+	for _, e := range edits {
+		out.Write(data[at:e.from])
+		out.WriteString(e.with)
+		at = e.to
+	}
+	out.Write(data[at:end])
+	out.WriteString(tail)
+	return hideSession(out.String(), key)
+}
+
+// escapeXML writes text so that an XML reader gets it back: as an element's
+// text, or as an attribute's value between double quotes.
+func escapeXML(s string, attr bool) string {
+	pairs := []string{"&", "&amp;", "<", "&lt;", ">", "&gt;"}
+	if attr {
+		pairs = append(pairs, `"`, "&quot;", "\t", "&#9;", "\n", "&#10;", "\r", "&#13;")
+	}
+	return strings.NewReplacer(pairs...).Replace(s)
 }
 
 func isUnansweredFault(f string) bool {
