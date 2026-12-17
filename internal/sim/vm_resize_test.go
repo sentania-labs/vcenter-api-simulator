@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,18 +238,35 @@ func TestKeptSizeIsBuilt(t *testing.T) {
 	}
 }
 
+// taskErr is the error of a task a tool started, once the task has ended.
+func taskErr(ctx context.Context, task *object.Task, err error) error {
+	if err != nil {
+		return err
+	}
+	return task.Wait(ctx)
+}
+
 // waitFor subscribes to single properties of a VM, runs do once the
 // subscription has its first answer, and fails unless every property is
-// then announced again.
-func waitFor(t *testing.T, c *vim25.Client, ref types.ManagedObjectReference, props []string, do func()) map[string]any {
+// then announced again. It returns only after do has: do runs beside the
+// subscription, and whatever it still had in flight (the collector of a
+// task it waits on) would otherwise meet a server the test has closed.
+// do reports its error rather than failing the test, which only the test's
+// own goroutine may do.
+func waitFor(t *testing.T, c *vim25.Client, ref types.ManagedObjectReference, props []string, do func(context.Context) error) map[string]any {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// do keeps its own deadline: the subscription's context ends when the
+	// leaves arrive, which is before do has finished.
+	doCtx, doCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer doCancel()
+	done := make(chan error, 1)
 	got, first := map[string]any{}, true
 	err := property.Wait(ctx, property.DefaultCollector(c), ref, props, func(changes []types.PropertyChange) bool {
 		if first {
 			first = false
-			go do()
+			go func() { done <- do(doCtx) }()
 			return false
 		}
 		for _, change := range changes {
@@ -256,6 +274,11 @@ func waitFor(t *testing.T, c *vim25.Client, ref types.ManagedObjectReference, pr
 		}
 		return len(got) == len(props)
 	})
+	if !first {
+		if doErr := <-done; doErr != nil {
+			t.Fatalf("the action behind the subscription to %v: %v", props, doErr)
+		}
+	}
 	if err != nil {
 		t.Fatalf("subscribed to %v, heard of %v: %v", props, got, err)
 	}
@@ -273,8 +296,9 @@ func TestResizeReachesLeafSubscriptions(t *testing.T) {
 		"summary.config.numCpu", "summary.config.memorySizeMB",
 		"runtime.maxCpuUsage", "runtime.maxMemoryUsage",
 		"summary.runtime.maxCpuUsage", "summary.runtime.maxMemoryUsage",
-	}, func() {
-		waitTask(t, "shrink")(object.NewVirtualMachine(c, ref).Reconfigure(context.Background(), types.VirtualMachineConfigSpec{NumCPUs: 4, MemoryMB: 16384}))
+	}, func(ctx context.Context) error {
+		task, err := object.NewVirtualMachine(c, ref).Reconfigure(ctx, types.VirtualMachineConfigSpec{NumCPUs: 4, MemoryMB: 16384})
+		return taskErr(ctx, task, err)
 	})
 	for name, want := range map[string]int32{
 		"config.hardware.numCPU": 4, "summary.config.numCpu": 4,
@@ -303,15 +327,14 @@ func TestToolPowerReachesLeafSubscriptions(t *testing.T) {
 	ref := s.Clusters[0].VMs[0]
 	vm := object.NewVirtualMachine(c, ref)
 	leaves := []string{"guest.guestState", "guest.toolsRunningStatus", "runtime.bootTime", "summary.quickStats.uptimeSeconds"}
-	off := waitFor(t, c, ref, leaves[:2], func() {
-		if err := vm.ShutdownGuest(context.Background()); err != nil {
-			t.Error(err)
-		}
-	})
+	off := waitFor(t, c, ref, leaves[:2], vm.ShutdownGuest)
 	if off["guest.guestState"] != string(types.VirtualMachineGuestStateNotRunning) || off["guest.toolsRunningStatus"] != string(types.VirtualMachineToolsRunningStatusGuestToolsNotRunning) {
 		t.Errorf("shut down by a tool: %v", off)
 	}
-	on := waitFor(t, c, ref, leaves, func() { waitTask(t, "power on")(vm.PowerOn(context.Background())) })
+	on := waitFor(t, c, ref, leaves, func(ctx context.Context) error {
+		task, err := vm.PowerOn(ctx)
+		return taskErr(ctx, task, err)
+	})
 	if on["guest.guestState"] != "running" || on["summary.quickStats.uptimeSeconds"] != int32(0) {
 		t.Errorf("powered on by a tool: %v", on)
 	}
@@ -334,5 +357,25 @@ func TestActivityPowerIsNotATools(t *testing.T) {
 	obj := l.reg.Get(l.vms[key][name].ref).(*simulator.VirtualMachine)
 	if boot := obj.Runtime.BootTime; boot == nil || !boot.Before(s.Env.Now()) || obj.Summary.QuickStats.UptimeSeconds == 0 {
 		t.Errorf("a VM Activity added: boot time %v, up %d s", boot, obj.Summary.QuickStats.UptimeSeconds)
+	}
+}
+
+// waitFor returns only once its action has ended, so that a test never
+// closes its server under a call the action still has in flight (#107).
+func TestWaitForJoinsItsAction(t *testing.T) {
+	s, c, _ := resizeSim(t)
+	ref := s.Clusters[0].VMs[1]
+	var ended atomic.Bool
+	waitFor(t, c, ref, []string{"config.hardware.numCPU"}, func(ctx context.Context) error {
+		task, err := object.NewVirtualMachine(c, ref).Reconfigure(ctx, types.VirtualMachineConfigSpec{NumCPUs: 4, MemoryMB: 16384})
+		if err := taskErr(ctx, task, err); err != nil {
+			return err
+		}
+		time.Sleep(300 * time.Millisecond) // the leaf has long arrived
+		ended.Store(true)
+		return nil
+	})
+	if !ended.Load() {
+		t.Fatal("waitFor returned while its action was still running")
 	}
 }
