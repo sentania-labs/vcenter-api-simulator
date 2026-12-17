@@ -552,7 +552,50 @@ func (s *Simulator) build() error {
 			break
 		}
 	}
+	s.forgetBuildTasks(ctx)
 	return nil
+}
+
+// forgetBuildTasks takes out of the registry the Task object vcsim made for
+// every creation call of the build (CreateVM, AddHost and the like), and
+// with it the reference to it in the task manager's recentTask and in its
+// entity's. Nobody has signed in yet, so every task there is is the
+// build's. A real vCenter lists a task as recent for ten minutes; these
+// stand for work done long before, and at scale they were a tenth of the
+// heap. The task manager's history, which vcsim caps at a thousand entries,
+// keeps them: a task history collector still reads what was built.
+func (s *Simulator) forgetBuildTasks(ctx *simulator.Context) {
+	reg := ctx.Map
+	apart := &simulator.Context{}
+	listed := map[types.ManagedObjectReference]bool{}
+	for _, o := range reg.AllReference("Task") {
+		t, ok := o.(*simulator.Task)
+		if !ok {
+			continue
+		}
+		// the build waited for each of its tasks; one it did not wait for
+		// finishes on its own goroutine, and is not removed half done
+		for done := false; !done; {
+			reg.WithLock(apart, t, func() {
+				done = t.Info.State == types.TaskInfoStateSuccess || t.Info.State == types.TaskInfoStateError
+				if done && t.Info.Entity != nil {
+					listed[*t.Info.Entity] = true
+				}
+			})
+			if !done {
+				time.Sleep(50 * time.Microsecond)
+			}
+		}
+		reg.Remove(ctx, t.Self)
+	}
+	for ref := range listed {
+		if e, ok := reg.Get(ref).(mo.Entity); ok {
+			reg.WithLock(apart, e, func() { e.Entity().RecentTask = nil })
+		}
+	}
+	if tm, ok := reg.Get(*s.model.ServiceContent.TaskManager).(*simulator.TaskManager); ok {
+		reg.WithLock(apart, tm, func() { tm.RecentTask = nil })
+	}
 }
 
 // counter probes the next generated reference and restores the counter. The
