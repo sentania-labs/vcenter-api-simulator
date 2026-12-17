@@ -487,13 +487,29 @@ func planAddHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 		names = append(names, hostName(numbers+i))
 	}
 	perHost := scenario.Int(cl.Spec.VMs.PerHost)
-	called := fmt.Sprintf("The new host is called %s and gets %s.", names[0], plural(perHost, "VM"))
+	_, _, added, _ := vmChange(old.sc, cl.Key, cur*perHost, (cur+n)*perHost)
+	gets := " and gets " + plural(perHost, "VM") + "."
+	if n > 1 {
+		gets = " and each get " + plural(perHost, "VM") + "."
+	}
+	if added != n*perHost {
+		// the numbers its VMs would take are ones Activity has used
+		verb := "are"
+		if added == 1 {
+			verb = "is"
+		}
+		gets = fmt.Sprintf(". %s %s added, not %d: Activity has already used the other VM numbers.", plural(added, "VM"), verb, n*perHost)
+		if added == 0 {
+			gets = ". No VM is added: Activity has already used the VM numbers that would come with it."
+		}
+	}
+	called := fmt.Sprintf("The new host is called %s%s", names[0], gets)
 	if n > 1 {
 		join := "to"
 		if n == 2 {
 			join = "and"
 		}
-		called = fmt.Sprintf("The new hosts are called %s %s %s and each get %s.", names[0], join, names[n-1], plural(perHost, "VM"))
+		called = fmt.Sprintf("The new hosts are called %s %s %s%s", names[0], join, names[n-1], gets)
 	}
 	after := c.projectOf(next, false)
 	p.Sum = []Item{
@@ -533,6 +549,26 @@ func hostNames(cl *topology.Cluster) []string {
 		out = append(out, shortHost(h.Name))
 	}
 	return out
+}
+
+// vmChange counts the VMs a cluster really has before and after its hosts
+// generate a different number of them, and how many of those are new or
+// gone. The VMs Activity added and removed are numbered on their own, so
+// it is not the difference between the two generated counts.
+func vmChange(sc *scenario.Scenario, key string, generatedBefore, generatedAfter int) (before, after, added, deleted int) {
+	was, _ := sc.VMNumbers(key, generatedBefore)
+	is, _ := sc.VMNumbers(key, generatedAfter)
+	had := make(map[int]bool, len(was))
+	for _, n := range was {
+		had[n] = true
+	}
+	kept := 0
+	for _, n := range is {
+		if had[n] {
+			kept++
+		}
+	}
+	return len(was), len(is), len(is) - kept, len(was) - kept
 }
 
 func formRemoveHosts(c *Controller, q map[string]string, _ Caller) (*Form, error) {
@@ -629,13 +665,19 @@ func planRemoveHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error
 	if len(pick) == 1 {
 		them = "that host"
 	}
+	before, after, _, gone := vmChange(old.sc, cl.Key, len(cl.Hosts)*perHost, max(left, 0)*perHost)
 	vmsLine := say("Your tool will see %s as deleted.", them)
-	if gone := len(pick) * perHost; gone > 0 {
+	switch {
+	case gone > 0 && gone == len(pick)*perHost:
 		vmsLine = say("Your tool will see %s and %s as deleted: the cluster's highest-numbered ones. The VMs that are left are shared out over the hosts that stay.", them, plural(gone, "VM"))
+	case gone > 0:
+		vmsLine = say("Your tool will see %s and %s as deleted. The VMs Activity added stay. The VMs that are left are shared out over the hosts that stay.", them, plural(gone, "VM"))
+	case perHost > 0:
+		vmsLine = say("Your tool will see %s as deleted. No VM is deleted: Activity added or removed the ones that would go. The VMs are shared out over the hosts that stay.", them)
 	}
 	p.Sum = []Item{
 		say("Removes %s.", bold(listAnd(pick))),
-		say("%s goes from %d to %s, and from %s to %s.", cl.Name, len(cl.Hosts), plural(left, "host"), num(len(cl.LiveVMs())), plural(left*perHost, "VM")),
+		say("%s goes from %d to %s, and from %s to %s.", cl.Name, len(cl.Hosts), plural(left, "host"), num(before), plural(after, "VM")),
 		vmsLine,
 		note("The other clusters are not touched.")}
 	if len(p.Errors) > 0 {
