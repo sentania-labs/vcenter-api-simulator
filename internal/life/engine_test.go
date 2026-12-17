@@ -629,3 +629,25 @@ func TestReconcileFollowsVMsRenamedForTheirDatacenter(t *testing.T) {
 		}
 	}
 }
+
+// A pause moves every deadline the engine keeps, not only its jobs': a VM
+// due back on and a host due out of maintenance mode five minutes after the
+// pause began are still five minutes away when it ends.
+func TestAPauseMovesEveryDeadline(t *testing.T) {
+	e := New("pause", time.UTC, Settings{})
+	at := time.Unix(100*60, 0)
+	e.State.At = 100
+	e.State.Off = []OffVM{{Cluster: "dc-01/cluster-01", VM: "cluster-01-vm-001", On: 105}}
+	e.State.Maint = []MaintHost{{Cluster: "dc-01/cluster-01", Host: "esx01.cluster-01.sim.invalid", Since: 95, Until: 105}}
+	e.State.Jobs.Snapshots = []Backup{{Until: 105}}
+	e.Skip(at.Add(20 * time.Minute))
+	if got := e.State.Jobs.Snapshots[0].Until; got != 125 {
+		t.Fatalf("the backup's snapshot expires at %d, want 125", got)
+	}
+	if got := e.State.Off[0].On; got != 125 {
+		t.Errorf("the VM is due back on at %d, want 125", got)
+	}
+	if m := e.State.Maint[0]; m.Until != 125 || m.Since != 115 {
+		t.Errorf("the host is in maintenance mode from %d until %d, want 115 until 125", m.Since, m.Until)
+	}
+}

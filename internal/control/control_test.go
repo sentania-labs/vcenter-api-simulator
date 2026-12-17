@@ -312,7 +312,7 @@ func TestRemoveHostsUsesStorageKindReason(t *testing.T) {
 			}
 			dc := &topology.Datacenter{Clusters: []*topology.Cluster{cl}}
 			c := &Controller{}
-			c.cur.Store(&running{topo: &topology.Topology{Datacenters: []*topology.Datacenter{dc}}})
+			c.cur.Store(&running{sc: &scenario.Scenario{}, topo: &topology.Topology{Datacenters: []*topology.Datacenter{dc}}})
 			p, err := planRemoveHosts(c, params(t, map[string]any{"cluster": cl.Key, "pick": []string{"esx01"}}), Caller{})
 			if err != nil {
 				t.Fatal(err)
@@ -1428,6 +1428,69 @@ func TestStartupRefusesSavedNoVSANScenario(t *testing.T) {
 	}
 	if after, err := os.ReadFile(path); err != nil || string(after) != string(state) {
 		t.Fatalf("startup changed saved state or removed it: %v", err)
+	}
+}
+
+func TestDataDirectoryAllowsOneWriter(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{Scenario: small(t), SourceHash: "writer", DataDir: dir}
+	first, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	other := opts
+	other.DataDir = alias
+	second, err := New(other)
+	if second != nil {
+		second.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("second controller with the same data directory: %v", err)
+	}
+
+	first.Close()
+	second, err = New(other)
+	if err != nil {
+		t.Fatalf("start after the first controller closed: %v", err)
+	}
+	defer second.Close()
+	first.Close() // Cleanup may call Close after another controller took over.
+	third, err := New(opts)
+	if third != nil {
+		third.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("second Close released the new controller's lock: %v", err)
+	}
+}
+
+func TestHistoryKeepsLatest500AcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	clk := &clock{t: time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)}
+	c := newCtlAt(t, small(t), dir, "history", clk.now)
+	for i := range 506 {
+		clk.add(time.Second)
+		c.SetPaused(i%2 == 0)
+	}
+	before := c.History()
+	if len(before) != 500 || c.Home().HistoryCount != 500 {
+		t.Fatalf("live history has %d entries, want 500", len(before))
+	}
+	if !before[0].At.Equal(clk.now()) || !before[499].At.Equal(clk.now().Add(-499*time.Second)) {
+		t.Fatal("live history did not keep the newest entries")
+	}
+	c.Close()
+
+	clk.add(time.Second)
+	after := newCtlAt(t, small(t), dir, "history", clk.now).History()
+	if len(after) != 500 || !after[0].At.Equal(clk.now()) || after[1] != before[0] || after[499] != before[498] {
+		t.Fatal("restarted history did not keep the newest entries and add the startup event")
 	}
 }
 

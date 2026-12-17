@@ -39,6 +39,9 @@ type vmRoles struct {
 	types.ManagedObjectReference
 	mu sync.RWMutex
 	m  map[types.ManagedObjectReference]*vmRecord
+	// resizeGate lets a rebuild capture completed resize tasks before the swap.
+	resizeGate sync.RWMutex
+	retired    bool
 	// resized is told, from its own goroutine, when a tool resized a VM.
 	resized func()
 	// now is the simulator's clock: a VM a tool powers on boots then.
