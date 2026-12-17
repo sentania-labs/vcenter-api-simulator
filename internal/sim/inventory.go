@@ -503,7 +503,11 @@ func shapePoolReferences(ctx *simulator.Context, cr *simulator.ClusterComputeRes
 	}
 	self := pool.Self
 	pool.Config.Entity = &self
-	if sum, ok := pool.Summary.(*types.ResourcePoolSummary); ok {
-		sum.Config.Entity = &self
+	// the summary is the vendored template's, shared by every pool of every
+	// simulator: give this pool its own before writing into it
+	if shared, ok := pool.Summary.(*types.ResourcePoolSummary); ok {
+		own := *shared
+		own.Config.Entity = &self
+		pool.Summary = &own
 	}
 }
