@@ -14,6 +14,12 @@ scope:
 systemd-run --user --scope -p MemoryMax=4G -- python3 tools/bench/bench.py examples/scenarios/scale-50.yaml --runs 1 --out /tmp/vcs-bench
 ```
 
+The simulator has no default login: the harness starts it with the account it
+then signs in with, `--username` (default `administrator@vsphere.local`) and
+`--password`, which is made up for the run when omitted. `python3
+tools/bench/test_bench.py` checks the projections and one pass of the four-host
+scenario; CI runs it.
+
 The output directory is an exportable bundle with the scenario, JSON and Markdown
 summary, per-call CSV and server query log. The log contains request bodies and
 may contain inventory identifiers; login bodies and HTTP headers are omitted.
