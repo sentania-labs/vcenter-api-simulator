@@ -318,12 +318,45 @@ func TestSmsSessionElementPlace(t *testing.T) {
 		"beside other headers": {open + `<soapenv:Header><other xmlns="urn:x">1</other>` + el + `</soapenv:Header>` + body + close, http.StatusOK},
 		"under the envelope":   {open + el + body + close, http.StatusInternalServerError},
 		"in another block":     {open + `<soapenv:Header><other xmlns="urn:x">` + el + `</other></soapenv:Header>` + body + close, http.StatusInternalServerError},
+		"second header":        {open + `<soapenv:Header/><soapenv:Header>` + el + `</soapenv:Header>` + body + close, http.StatusInternalServerError},
 		"in the body":          {open + `<soapenv:Body>` + el + smsAbout + `</soapenv:Body>` + close, http.StatusNotFound},
 	}
 	for name, c := range cases {
 		res, out := postTo(t, e.srv, "/sms/sdk", `"urn:sms/version1"`, []byte(c.doc))
 		if res.StatusCode != c.want {
 			t.Errorf("%s: status %d, want %d: %s", name, res.StatusCode, c.want, out)
+		}
+		if name == "second header" {
+			doc := strings.Replace(c.doc, smsAbout, pbmQueryRequirement, 1)
+			if res, out := postTo(t, e.srv, "/pbm", `"urn:pbm/version1"`, []byte(doc)); res.StatusCode != c.want {
+				t.Errorf("pbm %s: status %d, want %d: %s", name, res.StatusCode, c.want, out)
+			}
+		}
+	}
+}
+
+// The session header is found by its local name, in whatever namespace the
+// client puts it (or none), on both services.
+func TestStorageSessionHeaderAnyNamespace(t *testing.T) {
+	e := startServices(t)
+	session := sdkLogin(t, e.srv)
+	forms := map[string]string{
+		"urn:pbm":           `<vcSessionCookie xmlns="urn:pbm">` + session + `</vcSessionCookie>`,
+		"no namespace":      `<vcSessionCookie>` + session + `</vcSessionCookie>`,
+		"made-up namespace": `<vcSessionCookie xmlns="urn:made-up-ns">` + session + `</vcSessionCookie>`,
+		"prefixed":          `<v:vcSessionCookie xmlns:v="urn:made-up-ns">` + session + `</v:vcSessionCookie>`,
+		"default, quoted":   `<vcSessionCookie xmlns="urn:pbm">"` + session + `"</vcSessionCookie>`,
+	}
+	const open = `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Header>`
+	for name, el := range forms {
+		for _, c := range []struct{ path, action, op string }{
+			{"/sms/sdk", `"urn:sms/version1"`, smsAbout},
+			{"/pbm", `"urn:pbm/version1"`, pbmQueryRequirement},
+		} {
+			doc := open + el + `</soapenv:Header><soapenv:Body>` + c.op + `</soapenv:Body></soapenv:Envelope>`
+			if res, out := postTo(t, e.srv, c.path, c.action, []byte(doc)); res.StatusCode != http.StatusOK {
+				t.Errorf("%s %s: status %d: %s", c.path, name, res.StatusCode, out)
+			}
 		}
 	}
 }

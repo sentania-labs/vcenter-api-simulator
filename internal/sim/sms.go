@@ -108,7 +108,7 @@ type storageHeader struct {
 }
 
 // storageSessionKey reads the session id from the vcSessionCookie element, which
-// counts only as a direct child of the SOAP Header.
+// counts only as a direct child of the SOAP Header, in any namespace or none.
 //
 // A client may copy the id as the vmware_soap_session cookie carries it, in
 // double quotes; one surrounding pair of them is not part of the id, and
@@ -118,6 +118,7 @@ func storageSessionKey(body []byte) string { return readStorageHeader(body).key 
 func readStorageHeader(body []byte) storageHeader {
 	const envNS = "http://schemas.xmlsoap.org/soap/envelope/"
 	h := storageHeader{sessionNS: "none"}
+	first := false // inside the first envelope-level Header; a second one is ignored
 	d := xml.NewDecoder(bytes.NewReader(body))
 	var path []string
 	for {
@@ -129,7 +130,7 @@ func readStorageHeader(body []byte) storageHeader {
 		case xml.EndElement:
 			path = path[:len(path)-1]
 		case xml.StartElement:
-			if len(path) == 2 && path[0] == "Envelope" && path[1] == "Header" {
+			if first && len(path) == 2 && path[0] == "Envelope" && path[1] == "Header" {
 				h.elements = append(h.elements, t.Name.Local)
 				if h.sessionNS == "none" && t.Name.Local == "vcSessionCookie" {
 					h.sessionNS = "other"
@@ -137,7 +138,7 @@ func readStorageHeader(body []byte) storageHeader {
 						h.sessionNS = "vim25"
 					}
 				}
-				if !h.hasSession && t.Name.Local == "vcSessionCookie" && t.Name.Space == "urn:vim25" {
+				if !h.hasSession && t.Name.Local == "vcSessionCookie" {
 					var v struct {
 						Value string `xml:",chardata"`
 					}
@@ -159,6 +160,7 @@ func readStorageHeader(body []byte) storageHeader {
 				return h
 			}
 			if len(path) == 1 && t.Name.Local == "Header" {
+				first = !h.hasHeader
 				h.hasHeader = true
 			}
 			path = append(path, t.Name.Local)
