@@ -502,7 +502,7 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case soapOp == "Login":
 		call.User, signIn = activity.LoginUser(body), true
-	case surface == activity.SurfaceREST && r.URL.Path == "/api/session" && r.Method == http.MethodPost:
+	case surface == activity.SurfaceREST && restSessionPath(r.URL.Path) && r.Method == http.MethodPost:
 		call.User, _, _ = r.BasicAuth()
 		signIn = true
 	}
