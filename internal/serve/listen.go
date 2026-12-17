@@ -10,6 +10,19 @@ import (
 	"time"
 )
 
+// How long a client may take to send a request, body included, and how long
+// a connection may stay open with no request on it. An upload of a disk
+// image fits in the first, and a tool that collects every five minutes keeps
+// its connection under the second.
+var readTimeout, idleTimeout = 10 * time.Minute, 10 * time.Minute
+
+// NewServer is a server with the time limits every listener of the simulator
+// has. None of them limits how long an answer takes: a parked
+// WaitForUpdatesEx is answered whenever it is.
+func NewServer(handler http.Handler) *http.Server {
+	return &http.Server{Handler: handler, ReadHeaderTimeout: 30 * time.Second, ReadTimeout: readTimeout, IdleTimeout: idleTimeout}
+}
+
 // Listeners serves one handler on several TLS addresses.
 type Listeners struct {
 	servers []*http.Server
@@ -28,11 +41,8 @@ func Listen(addrs []string, handler http.Handler, cert *Certificate) (*Listeners
 			l.Close()
 			return nil, fmt.Errorf("listen %s: %w", addr, err)
 		}
-		srv := &http.Server{
-			Handler:           handler,
-			TLSConfig:         &tls.Config{GetCertificate: cert.GetCertificate, MinVersion: tls.VersionTLS12},
-			ReadHeaderTimeout: 30 * time.Second,
-		}
+		srv := NewServer(handler)
+		srv.TLSConfig = &tls.Config{GetCertificate: cert.GetCertificate, MinVersion: tls.VersionTLS12}
 		l.servers = append(l.servers, srv)
 		l.Addrs = append(l.Addrs, ln.Addr().String())
 		go func() {

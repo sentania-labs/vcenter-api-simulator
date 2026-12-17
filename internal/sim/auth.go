@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -38,6 +39,11 @@ func installAuth(m *simulator.Model, creds map[string]string, check func(string,
 	}
 }
 
+// maxUserSessions is how many sessions one user holds on /sdk, and as many
+// again on REST. A tool that signs in again and again without signing out
+// ends its own least recently used session with each sign-in past it.
+var maxUserSessions = 100
+
 // soapSessions lists the /sdk sessions, clone tickets included.
 func (h *handler) soapSessions() []types.UserSession {
 	probe := &simulator.Session{Map: h.registry, Registry: simulator.NewRegistry()}
@@ -46,10 +52,20 @@ func (h *handler) soapSessions() []types.UserSession {
 
 const logoutEnvelope = `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><Logout xmlns="urn:vim25"><_this type="SessionManager">SessionManager</_this></Logout></soapenv:Body></soapenv:Envelope>`
 
-// endSOAPSession ends an idle session the way its own Logout does, by sending vcsim
+// endSOAPSession ends a session the way its own Logout does, by sending vcsim
 // that Logout: TerminateSession only forgets the session, and leaves the
-// filters and views it registered listening to every inventory change.
-func (h *handler) endSOAPSession(session types.UserSession) {
+// filters and views it registered listening to every inventory change. idle
+// says the session timed out, which a later refusal of its key reports. An
+// unused clone ticket, which is in the same list, registered nothing and
+// never signed in: it is only forgotten.
+func (h *handler) endSOAPSession(session types.UserSession, idle bool) {
+	h.signedMu.Lock()
+	_, signed := h.signedIn[session.Key]
+	h.signedMu.Unlock()
+	if !signed {
+		h.registry.SessionManager().TerminateSession(&simulator.Context{Session: &simulator.Session{}, Map: h.registry}, &types.TerminateSession{SessionId: []string{session.Key}})
+		return
+	}
 	req := httptest.NewRequest(http.MethodPost, "/sdk", strings.NewReader(logoutEnvelope))
 	req.AddCookie(&http.Cookie{Name: soap.SessionCookieName, Value: session.Key})
 	// vcsim stamps the session with the request's origin before it logs the
@@ -58,14 +74,47 @@ func (h *handler) endSOAPSession(session types.UserSession) {
 	req.Header.Set("User-Agent", session.UserAgent)
 	h.mux.ServeHTTP(httptest.NewRecorder(), req)
 	h.signedMu.Lock()
-	if _, signed := h.signedIn[session.Key]; signed {
-		delete(h.signedIn, session.Key)
+	delete(h.signedIn, session.Key)
+	if idle {
 		if h.timedOut == nil {
 			h.timedOut = map[string]struct{}{}
 		}
 		h.timedOut[session.Key] = struct{}{}
 	}
 	h.signedMu.Unlock()
+}
+
+// capSOAPSessions keeps the user of the session just signed in as key within
+// maxUserSessions, ending the least recently used of that user's others.
+func (h *handler) capSOAPSessions(key string) {
+	sessions := h.soapSessions()
+	user, found := "", false
+	for _, session := range sessions {
+		if session.Key == key {
+			user, found = session.UserName, true
+		}
+	}
+	if !found {
+		return
+	}
+	var others []types.UserSession
+	h.signedMu.Lock()
+	for _, session := range sessions {
+		// a clone ticket in the list is not a session
+		if used, signed := h.signedIn[session.Key]; signed && session.UserName == user && session.Key != key {
+			session.LastActiveTime = laterOf(session.LastActiveTime, used)
+			others = append(others, session)
+		}
+	}
+	h.signedMu.Unlock()
+	excess := len(others) + 1 - maxUserSessions
+	if excess <= 0 {
+		return
+	}
+	sort.SliceStable(others, func(i, j int) bool { return others[i].LastActiveTime.Before(others[j].LastActiveTime) })
+	for _, session := range others[:excess] {
+		h.endSOAPSession(session, false)
+	}
 }
 
 // reapSessions ends every session that has been idle for the timeout, on
@@ -78,7 +127,7 @@ func (h *handler) reapSessions() {
 	}
 	for _, session := range h.soapSessions() {
 		if time.Since(h.lastActive(session)) >= timeout {
-			h.endSOAPSession(session)
+			h.endSOAPSession(session, true)
 		}
 	}
 	h.rest.expire(timeout)

@@ -1154,7 +1154,7 @@ func (h *handler) expireSOAPSession(r *http.Request) {
 	}
 	for _, session := range h.soapSessions() {
 		if session.Key == cookie.Value && time.Since(h.lastActive(session)) >= timeout {
-			h.endSOAPSession(session)
+			h.endSOAPSession(session, true)
 			return
 		}
 	}
@@ -1291,7 +1291,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// noteLogins records the session cookies an /sdk answer set.
+// noteLogins records the session cookies an /sdk answer set, and keeps the
+// user that signed in within its number of sessions.
 func (h *handler) noteLogins(w http.ResponseWriter) {
 	res := http.Response{Header: w.Header()}
 	for _, c := range res.Cookies() {
@@ -1300,13 +1301,17 @@ func (h *handler) noteLogins(w http.ResponseWriter) {
 			if h.signedIn == nil {
 				h.signedIn = map[string]time.Time{}
 			}
-			if _, ok := h.signedIn[c.Value]; !ok {
+			_, known := h.signedIn[c.Value]
+			if !known {
 				h.signedIn[c.Value] = time.Time{}
 			}
 			if len(h.signedIn)+len(h.timedOut) > 4096 {
 				h.pruneSignedIn()
 			}
 			h.signedMu.Unlock()
+			if !known {
+				h.capSOAPSessions(c.Value)
+			}
 		}
 	}
 }

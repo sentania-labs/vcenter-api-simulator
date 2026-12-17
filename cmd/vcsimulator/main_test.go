@@ -266,3 +266,20 @@ func TestSecondSimulatorOnTheSameDataKeepsTheFirstOnesFiles(t *testing.T) {
 	}
 	empty(t, tmp, "after both stopped")
 }
+
+// Sessions time out after an idle hour unless the operator says otherwise:
+// with no timeout, a tool that never signs out leaves every session, and what
+// it holds, behind for good.
+func TestSessionTimeoutIsOnByDefault(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-help")
+	cmd.Env = append(os.Environ(), runMainEnv+"=1")
+	out, _ := cmd.CombinedOutput()
+	_, usage, found := strings.Cut(string(out), "-session-timeout duration\n")
+	if !found {
+		t.Fatalf("no -session-timeout in the usage:\n%s", out)
+	}
+	usage, _, _ = strings.Cut(usage, "\n")
+	if !strings.Contains(usage, "(default 1h0m0s)") || !strings.Contains(usage, "0: sessions never expire") {
+		t.Errorf("-session-timeout: %s", strings.TrimSpace(usage))
+	}
+}

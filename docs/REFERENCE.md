@@ -44,7 +44,7 @@ With no flags the simulator builds one cluster of 4 hosts and 4 VMs, listens on
 | `-tls-managed` | The deployment manages the certificate in `-tls-dir`: the console shows it read-only. The chart sets this |
 | `-username`, `-password`, `-role` | One vCenter account supplied at start. Env `VCSIM_USERNAME`, `VCSIM_PASSWORD`, `VCSIM_ROLE`. `-role` is `administrator` (default) or `read-only` |
 | `-any-login` | Accept any non-empty account name and password |
-| `-session-timeout DURATION` | Idle timeout for vCenter sessions. Default none: sessions never expire |
+| `-session-timeout DURATION` | Idle timeout for vCenter sessions. Default `1h`; `0`: sessions never expire. A time chosen in the console replaces it |
 | `-public-url URL` | The address tools should use, as shown in the console. Env `VCSIM_PUBLIC_URL`. Default `https://<name>:<port>` from the first `-tls-names` entry, or the machine's name. Set it when a proxy or ingress gives the simulator another name. Also the hostname appliance networking reads report |
 | `-lookup-trust-cert FILE` | A PEM file with the certificate tools see at the simulator's address when a proxy in front ends TLS. Env `VCSIM_LOOKUP_TRUST_CERT`. See [behind a proxy](#behind-a-proxy-that-ends-tls) |
 | `-appliance-dns-servers IPS` | Comma-separated DNS servers appliance networking reads report. Default: the process's own resolver |

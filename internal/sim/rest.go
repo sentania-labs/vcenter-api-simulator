@@ -101,6 +101,27 @@ func (s *restSessions) expire(timeout time.Duration) {
 	}
 }
 
+// makeRoom ends the least recently used sessions of user until one more fits
+// within maxUserSessions. The caller holds mu.
+func (s *restSessions) makeRoom(user string) {
+	for {
+		held, oldest := 0, ""
+		for token, session := range s.tokens {
+			if session.user != user {
+				continue
+			}
+			held++
+			if oldest == "" || session.last.Before(s.tokens[oldest].last) {
+				oldest = token
+			}
+		}
+		if held < maxUserSessions || oldest == "" {
+			return
+		}
+		delete(s.tokens, oldest)
+	}
+}
+
 func (s *restSessions) serve(w http.ResponseWriter, r *http.Request) bool {
 	// The older API returns the same reads inside a value envelope.
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/rest/") && r.URL.Path != legacySessionPath {
@@ -172,6 +193,7 @@ func (s *restSessions) serveAPI(w http.ResponseWriter, r *http.Request, legacy b
 		}
 		token := hex.EncodeToString(b[:])
 		s.mu.Lock()
+		s.makeRoom(user)
 		s.tokens[token] = restSession{user: user, last: time.Now()}
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
