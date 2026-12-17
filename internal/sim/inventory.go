@@ -511,3 +511,22 @@ func shapePoolReferences(ctx *simulator.Context, cr *simulator.ClusterComputeRes
 		pool.Summary = &own
 	}
 }
+
+// shapeHostOptionDefs gives every option definition a host sends a concrete
+// option type, as a vCenter does: a vim client cannot read an OptionDef that
+// has none. vcsim adds one entry, RUN.container, with no type; it is made a
+// string option. The host's Config is its own copy, and the slice is replaced,
+// not edited, so no template shared with another host is touched.
+func shapeHostOptionDefs(hs *simulator.HostSystem) {
+	if hs.Config == nil {
+		return
+	}
+	defs := make([]types.OptionDef, 0, len(hs.Config.OptionDef))
+	for _, d := range hs.Config.OptionDef {
+		if d.OptionType == nil {
+			d.OptionType = &types.StringOption{OptionType: types.OptionType{ValueIsReadonly: types.NewBool(false)}}
+		}
+		defs = append(defs, d)
+	}
+	hs.Config.OptionDef = defs
+}

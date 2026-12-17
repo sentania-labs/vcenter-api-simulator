@@ -770,6 +770,7 @@ func (s *Simulator) createHost(ctx *simulator.Context, refs *ClusterRefs, h *top
 	hs.Name = h.Name
 	hs.Summary.Config.Name = h.Name
 	shapeHostReferences(ctx, hs)
+	shapeHostOptionDefs(hs)
 	hs.Summary.Hardware.Uuid = h.HardwareUUID
 	hs.Hardware.SystemInfo.Uuid = h.HardwareUUID
 	shapeHost(hs, cl, h, s.Catalog)
