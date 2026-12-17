@@ -306,3 +306,28 @@ func TestDomainMustFitGeneratedNames(t *testing.T) {
 		t.Errorf("the 190-character domain with a short datacenter name: %v", err)
 	}
 }
+
+// A scenario file is one document, at startup as in the YAML editor: a
+// second one after ---, readable or not, is refused rather than ignored.
+func TestParseRefusesASecondDocument(t *testing.T) {
+	const one = "seed: one-document\ndatacenters:\n  - name: dc-01\n    clusters: 1\n"
+	if _, err := Parse([]byte(one)); err != nil {
+		t.Fatal(err)
+	}
+	for _, more := range []string{"---\nseed: other\n", "---\nseed:\n  - [\n"} {
+		if _, err := Parse([]byte(one + more)); err == nil || !strings.Contains(err.Error(), "second document") {
+			t.Errorf("after %q: %v, want the second document refused", more, err)
+		}
+		if _, _, probs := ReadDocument([]byte(one + more)); len(probs) == 0 {
+			t.Errorf("after %q: the YAML editor accepted what startup refuses", more)
+		}
+	}
+	// what is not a second document stays accepted by both
+	for _, same := range []string{"---\n" + one, one + "...\n", one + "# done\n"} {
+		_, err := Parse([]byte(same))
+		_, _, probs := ReadDocument([]byte(same))
+		if err != nil || len(probs) != 0 {
+			t.Errorf("%q: startup says %v, the YAML editor says %v", same, err, probs)
+		}
+	}
+}

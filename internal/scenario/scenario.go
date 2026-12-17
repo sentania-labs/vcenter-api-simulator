@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"math/rand/v2"
 	"os"
 	"regexp"
@@ -502,10 +503,33 @@ func Parse(b []byte) (*Scenario, error) {
 		}
 		return nil, fmt.Errorf("scenario: %w", err)
 	}
+	// one document only, as in the YAML editor: what follows a second ---
+	// would otherwise be ignored, readable or not
+	switch line, err := secondDocument(dec); {
+	case err != nil:
+		return nil, fmt.Errorf("scenario: after ---, a second document starts, and it cannot be read; give one document only: %w", err)
+	case line > 0:
+		return nil, fmt.Errorf("scenario: line %d: this is a second document (after ---); give one document only", line)
+	}
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
 	return &s, nil
+}
+
+// secondDocument reads on after a decoder's first document. It reports the
+// line a second document starts at (0 when there is none), or the error
+// when one starts and cannot be read.
+func secondDocument(dec *yaml.Decoder) (int, error) {
+	var more yaml.Node
+	switch err := dec.Decode(&more); {
+	case err == nil:
+		return max(more.Line, 1), nil
+	case errors.Is(err, io.EOF):
+		return 0, nil
+	default:
+		return 0, err
+	}
 }
 
 // Phase1 is the built-in scenario: one datacenter, one four-host ESA cluster
