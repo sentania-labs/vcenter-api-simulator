@@ -43,9 +43,83 @@ func TestBuildKeepsNoTasks(t *testing.T) {
 	}
 }
 
+// historyEntries is every task a new task history collector over
+// everything holds, each once: its latest page at the largest page size,
+// and what reading on from its start returns.
+func historyEntries(t *testing.T, e *env) []types.TaskInfo {
+	t.Helper()
+	ctx := context.Background()
+	made, err := methods.CreateCollectorForTasks(ctx, e.client, &types.CreateCollectorForTasks{This: *e.client.ServiceContent.TaskManager})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := made.Returnval
+	if _, err := methods.SetCollectorPageSize(ctx, e.client, &types.SetCollectorPageSize{This: c, MaxCount: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	var page mo.TaskHistoryCollector
+	if err := property.DefaultCollector(e.client).RetrieveOne(ctx, c, []string{"latestPage"}, &page); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := methods.RewindCollector(ctx, e.client, &types.RewindCollector{This: c}); err != nil {
+		t.Fatal(err)
+	}
+	next, err := methods.ReadNextTasks(ctx, e.client, &types.ReadNextTasks{This: c, MaxCount: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []types.TaskInfo
+	seen := map[string]bool{}
+	for _, info := range append(page.LatestPage, next.Returnval...) {
+		if !seen[info.Key] {
+			seen[info.Key] = true
+			entries = append(entries, info)
+		}
+	}
+	return entries
+}
+
+// Every task the task history names can be read. The build's own tasks are
+// no objects any more, so the history does not list them either: an entry
+// whose TaskInfo.task answers ManagedObjectNotFound seconds after it
+// finished is nothing a vCenter shows.
+func TestTaskHistoryNamesOnlyReadableTasks(t *testing.T) {
+	e := buildExample(t, "storage")
+	ctx := context.Background()
+	pc := property.DefaultCollector(e.client)
+	check := func(when string, want int) {
+		t.Helper()
+		entries := historyEntries(t, e)
+		if len(entries) != want {
+			t.Errorf("%s: the task history holds %d entries, want %d", when, len(entries), want)
+		}
+		bad := 0
+		for _, info := range entries {
+			var read mo.Task
+			if err := pc.RetrieveOne(ctx, info.Task, []string{"info"}, &read); err != nil {
+				if bad++; bad <= 3 {
+					t.Errorf("%s: history entry %s (%s) names a task that cannot be read: %v", when, info.Key, info.DescriptionId, err)
+				}
+			}
+		}
+		if bad > 3 {
+			t.Errorf("%s: and %d more", when, bad-3)
+		}
+	}
+	check("after the build", 0)
+	task, err := object.NewVirtualMachine(e.client, e.cl().VMs[0]).PowerOff(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("after a tool's task", 1)
+}
+
 // A task a tool starts after the build is what it was: an object a tool can
-// read, listed as recent by the task manager and by its entity, and the
-// newest entry of a task history collector, ahead of what the build did.
+// read, listed as recent by the task manager and by its entity, and the one
+// entry of a task history collector made before it.
 func TestToolTaskAfterBuild(t *testing.T) {
 	e := buildExample(t, "storage")
 	ctx := context.Background()
@@ -59,12 +133,8 @@ func TestToolTaskAfterBuild(t *testing.T) {
 	if err := pc.RetrieveOne(ctx, history.Returnval, []string{"latestPage"}, &before); err != nil {
 		t.Fatal(err)
 	}
-	built := false
-	for _, info := range before.LatestPage {
-		built = built || info.DescriptionId == "Folder.createVm"
-	}
-	if !built {
-		t.Errorf("the task history does not list the creation of a VM: %d entries", len(before.LatestPage))
+	if len(before.LatestPage) != 0 {
+		t.Errorf("the task history lists %d of the build's tasks", len(before.LatestPage))
 	}
 
 	task, err := object.NewVirtualMachine(e.client, vm).PowerOff(ctx)
@@ -100,7 +170,7 @@ func TestToolTaskAfterBuild(t *testing.T) {
 	if err := pc.RetrieveOne(ctx, history.Returnval, []string{"latestPage"}, &after); err != nil {
 		t.Fatal(err)
 	}
-	if len(after.LatestPage) == 0 || after.LatestPage[0].Key != ref.Value || after.LatestPage[0].State != types.TaskInfoStateSuccess {
-		t.Errorf("the newest entry of the task history is not the tool's task: %+v", after.LatestPage)
+	if len(after.LatestPage) != 1 || after.LatestPage[0].Key != ref.Value || after.LatestPage[0].State != types.TaskInfoStateSuccess {
+		t.Errorf("the task history is not the tool's task alone: %+v", after.LatestPage)
 	}
 }

@@ -219,7 +219,7 @@ func scribble(v reflect.Value) int {
 // object before and after: nothing but that host, the managers that
 // publish that host's config, and that VM reads differently.
 func TestChangingOneObjectChangesNoOther(t *testing.T) {
-	since := time.Now().Add(-time.Minute)
+	since := wallClockSince(time.Now())
 	e := buildExample(t, "rightsizing")
 	digests := func() map[string]string {
 		out := map[string]string{}

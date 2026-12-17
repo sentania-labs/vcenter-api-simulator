@@ -56,6 +56,10 @@ func parseBytes(s string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	// a negative number is refused here: shifted, it can wrap to a positive one
+	if n <= 0 {
+		return 0, fmt.Errorf("size must be positive")
+	}
 	if n > (1<<62)>>shift {
 		return 0, fmt.Errorf("size too large")
 	}

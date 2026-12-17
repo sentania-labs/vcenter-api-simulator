@@ -562,8 +562,9 @@ func (s *Simulator) build() error {
 // entity's. Nobody has signed in yet, so every task there is is the
 // build's. A real vCenter lists a task as recent for ten minutes; these
 // stand for work done long before, and at scale they were a tenth of the
-// heap. The task manager's history, which vcsim caps at a thousand entries,
-// keeps them: a task history collector still reads what was built.
+// heap. The task manager's history forgets them too: an entry of it names
+// its Task object, and one that names a removed object answers a tool that
+// follows it with ManagedObjectNotFound.
 func (s *Simulator) forgetBuildTasks(ctx *simulator.Context) {
 	reg := ctx.Map
 	apart := &simulator.Context{}
@@ -595,6 +596,7 @@ func (s *Simulator) forgetBuildTasks(ctx *simulator.Context) {
 	}
 	if tm, ok := reg.Get(*s.model.ServiceContent.TaskManager).(*simulator.TaskManager); ok {
 		reg.WithLock(apart, tm, func() { tm.RecentTask = nil })
+		tm.ForgetHistory()
 	}
 }
 

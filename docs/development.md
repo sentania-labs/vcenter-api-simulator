@@ -232,7 +232,7 @@ Go dependencies are checked into `vendor/` using `go mod vendor`, pinned by
 build use this tree. Do not build with `-mod=mod` or `-mod=readonly`: those modes
 bypass the local fix.
 
-There are six functional local dependency changes in govmomi v0.56.2, and a
+There are seven functional local dependency changes in govmomi v0.56.2, and a
 list of later collector fixes after them. The
 second is in `simulator/virtual_machine.go`: a `StorageOverridden` field on
 `VirtualMachine` that makes `updateStorage` and `RefreshStorageInfo` return
@@ -436,6 +436,13 @@ config, `CloneVM`, `Checkpoint`, the in-process round trip, the collector's
 result) copy values a client or the model produced, not a template, and still
 go through XML. On an upgrade, reapply it and run `TestBuildMatchesGolden`,
 `TestBuiltObjectsShareNoMemory` and `TestChangingOneObjectChangesNoOther`.
+
+The seventh is in `simulator/task_manager.go`: `TaskManager.ForgetHistory`
+empties the task history, which vcsim does not expose. The builder removes the
+Task objects of its own creation calls when the build ends, and calls it so
+that the history lists no entry whose `TaskInfo.task` cannot be read. On an
+upgrade, reapply it and run `TestTaskHistoryNamesOnlyReadableTasks` and
+`TestToolTaskAfterBuild`.
 
 `TestBuildMatchesGolden` compares every property of every object of three
 example scenarios, read as a client reads them, with digests recorded at

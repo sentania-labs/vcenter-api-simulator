@@ -18,6 +18,7 @@ import (
 
 	"github.com/vmware/govmomi/session"
 	"github.com/vmware/govmomi/simulator"
+	"github.com/vmware/govmomi/simulator/vpx"
 	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/types"
 	"github.com/vmware/govmomi/vim25/xml"
@@ -88,6 +89,21 @@ var (
 // test listen on, the session this test signed in with, and a
 // config.changeVersion that vcsim took from the wall clock. Every other
 // value is compared as it is.
+//
+// vcsim also reads the wall clock when its packages are initialized, for
+// the default alarms, customization specs and extension: those times are as
+// old as the test binary, however long it ran before this test. wallClockSince
+// gives the time to normalize from, whenever the test starts.
+func wallClockSince(now time.Time) time.Time {
+	since := now.Add(-time.Minute)
+	// vpx is initialized before the simulator package that imports it, so
+	// its alarms hold the earliest of these times
+	if started := vpx.Alarm[0].Info.LastModifiedTime.Add(-time.Second); started.Before(since) {
+		return started
+	}
+	return since
+}
+
 type normalizer struct {
 	since   time.Time
 	tmp     string
@@ -313,12 +329,12 @@ func readGolden(t *testing.T, path string) (map[string]goldenLine, []string) {
 // The one difference allowed is the one the builder makes on purpose: the
 // Task objects of its own creation calls, all of them finished, are gone
 // when the build is, and with them the references to them in recentTask.
-// The task history a history collector reads is compared like an object: it
-// still lists what the build did.
+// The task history a history collector reads names those tasks, so it is
+// empty too, where the golden build listed them.
 func TestBuildMatchesGolden(t *testing.T) {
 	for _, name := range goldenExamples {
 		t.Run(name, func(t *testing.T) {
-			since := time.Now().Add(-time.Minute)
+			since := wallClockSince(time.Now())
 			e := buildExample(t, name)
 			objs := readAll(t, e, since)
 			writeDump(t, name, objs)
@@ -354,6 +370,14 @@ func TestBuildMatchesGolden(t *testing.T) {
 					fail("%s: a task of the build is still registered (%s)", o.key(), o.note)
 					continue
 				}
+				if o.ref.Type == "(TaskHistory)" {
+					for _, n := range o.names() {
+						if c := len(descriptionRE.FindAllString(o.props[n], -1)); c != 0 {
+							fail("%s: %s lists %d tasks after the build", o.key(), n, c)
+						}
+					}
+					continue
+				}
 				g, ok := golden[o.key()]
 				switch {
 				case !ok:
@@ -384,5 +408,24 @@ func TestBuildMatchesGolden(t *testing.T) {
 			}
 			t.Logf("%s: %d objects compared with the golden file, %d differences; the golden build kept %d creation tasks", name, len(objs), bad, tasks)
 		})
+	}
+}
+
+// The times vcsim took from the wall clock when the test binary started are
+// normalized however long the binary ran before the golden test: in a full
+// run under the race detector that is more than a minute.
+func TestGoldenNormalizesStartupTimes(t *testing.T) {
+	started := vpx.Alarm[0].Info.LastModifiedTime
+	for _, late := range []time.Duration{0, 30 * time.Second, 2 * time.Minute, time.Hour} {
+		norm := normalizer{since: wallClockSince(started.Add(late)), tmp: os.TempDir()}
+		in := "<lastModifiedTime>" + started.Format(time.RFC3339Nano) + "</lastModifiedTime>"
+		if got, want := norm.apply(in), "<lastModifiedTime>WALL-CLOCK</lastModifiedTime>"; got != want {
+			t.Errorf("a test starting %v after the binary: %s, want %s", late, got, want)
+		}
+	}
+	// a time the scenario sets, long before the binary started, is compared
+	old := "<createTime>2024-03-01T08:00:00Z</createTime>"
+	if got := (normalizer{since: wallClockSince(time.Now()), tmp: os.TempDir()}).apply(old); got != old {
+		t.Errorf("a scenario's time was normalized: %s", got)
 	}
 }
