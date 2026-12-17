@@ -23,3 +23,24 @@ func TestClustersWithNoValueIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A fraction where a count belongs is a mistake, not the count rounded down.
+func TestFractionalCountIsRefused(t *testing.T) {
+	for text, want := range map[string]string{
+		"seed: s\ndatacenters:\n  - name: dc-01\n    clusters: 1.5\n":                   "line 4: clusters: 1.5 is not a whole number",
+		"seed: s\ndatacenters: [{name: dc-01, clusters: 1}]\ndefaults:\n  hosts: 4.5\n": "line 4: hosts: 4.5 is not a whole number",
+	} {
+		if _, err := Parse([]byte(text)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Parse(%q): %v, want %q", text, err, want)
+		}
+		s, _, probs := ReadDocument([]byte(text))
+		if s != nil || len(probs) != 1 || probs[0].Line != 4 || !strings.Contains("line 4: "+probs[0].Msg, want) {
+			t.Errorf("ReadDocument(%q): %+v, %+v", text, s, probs)
+		}
+	}
+	// a whole number written with a point reads as before
+	s, err := Parse([]byte("seed: s\ndatacenters: [{name: dc-01, clusters: 2.0}]\n"))
+	if err != nil || s.Datacenters[0].Clusters != 2 {
+		t.Errorf("clusters: 2.0: %+v, %v", s, err)
+	}
+}

@@ -2,15 +2,17 @@ package scenario
 
 import (
 	"fmt"
+	"math"
 	"reflect"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 )
 
 // numberProblems finds what the YAML decoder reads without complaint where
 // a number belongs and should not: a datacenter's clusters: with no value,
-// which is what a file cut off there looks like. top is the document's top
-// mapping.
+// which is what a file cut off there looks like, and a fraction for a whole
+// number, which it would round down. top is the document's top mapping.
 func numberProblems(top *yaml.Node) []Problem {
 	var out []Problem
 	var walk func(n *yaml.Node, key string, t reflect.Type)
@@ -26,6 +28,9 @@ func numberProblems(top *yaml.Node) []Problem {
 			}
 			if n.ShortTag() == "!!null" && key == "clusters" {
 				out = append(out, Problem{Line: n.Line, Msg: "clusters has no value. Give the number of clusters; if the file was cut off here, the rest of it is missing."})
+			}
+			if f, err := strconv.ParseFloat(n.Value, 64); n.ShortTag() == "!!float" && err == nil && f != math.Trunc(f) {
+				out = append(out, Problem{Line: n.Line, Msg: fmt.Sprintf("%s: %s is not a whole number.", key, n.Value)})
 			}
 		case yaml.SequenceNode:
 			if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
