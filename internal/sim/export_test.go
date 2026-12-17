@@ -135,3 +135,29 @@ func HandlerCount(s *Simulator) int {
 	defer lock.Unlock()
 	return reg.FieldByName("handlers").Len()
 }
+
+// AllReferences is every object in the vCenter's registry, tasks included.
+func AllReferences(s *Simulator) []types.ManagedObjectReference {
+	var out []types.ManagedObjectReference
+	for _, o := range s.model.Service.Context.Map.AllReference("") {
+		out = append(out, o.Reference())
+	}
+	return out
+}
+
+// HostConfig is the config object a host holds, not a copy of it.
+func HostConfig(s *Simulator, host types.ManagedObjectReference) *types.HostConfigInfo {
+	return s.model.Service.Context.Map.Get(host).(*simulator.HostSystem).Config
+}
+
+// VMDevices is the device list a VM holds, not a copy of it.
+func VMDevices(s *Simulator, vm types.ManagedObjectReference) []types.BaseVirtualDevice {
+	return s.model.Service.Context.Map.Get(vm).(*simulator.VirtualMachine).Config.Hardware.Device
+}
+
+// Locked runs f holding the lock of the object ref names, as the
+// simulator's own writers do.
+func Locked(s *Simulator, ref types.ManagedObjectReference, f func()) {
+	ctx := s.model.Service.Context
+	ctx.WithLock(ctx.Map.Get(ref), f)
+}
