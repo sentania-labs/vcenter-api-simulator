@@ -763,6 +763,9 @@ func (s *Scenario) Validate() error {
 		if c.VMHigh < 0 {
 			return fmt.Errorf("scenario: clusters[%s]: vmHigh must not be negative", c.Key)
 		}
+		if c.VMHigh > MaxVMNumber {
+			return fmt.Errorf("scenario: clusters[%s]: vmHigh must not be above %s, the highest VM number", c.Key, group(MaxVMNumber))
+		}
 		for n, role := range c.VMRoles {
 			if !ValidRole(role) {
 				return fmt.Errorf("scenario: clusters[%s]: vmRoles: %d: %q is not a valid role (roles: normal, idle, poweredOff, oversized, undersized, oldSnapshot)", c.Key, n, role)
@@ -781,6 +784,9 @@ func (s *Scenario) Validate() error {
 			for _, n := range list {
 				if n < 1 || seen[n] {
 					return fmt.Errorf("scenario: clusters[%s]: %s: %d is not a VM number, or is listed twice", c.Key, name, n)
+				}
+				if n > MaxVMNumber {
+					return fmt.Errorf("scenario: clusters[%s]: %s: %d is above %s, the highest VM number", c.Key, name, n, group(MaxVMNumber))
 				}
 				seen[n] = true
 			}
@@ -1152,6 +1158,12 @@ func (s *Scenario) clusterVMNumbers(key string) (numbers []int, high int) {
 	liveHosts := spec.Hosts - len(s.RemovedHosts(key))
 	return s.VMNumbers(key, liveHosts*Int(spec.VMs.PerHost))
 }
+
+// MaxVMNumber is the highest number a VM of a cluster may have. vmHigh,
+// addedVMs and removedVMs stay at or below it, and what hosts generate is
+// far below it (MaxObjects), so the number after a cluster's highest is
+// always one that can be written down and read back.
+const MaxVMNumber = 1_000_000_000
 
 // VMNumbers is the VM numbers a cluster has, in order: the ones its hosts
 // generate (1..generated) and the ones Activity added, without the ones it

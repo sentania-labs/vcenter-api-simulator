@@ -801,6 +801,9 @@ func (l *Life) AddVM(cluster string, pick uint64) (string, string, error) {
 	if to == nil {
 		return "", "", fmt.Errorf("no host of %s is in service", cl.Name)
 	}
+	if cl.VMHigh >= scenario.MaxVMNumber {
+		return "", "", fmt.Errorf("%s has used every VM number up to %d", cl.Name, scenario.MaxVMNumber)
+	}
 	number := cl.VMHigh + 1
 	vm := topology.NewVM(l.s.registry, cl, number)
 	// the builder would put this number on built; it is made on the host

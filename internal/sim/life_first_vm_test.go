@@ -57,3 +57,34 @@ func TestTheFirstAddedVMsKeepTheirReferences(t *testing.T) {
 		t.Errorf("a rebuild lost %v", want)
 	}
 }
+
+// A cluster that has used the highest VM number gets no further VM: Add VM
+// fails before anything is made, rather than making a VM whose number the
+// scenario cannot hold.
+func TestAddVMStopsAtTheHighestNumber(t *testing.T) {
+	sc := lifeScenario(t)
+	key := sc.ClusterKeys()[0]
+	sc.Clusters = []scenario.ClusterOverride{{Key: key, VMHigh: scenario.MaxVMNumber - 1}}
+	if err := sc.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	s := lifeSim(t, sc, registry.InMemory("life"))
+	l := s.Life()
+	var added []int
+	l.VMAdded = func(_ string, n int) { added = append(added, n) }
+	if _, _, err := l.AddVM(key, 1); err != nil {
+		t.Fatalf("the last number is not given out: %v", err)
+	}
+	before := len(l.vms[key])
+	if name, _, err := l.AddVM(key, 1); err == nil {
+		t.Errorf("%s was added past the highest VM number", name)
+	}
+	if len(l.vms[key]) != before || len(s.Clusters[0].VMs) != before {
+		t.Error("a VM was made although Add VM failed")
+	}
+	// what was recorded still makes a valid scenario
+	sc.Clusters[0].AddedVMs, sc.Clusters[0].VMHigh = added, s.Clusters[0].Cluster.VMHigh
+	if err := sc.Validate(); err != nil {
+		t.Errorf("the scenario Activity leaves is not valid: %v", err)
+	}
+}

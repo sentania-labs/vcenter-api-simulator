@@ -331,3 +331,20 @@ func TestParseRefusesASecondDocument(t *testing.T) {
 		}
 	}
 }
+
+// Every source of a cluster's highest VM number is bounded, so the next
+// number always exists: a counter at the largest integer would otherwise
+// wrap, and the scenario saved after the next VM would not load.
+func TestVMNumbersAreBounded(t *testing.T) {
+	const head = "seed: vm-numbers\ndatacenters:\n  - name: dc-01\n    clusters: 1\nclusters:\n  - key: dc-01/cluster-01\n"
+	for _, ok := range []string{"    vmHigh: 1000000000\n", "    addedVMs: [1000000000]\n", "    removedVMs: [1000000000]\n"} {
+		if _, err := Parse([]byte(head + ok)); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"    vmHigh: 9223372036854775807\n", "    vmHigh: 1000000001\n", "    addedVMs: [1000000001]\n", "    removedVMs: [1000000001]\n"} {
+		if _, err := Parse([]byte(head + bad)); err == nil || !strings.Contains(err.Error(), "1,000,000,000") {
+			t.Errorf("%q: %v, want it refused for being above the highest VM number", bad, err)
+		}
+	}
+}
