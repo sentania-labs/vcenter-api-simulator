@@ -59,9 +59,7 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 	}
 	var newReg *registry.Registry
 	if freshRegistry || next.Seed != old.sc.Seed {
-		if newReg, err = registry.Open(c.regPath(), next.Seed, true); err != nil {
-			return false, err
-		}
+		newReg = registry.InMemory(next.Seed)
 	} else {
 		newReg = c.reg.Clone()
 	}
@@ -82,8 +80,6 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 	return true, nil
 }
 
-func (c *Controller) regPath() string { return c.opts.DataDir + "/registry.json" }
-
 // save writes the state file. A change that is already live is not undone
 // or called a failure because it could not be saved: Home says that the
 // state is unsaved until a later save succeeds.
@@ -91,13 +87,7 @@ func (c *Controller) save() {
 	if c.stopping.Load() {
 		return
 	}
-	// The scenario may name a new seed. Never persist it until its matching
-	// identities are durable, even if the smaller scenario write would fit.
-	err := c.reg.Save()
-	if err == nil {
-		err = c.persist()
-	}
-	if err != nil {
+	if err := c.persist(); err != nil {
 		c.unsaved = err.Error()
 		log.Printf("control: state not saved; continuing to serve in memory, changes may be lost on restart; free space or enlarge the data volume: %v", err)
 		return

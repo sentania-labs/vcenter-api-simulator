@@ -299,7 +299,15 @@ func New(opts Options) (_ *Controller, retErr error) {
 	if err != nil {
 		return nil, err
 	}
-	c.reg, err = registry.Open(filepath.Join(opts.DataDir, "registry.json"), sc.Seed, opts.Regenerate)
+	if st != nil && (st.Format != 0 || st.Registry != nil) {
+		c.reg, err = registry.Decode(st.Registry, sc.Seed, opts.Regenerate)
+		if err != nil {
+			return nil, fmt.Errorf("control: registry in %s: %w", c.statePath(), err)
+		}
+	} else {
+		// Older installations stored the registry separately.
+		c.reg, err = registry.Open(filepath.Join(opts.DataDir, "registry.json"), sc.Seed, opts.Regenerate)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -712,10 +720,12 @@ type persistedSchedule struct {
 }
 
 type persisted struct {
+	Format    int                 `json:"format,omitempty"`
 	Version   int                 `json:"version"`
 	AppliedAt time.Time           `json:"appliedAt"`
 	Source    string              `json:"source"`
 	Scenario  json.RawMessage     `json:"scenario"`
+	Registry  json.RawMessage     `json:"registry,omitempty"`
 	Seq       int                 `json:"seq,omitempty"`
 	Scheduled []persistedSchedule `json:"scheduled,omitempty"`
 	Timeline  []TimelineEntry     `json:"timeline"`
@@ -733,10 +743,13 @@ func loadState(path string) (*persisted, error) {
 	if err := json.Unmarshal(b, &p); err != nil {
 		return nil, fmt.Errorf("control: %s: %w", path, err)
 	}
+	if p.Format != 0 && p.Format != 1 {
+		return nil, fmt.Errorf("control: %s: unknown state format %d", path, p.Format)
+	}
 	return &p, nil
 }
 
-// persist writes the served scenario and the history atomically. Called with
+// persist publishes the scenario, history and registry as one generation. Called with
 // c.mu held or from New. Scheduled changes are saved as their time and words
 // only: they do not survive a restart, and the history says so when one
 // happens.
@@ -746,23 +759,53 @@ func (c *Controller) persist() error {
 	if err != nil {
 		return err
 	}
+	identities, err := c.reg.Encode()
+	if err != nil {
+		return err
+	}
 	var waiting []persistedSchedule
 	for _, s := range c.sched {
 		waiting = append(waiting, persistedSchedule{At: s.At, Text: s.Text})
 	}
-	out, err := json.MarshalIndent(persisted{Version: r.version, AppliedAt: r.at, Source: c.opts.SourceHash,
-		Scenario: b, Seq: c.seq, Scheduled: waiting, Timeline: c.timeline}, "", " ")
+	out, err := json.MarshalIndent(persisted{Format: 1, Version: r.version, AppliedAt: r.at, Source: c.opts.SourceHash,
+		Scenario: b, Registry: identities, Seq: c.seq, Scheduled: waiting, Timeline: c.timeline}, "", " ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(c.opts.DataDir, 0o700); err != nil {
+	path := c.statePath()
+	f, err := os.CreateTemp(c.opts.DataDir, ".console-*.tmp")
+	if err != nil {
 		return err
 	}
-	tmp := c.statePath() + ".tmp"
-	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
+	defer os.Remove(f.Name())
+	_, err = f.Write(append(out, '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, c.statePath())
+
+	// Keep the last generation available, including when publication fails.
+	// Linking saves space and leaves the current file in place until commit.
+	previous := f.Name() + ".previous"
+	switch err := os.Link(path, previous); {
+	case err == nil:
+		defer os.Remove(previous)
+		if err := os.Rename(previous, path+".previous"); err != nil {
+			return err
+		}
+		if err := syncStateDirectory(c.opts.DataDir); err != nil {
+			return err
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return syncStateDirectory(c.opts.DataDir)
 }
 
 // injectedType is the SOAP fault type a fault kind produces.

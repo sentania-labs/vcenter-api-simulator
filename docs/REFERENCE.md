@@ -63,14 +63,16 @@ With no flags the simulator builds one cluster of 4 hosts and 4 VMs, listens on
 ## The data directory
 
 Everything the simulator keeps is in `-data`, so a volume mounted there keeps
-the environment across restarts.
+the environment across restarts. Only one serving simulator can use a data
+directory at a time.
 
 | File | What it holds |
 |---|---|
-| `registry.json` | Every identity the simulator has handed out. Never reused |
+| `registry.json` | Legacy identity registry, read when upgrading an older data directory |
 | `tls/` | The self-signed certificate, made once |
 | `sign-on-key.json` | The key sign-on tokens are signed with. Made when first needed, and kept while the seed stays the same |
-| `console.json` | The environment as the console last changed it. Resumed at the next start, unless the scenario file changed, in which case the file wins |
+| `console.json` | The served scenario, its identity registry and the latest 500 history entries, saved together. On restart an edited scenario file takes precedence |
+| `console.json.previous` | The previous saved generation of `console.json` |
 | `vcenter-users.json` | Accounts made in the console, as password hashes |
 | `console-password` | The console password, as a hash |
 | `life.json` | Activity's dials and where it has put things |
@@ -81,6 +83,10 @@ the environment across restarts.
 If the volume is full, the simulator keeps serving from memory and says so in
 its log and on Home. The environment may be lost at the next restart, and a
 certificate that could not be saved changes then.
+
+If `console.json` is damaged, stop the simulator and keep a copy of the
+damaged file before restoring `console.json.previous` as `console.json`. A
+backup from the initial upgrade may still need its original `registry.json`.
 
 ## Accounts and the console password
 

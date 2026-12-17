@@ -6,7 +6,7 @@
 //
 // The scenario file (package scenario) describes the inventory, who may log
 // in, the certificate and the failure and latency knobs. The data directory
-// holds the identity registry (registry.json) and, unless the scenario names
+// holds the identity registry in console.json and, unless the scenario names
 // a certificate, the self-signed key pair (tls/cert.pem, tls/key.pem); both
 // persist across restarts so identities and the pinned certificate do not
 // change. Without -scenario the built-in Phase 1 scenario (one four-host

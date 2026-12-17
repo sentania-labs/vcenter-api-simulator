@@ -90,20 +90,12 @@ func Open(path, seed string, regenerate bool) (*Registry, error) {
 	b, err := os.ReadFile(path)
 	switch {
 	case err == nil:
-		r := &Registry{path: path}
-		if err := json.Unmarshal(b, &r.doc); err != nil {
+		r, err := Decode(b, seed, regenerate)
+		if err != nil {
 			return nil, fmt.Errorf("registry: %s: %w", path, err)
 		}
-		r.ns = Namespace(r.doc.Seed)
-		if err := r.validate(); err != nil {
-			return nil, fmt.Errorf("registry: %s: %w", path, err)
-		}
-		if r.doc.Seed != seed && !regenerate {
-			return nil, fmt.Errorf("%w (file %s has seed %q, scenario has %q)", ErrSeedChanged, path, r.doc.Seed, seed)
-		}
-		if !regenerate {
-			return r, nil
-		}
+		r.path = path
+		return r, nil
 	case errors.Is(err, os.ErrNotExist):
 	default:
 		return nil, err
@@ -111,6 +103,30 @@ func Open(path, seed string, regenerate bool) (*Registry, error) {
 	r := InMemory(seed)
 	r.path, r.dirty = path, true
 	return r, nil
+}
+
+// Decode loads a registry stored inside a controller state file.
+func Decode(b []byte, seed string, regenerate bool) (*Registry, error) {
+	r := &Registry{}
+	if err := json.Unmarshal(b, &r.doc); err != nil {
+		return nil, err
+	}
+	r.ns = Namespace(r.doc.Seed)
+	if err := r.validate(); err != nil {
+		return nil, err
+	}
+	if regenerate {
+		r = InMemory(seed)
+		r.dirty = true
+	} else if r.doc.Seed != seed {
+		return nil, fmt.Errorf("%w (saved seed %q, scenario seed %q)", ErrSeedChanged, r.doc.Seed, seed)
+	}
+	return r, nil
+}
+
+// Encode returns the registry document for inclusion in a controller save.
+func (r *Registry) Encode() ([]byte, error) {
+	return json.Marshal(&r.doc)
 }
 
 func (r *Registry) validate() error {

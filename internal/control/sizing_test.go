@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sentania/vcenter-api-simulator/internal/registry"
 	"github.com/sentania/vcenter-api-simulator/internal/scenario"
+	"github.com/sentania/vcenter-api-simulator/internal/topology"
 )
 
 func TestMemoryPlanning(t *testing.T) {
@@ -39,16 +41,14 @@ func TestMemoryPlanning(t *testing.T) {
 		t.Fatal(n)
 	}
 }
-func TestRegistrySaveFailureKeepsServing(t *testing.T) {
+func TestStateSaveFailureKeepsServing(t *testing.T) {
 	sc := scenario.Phase1("full-volume")
 	dir := t.TempDir()
-	// A full device gives the same ENOSPC write failure as an exhausted volume.
-	if _, err := os.Stat("/dev/full"); err != nil {
-		t.Skip("requires /dev/full")
-	}
-	if err := os.Symlink("/dev/full", filepath.Join(dir, "registry.json.tmp")); err != nil {
+	// A preexisting state lets this startup exercise the publication path.
+	if err := os.WriteFile(filepath.Join(dir, "console.json"), []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	fault := obstructPreviousState(t, dir)
 	c, err := New(Options{Scenario: sc, DataDir: dir, AnyLogin: true})
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +73,7 @@ func TestRegistrySaveFailureKeepsServing(t *testing.T) {
 	if c.applied().sc.Defaults.Hosts != next.Defaults.Hosts {
 		t.Fatal("change did not take effect")
 	}
-	if err := os.Remove(filepath.Join(dir, "registry.json.tmp")); err != nil {
+	if err := os.Remove(fault); err != nil {
 		t.Fatal(err)
 	}
 	c.mu.Lock()
@@ -82,8 +82,8 @@ func TestRegistrySaveFailureKeepsServing(t *testing.T) {
 	if c.unsaved != "" {
 		t.Fatal(c.unsaved)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "registry.json")); err != nil {
-		t.Fatal(err)
+	if st, err := loadState(c.statePath()); err != nil || st.Registry == nil {
+		t.Fatalf("saved state has no registry: %v", err)
 	}
 }
 
@@ -127,17 +127,53 @@ func TestClusterPreviewShowsMemoryBeforeApply(t *testing.T) {
 	}
 }
 
-// A registry write can exhaust storage while the smaller state file would
-// still fit. A changed seed must never land on disk without its identities.
-func TestRegistrySaveFailureKeepsPersistedScenarioConsistent(t *testing.T) {
-	if _, err := os.Stat("/dev/full"); err != nil {
-		t.Skip("requires /dev/full")
+// Older volumes migrate without changing inventory identities.
+func TestLegacyStateKeepsRegistryOnMigration(t *testing.T) {
+	dir := t.TempDir()
+	sc := scenario.Phase1("legacy-layout")
+	path := filepath.Join(dir, "registry.json")
+	reg, err := registry.Open(path, sc.Seed, false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, retry := range []bool{false, true} {
-		name := "restart_previous_layout"
-		if retry {
-			name = "retry_then_restart_new_layout"
-		}
+	reg.Serial("retained/placeholder")
+	old := topology.Generate(sc, reg)
+	if err := reg.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := New(Options{Scenario: sc, SourceHash: "migration", DataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if !c.reg.Has("retained/placeholder") || c.applied().topo.InstanceUUID != old.InstanceUUID {
+		t.Fatal("migration lost identities")
+	}
+	st, err := loadState(c.statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := registry.Decode(st.Registry, sc.Seed, false)
+	if err != nil || !migrated.Has("retained/placeholder") {
+		t.Fatalf("migration did not save the old registry in the new state: %v", err)
+	}
+}
+
+func obstructPreviousState(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "console.json.previous")
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestConsoleSaveFailureKeepsPreviousGeneration(t *testing.T) {
+	for _, name := range []string{"restart", "retry"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			opts := Options{Scenario: scenario.Phase1("previous-layout"), SourceHash: "seed-save", DataDir: dir, AnyLogin: true}
@@ -145,70 +181,44 @@ func TestRegistrySaveFailureKeepsPersistedScenarioConsistent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() {
-				if c != nil {
-					c.Close()
-				}
-			}()
+			defer c.Close()
 			oldUUID := c.applied().topo.InstanceUUID
-			saved := map[string][]byte{}
-			for _, file := range []string{"registry.json", "console.json"} {
-				saved[file], err = os.ReadFile(filepath.Join(dir, file))
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			fault := filepath.Join(dir, "registry.json.tmp")
-			if err = os.Symlink("/dev/full", fault); err != nil {
-				t.Fatal(err)
-			}
-			next := clone(c.applied().sc)
-			next.Seed = "replacement-layout"
-			c.mu.Lock()
-			_, err = c.applyScenario(next, true)
-			c.mu.Unlock()
+			before, err := os.ReadFile(c.statePath())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if c.applied().sc.Seed != next.Seed || c.unsaved == "" {
-				t.Fatal("replacement must serve in memory and report unsaved state")
+			// Fail publication of the new state while the old generation
+			// can still be read.
+			fault := obstructPreviousState(t, dir)
+			r, err := c.TaskRun("replace-everything", replaceRaw(t, c, "replacement-layout"), nil, true, Caller{})
+			if err != nil || r.Outcome == nil || c.unsaved == "" || c.applied().topo.InstanceUUID == oldUUID {
+				t.Fatalf("replacement did not serve in memory and report unsaved state: %+v %v", r, err)
 			}
-			w := httptest.NewRecorder()
-			c.ServeHTTP(w, httptest.NewRequest("GET", "/sdk/vimServiceVersions.xml", nil))
-			if w.Code != 200 {
-				t.Fatal(w.Code)
+			if after, err := os.ReadFile(c.statePath()); err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("failed publication changed the previous state: %v", err)
 			}
-			for file, want := range saved {
-				got, err := os.ReadFile(filepath.Join(dir, file))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !bytes.Equal(got, want) {
-					t.Fatalf("%s changed although registry could not be saved", file)
-				}
-			}
-			if err = os.Remove(fault); err != nil {
+			if err := os.Remove(fault); err != nil {
 				t.Fatal(err)
 			}
 			wantSeed, wantUUID := opts.Scenario.Seed, oldUUID
-			if retry {
-				c.mu.Lock()
-				c.save()
-				c.mu.Unlock()
+			if name == "retry" {
+				c.SetPaused(true)
 				if c.unsaved != "" {
-					t.Fatal(c.unsaved)
+					t.Fatalf("retry did not commit: %s", c.unsaved)
 				}
-				wantSeed, wantUUID = next.Seed, c.applied().topo.InstanceUUID
+				if previous, err := os.ReadFile(fault); err != nil || !bytes.Equal(before, previous) {
+					t.Fatalf("retry did not retain the previous generation: %v", err)
+				}
+				wantSeed, wantUUID = c.applied().sc.Seed, c.applied().topo.InstanceUUID
 			}
 			c.Close()
-			c = nil
-			restored, err := New(opts)
+			again, err := New(opts)
 			if err != nil {
-				t.Fatalf("restart after storage recovery: %v", err)
+				t.Fatalf("restart after a failed console save: %v", err)
 			}
-			defer restored.Close()
-			if restored.applied().sc.Seed != wantSeed || restored.reg.Seed() != wantSeed || restored.applied().topo.InstanceUUID != wantUUID {
-				t.Fatal("restarted scenario and identities disagree")
+			defer again.Close()
+			if again.reg.Seed() != wantSeed || again.applied().sc.Seed != wantSeed || again.applied().topo.InstanceUUID != wantUUID {
+				t.Fatal("restart did not load the expected scenario and identities")
 			}
 		})
 	}
