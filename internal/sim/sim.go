@@ -603,6 +603,7 @@ func (s *Simulator) createDatacenter(ctx *simulator.Context, dc *topology.Datace
 	dvs.Summary.Uuid = dc.VDSUUID
 	if cfg, ok := dvs.Config.(*types.VMwareDVSConfigInfo); ok {
 		cfg.Uuid = dc.VDSUUID
+		shapeSwitchConfig(cfg, dc)
 	}
 	var pgSpecs []types.DVPortgroupConfigSpec
 	for _, pg := range topology.Portgroups {

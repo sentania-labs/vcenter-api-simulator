@@ -530,3 +530,33 @@ func shapeHostOptionDefs(hs *simulator.HostSystem) {
 	}
 	hs.Config.OptionDef = defs
 }
+
+// shapeSwitchConfig gives a vDS the two settings the schema requires of its
+// config and vcsim leaves unset: the default port setting a VMware switch
+// carries (VLAN 0, the load-based teaming policy its uplink portgroup uses)
+// and the uplink names, uplink1 up to as many as any host of the datacenter
+// has. The config is this switch's own, so no other switch changes.
+func shapeSwitchConfig(cfg *types.VMwareDVSConfigInfo, dc *topology.Datacenter) {
+	n := 1
+	for _, cl := range dc.Clusters {
+		for _, h := range cl.Hosts {
+			if len(h.Pnics) > n {
+				n = len(h.Pnics)
+			}
+		}
+	}
+	names := make([]string, n)
+	for i := range names {
+		names[i] = fmt.Sprintf("uplink%d", i+1)
+	}
+	cfg.UplinkPortPolicy = &types.DVSNameArrayUplinkPortPolicy{UplinkPortName: names}
+	cfg.DefaultPortConfig = &types.VMwareDVSPortSetting{
+		Vlan: &types.VmwareDistributedVirtualSwitchVlanIdSpec{},
+		UplinkTeamingPolicy: &types.VmwareUplinkPortTeamingPolicy{
+			Policy:         &types.StringPolicy{Value: "loadbalance_srcid"},
+			ReversePolicy:  &types.BoolPolicy{Value: types.NewBool(true)},
+			NotifySwitches: &types.BoolPolicy{Value: types.NewBool(true)},
+			RollingOrder:   &types.BoolPolicy{Value: types.NewBool(true)},
+		},
+	}
+}
