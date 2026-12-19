@@ -412,6 +412,53 @@ reapply each if upstream still needs it and run the tests it names:
   its own `Get`). The read used the live collector and its filter slice while
   filters were created and destroyed. Test, with `-race`:
   `TestFilterPropertyReadDuringChurn`.
+- **Waits read an edit made in place whole, and hear of it**
+  (`simulator/registry.go`, `simulator/property_collector.go`,
+  `simulator/property_filter.go`). Four parts. `Registry.RoundGate`, when
+  set, is a lock each round of a wait holds while it collects
+  (`holdRoundGate` in `firstRound` and `waitRound`, after `round`);
+  `internal/sim` sets it to its request gate, so a round never reads what an
+  edit made in place has half made, and the wait goes on meanwhile.
+  `Registry.Notify` tells listeners of changes already made without applying
+  them: `Update` applies each change first, which replaces every pointer it
+  assigns with a copy and breaks what points into the object.
+  A filter's resync (when a root with a selection set changes, such as a
+  datacenter whose datastore list grows) entered every object again but
+  forgot the ones it no longer reached, so a removed object never left:
+  `PropertyFilter.update` now returns what the filter had sent, and
+  `waitRound` sends a leave for each object of it the resync no longer
+  reaches. A reference can also leave and come back within one round (a
+  host removed and one added in its place gets its VMs' references again):
+  `waitRound` sends such a reference's leave before the enter that brings
+  it back, judged against what the filter had sent before any resync, and
+  drops the changes queued for it before it last left; other leaves go
+  out as before, after their object's changes. Resync otherwise behaves as
+  upstream, entering again the objects a client already holds. Tests:
+  `TestInPlaceEditsReachWaitingTools`, `TestReusedReferenceLeavesBeforeItEnters`
+  (paged and not; in `internal/control`), `TestListViewMixedFilter`,
+  `TestWaitCostContainerAndFolderSequence`.
+- **A filter's own object can be removed** (`simulator/property_filter.go`
+  `collect`, `simulator/property_collector.go` `CreateFilter`). Upstream
+  checked a filter's objects only when it collected them, with the spec's
+  `reportMissingObjectsInResults`: once an object a filter was rooted at
+  was removed, every later wait on the collector faulted with
+  `ManagedObjectNotFound` and never delivered the object's leave, and the
+  collector's other filters could not advance. The flag now governs
+  creation, as in the SDK: `CreateFilter` faults for an object that does not
+  exist unless the flag is set. Later, an inventory object the server
+  removed is skipped and its leave goes out; a view the client itself
+  destroyed still faults the wait. Tests:
+  `TestFilterOnARemovedObjectHearsItLeave` (in `internal/control`),
+  `TestFilterFaultLosesNoUpdate`.
+- **Views agree with the inventory after an edit made in place**
+  (`simulator/view_manager.go`, `ReconcileViews`). A container view hears
+  of an object when it is put, which can be before it is linked under the
+  view's container, and never of the later link; a list view never hears
+  that an object it lists was removed. `ReconcileViews`, which
+  `internal/sim` calls once an edit is whole, keeps each container view's
+  members still under its container in order and adds those it lacks, and
+  drops from each list view the objects that are gone, telling their
+  listeners. Test: `TestViewsFollowAnInPlaceEdit` (in `internal/control`).
 - **Unused tokens expire on an idle collector**
   (`simulator/property_collector.go`, `sweepLater`). Expired pages were only
   dropped by the collector's next retrieval call. A timer per collector, set

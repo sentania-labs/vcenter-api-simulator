@@ -63,22 +63,42 @@ func (f *PropertyFilter) DestroyPropertyFilter(ctx *Context, c *types.DestroyPro
 }
 
 func (f *PropertyFilter) collect(ctx *Context) (*types.RetrieveResult, types.BaseMethodFault) {
+	// Local change: the spec's reportMissingObjectsInResults governs
+	// creating the filter. An inventory object the filter is rooted at
+	// that the server removes later is not a fault of every later
+	// collection (which kept the collector's other filters from advancing
+	// too): it is skipped, and its leave goes out with the round's. A view
+	// the client itself destroyed still faults, as before.
+	spec := f.Spec
+	spec.ObjectSet = nil
+	for _, o := range f.Spec.ObjectSet {
+		if _, ok := getObject(ctx, o.Obj); !ok {
+			switch o.Obj.Type {
+			case "ContainerView", "ListView", "InventoryView":
+				if isFalse(f.Spec.ReportMissingObjectsInResults) {
+					return nil, &types.ManagedObjectNotFound{Obj: o.Obj}
+				}
+			}
+			continue
+		}
+		spec.ObjectSet = append(spec.ObjectSet, o)
+	}
 	req := &types.RetrievePropertiesEx{
-		SpecSet: []types.PropertyFilterSpec{f.Spec},
+		SpecSet: []types.PropertyFilterSpec{spec},
 	}
 	return collect(ctx, req)
 }
 
-// update reports whether it forgot what the filter had sent.
+// update reports whether it forgot what the filter had sent, and what that
+// was.
 // Local change: it no longer collects (and discards) the filter itself;
 // the wait collects a resynced filter once, for its enters.
 // It records in undo how to take that back.
-func (f *PropertyFilter) update(ctx *Context, undo *roundUndo) bool {
-	resynced := false
+func (f *PropertyFilter) update(ctx *Context, undo *roundUndo) (resynced bool, sent map[types.ManagedObjectReference]struct{}) {
 	ctx.WithLock(f, func() {
 		if f.sync {
 			f.sync = false
-			sent := f.refs
+			sent = f.refs
 			f.refs = make(map[types.ManagedObjectReference]struct{})
 			undo.add(func() {
 				f.refs = sent
@@ -87,7 +107,7 @@ func (f *PropertyFilter) update(ctx *Context, undo *roundUndo) bool {
 			resynced = true
 		}
 	})
-	return resynced
+	return resynced, sent
 }
 
 // mayGain reports whether updates can have added objects to the filter.

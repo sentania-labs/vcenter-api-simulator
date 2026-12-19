@@ -119,12 +119,59 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 			old = saved
 		}
 	}
+	if !freshRegistry && !inPlaceOff && c.inPlaceOK {
+		if e, ok := inPlaceEdit(old.sc, next); ok {
+			return c.applyInPlace(old, next, e)
+		}
+	}
+	return c.rebuild(old, next, freshRegistry)
+}
+
+// rebuild builds next as a new vCenter beside the running one, old, and
+// swaps them; see applyScenario. c.mu is held, and VM resizes are held back.
+func (c *Controller) rebuild(old *running, next *scenario.Scenario, freshRegistry bool) (rebuilt bool, err error) {
+	return c.rebuildFrom(old, next, freshRegistry, nil)
+}
+
+// origin is what a rebuild carries over from the vCenter it replaces, read
+// from it before anything changed it.
+type origin struct {
+	// counter is the highest reference the vCenter had handed out
+	counter int64
+	// live is what Activity had done to it; high, the highest VM number
+	// each cluster had used; vms, how many VMs it had
+	live sim.Live
+	high map[string]int
+	vms  int
+}
+
+// originOf reads r's origin.
+func originOf(r *running) *origin {
+	o := &origin{counter: r.sim.Counter(), live: r.sim.Life().Snapshot(), high: map[string]int{}}
+	for _, cl := range r.topo.Clusters() {
+		o.high[cl.Key] = cl.VMHigh
+	}
+	_, _, o.vms, _ = r.topo.Counts()
+	return o
+}
+
+// rebuildFrom is rebuild, carrying over from was, or from the running
+// vCenter when was is nil: an edit made in place that failed part way
+// rebuilds from what the vCenter was before it began.
+func (c *Controller) rebuildFrom(old *running, next *scenario.Scenario, freshRegistry bool, was *origin) (rebuilt bool, err error) {
 	fresh := freshRegistry || next.Seed != old.sc.Seed
+	counter := old.sim.Counter()
+	if was != nil {
+		counter = was.counter
+	}
 	var newReg *registry.Registry
 	if fresh {
 		newReg = registry.InMemory(next.Seed)
 	} else {
 		newReg = c.reg.Clone()
+		// what is new takes references above every one the running vCenter
+		// handed out, as it does when it is added in place
+		newReg.RaiseMorefHigh(counter)
 	}
 
 	what := c.applying
@@ -170,7 +217,10 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 	}
 	dropUnusedVMSizes(nr)
 	c.reg = newReg
-	c.carryLife(cur, nr, fresh)
+	if was == nil && !fresh {
+		was = originOf(cur)
+	}
+	c.carryLife(was, nr, fresh)
 	c.cur.Store(nr)
 	c.syncConditions(nr)
 	c.armExpiry()
@@ -225,6 +275,9 @@ func (c *Controller) save() {
 // why it failed and what to do.
 func whyFailed(err error) (why, fix string) {
 	msg := err.Error()
+	if errors.Is(err, errNotRestored) {
+		return upper1(strings.TrimSuffix(msg, ".")) + ".", "Restart the simulator. It starts from what was saved, which is the environment as it was before this change."
+	}
 	switch {
 	case strings.Contains(msg, "FileFault") || strings.Contains(msg, "no space") || strings.Contains(msg, "quota"):
 		return "The machine that runs the simulator is out of disk space.", "Nothing was changed. Free some space there, then try again."
@@ -252,6 +305,10 @@ func (c *Controller) addHistory(text string) {
 func (c *Controller) SetPaused(p bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !p && c.broken {
+		// what it would serve is part changed; a restart builds what was saved
+		return
+	}
 	if c.paused.Swap(p) == p {
 		return
 	}
@@ -315,3 +372,7 @@ func scrub(kind string, params json.RawMessage) json.RawMessage {
 	}
 	return b
 }
+
+// inPlaceOff makes every change rebuild the vCenter, as before there was an
+// in-place path; for tests that compare the two.
+var inPlaceOff bool

@@ -485,10 +485,10 @@ resumes unless the scenario file changed since, in which case the file wins.
 
 | Console action | Scenario effect | Identities |
 |---|---|---|
-| Add a cluster | `datacenters[].clusters` + N, and an entry under `clusters:` with its hosts, VMs per host and vSAN type | existing unchanged |
-| Add hosts, Change host hardware | the cluster's entry under `clusters:` | kept; new hosts and VMs get new serials |
-| Remove hosts | `removedHosts` on the cluster's entry: the host numbers left out | the other hosts keep their names and serials; a removed number is not reused |
-| Remove a cluster | the key under `removed:` | the cluster's serials remain reserved |
+| Add a cluster | `datacenters[].clusters` + N, and an entry under `clusters:` with its hosts, VMs per host and vSAN type | existing unchanged; made in place, tools stay signed in |
+| Add hosts, Change host hardware | the cluster's entry under `clusters:` | kept; new hosts and VMs get new serials. Adding hosts is made in place; changing hardware rebuilds |
+| Remove hosts | `removedHosts` on the cluster's entry: the host numbers left out | the other hosts keep their names and serials; a removed number is not reused; made in place |
+| Remove a cluster | the key under `removed:` | the cluster's serials remain reserved; made in place |
 | Activity adds a VM, or removes one | `addedVMs` and `removedVMs` on the cluster's entry: the VM numbers added beyond the ones its hosts generate, and the numbers left out. `vmHigh` is the highest VM number the cluster has used, written when hosts are removed after Activity was started so that those hosts' VM numbers are not given to new VMs. The lists only grow: a number stays reserved. A VM number is at most 1,000,000,000; a cluster that has used that one gets no further VM. | every other VM keeps its name and serials; a number is never used twice, and a rebuild makes an added VM again with the same identities. The vCenter is not rebuilt. |
 | A tool resizes a VM (a rightsizing action) | `vmSizes` on the cluster's entry: the VM's vCPUs and memory, by VM number, while they differ from what its role builds it with | none; the vCenter is not rebuilt |
 | Replace everything with a new environment | replaces `datacenters`, `defaults`, `vary`, `clusters`, `removed` and `seed` | a new registry: every identity is replaced (the same layout name and sizes build the same identities again) |
@@ -496,7 +496,7 @@ resumes unless the scenario file changed since, in which case the file wins.
 | DNS domain (Clusters) | `domain` | none; hosts and VMs are renamed, not replaced. The simulator is rebuilt, so tools sign in again |
 | Versions | `vcenterVersion`, `esxVersion`, a cluster's `esxVersion`, `hostVersions`, `forceNewerHosts` | none |
 | Slowness and faults | `conditions:` | none; the running vCenter is not rebuilt |
-| Activity's dials, and where it has put things (which host each VM is on, which VMs are off, which hosts are down or in maintenance mode, how full the datastores are, snapshots and patching or backup progress) | not in the scenario: `<data>/life.json` | none; the running vCenter is not rebuilt |
+| Activity's dials, and where it has put things (which host each VM is on, which VMs are off or on, including those a tool turned off or on, which hosts are down or in maintenance mode, how full the datastores are, snapshots and patching or backup progress) | not in the scenario: `<data>/life.json` | none; the running vCenter is not rebuilt |
 | How licensing looks to tools (Security) | `licensing:` | none; the running vCenter is not rebuilt |
 
 `conditions:` is the console's one list of what is switched on. Each entry

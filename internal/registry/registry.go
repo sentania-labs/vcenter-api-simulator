@@ -79,6 +79,16 @@ func (r *Registry) SetMorefRange(serial int, v MorefRange) {
 	r.dirty = true
 }
 
+// RaiseMorefHigh moves the high-water mark up to n, never down: the next
+// entity reserved takes references above every one the running vCenter has
+// handed out, which a rebuild and an edit in place then give it alike.
+func (r *Registry) RaiseMorefHigh(n int64) {
+	if n > r.doc.MorefHigh {
+		r.doc.MorefHigh = n
+		r.dirty = true
+	}
+}
+
 // Namespace derives the identity namespace of a seed.
 func Namespace(seed string) uuid.UUID {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("vcenter-api-simulator:"+seed))

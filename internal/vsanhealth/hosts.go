@@ -49,7 +49,7 @@ func (s *ClusterConfigSystem) VsanClusterGetRuntimeStats(ctx *simulator.Context,
 		return &runtimeBody{Fault_: simulator.Fault("cluster not found", &vim.ManagedObjectNotFound{Obj: req.Cluster})}
 	}
 	for _, h := range cl.Hosts {
-		res.Returnval = append(res.Returnval, runtimeHost{Host: s.env.hostRefs[h], Stats: runtimeStats{VsanHostRuntimeStats: vsan.VsanHostRuntimeStats{ResyncIopsInfo: &vsan.ResyncIopsInfo{}, ConfigGeneration: &vsan.VsanConfigGeneration{VcUuid: s.env.Topo.InstanceUUID, GenNum: 1, GenTime: s.env.Now().UnixMilli()}, SupportedClusterSize: 64, ComponentLimitPerCluster: 1000, MaxWitnessClusters: 48}}})
+		res.Returnval = append(res.Returnval, runtimeHost{Host: s.env.hostRef(h), Stats: runtimeStats{VsanHostRuntimeStats: vsan.VsanHostRuntimeStats{ResyncIopsInfo: &vsan.ResyncIopsInfo{}, ConfigGeneration: &vsan.VsanConfigGeneration{VcUuid: s.env.Topo.InstanceUUID, GenNum: 1, GenTime: s.env.Now().UnixMilli()}, SupportedClusterSize: 64, ComponentLimitPerCluster: 1000, MaxWitnessClusters: 48}}})
 	}
 	return &runtimeBody{Res: res}
 }

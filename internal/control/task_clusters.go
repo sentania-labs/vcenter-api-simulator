@@ -244,7 +244,7 @@ func planAddCluster(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error)
 	}
 	p.text = fmt.Sprintf("Add %s with %s%s", doneWhat, plural(h, "host"), each)
 	p.apply = func() (*Outcome, error) {
-		if _, err := c.applyScenario(next, false); err != nil {
+		if _, err := c.applyEdit(next); err != nil {
 			return nil, err
 		}
 		done := fmt.Sprintf("%s added to %s with %s and %s%s.", doneWhat, dcName, plural(h, "host"), plural(h*v, "VM"), each)
@@ -517,7 +517,7 @@ func planAddHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 		say("%s", called), keepNote, loadLine(Project(c.cat, old.topo), after), memoryLine(after, memoryLimit())}
 	p.text = fmt.Sprintf("Add %s to %s", plural(n, "host"), clusterLabel(old.sc, cl.Key))
 	p.apply = func() (*Outcome, error) {
-		if _, err := c.applyScenario(next, false); err != nil {
+		if _, err := c.applyEdit(next); err != nil {
 			return nil, err
 		}
 		done := fmt.Sprintf("%s now has %s.", clusterLabel(old.sc, cl.Key), plural(cur+n, "host"))
@@ -713,7 +713,7 @@ func planRemoveHosts(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error
 	}
 	p.text = fmt.Sprintf("Remove %s from %s", plural(len(pick), "host"), clusterLabel(old.sc, cl.Key))
 	p.apply = func() (*Outcome, error) {
-		if _, err := c.applyScenario(next, false); err != nil {
+		if _, err := c.applyEdit(next); err != nil {
 			return nil, err
 		}
 		done := fmt.Sprintf("%s removed. %s now has %s.", listAnd(pick), clusterLabel(old.sc, cl.Key), plural(left, "host"))
@@ -880,7 +880,7 @@ func (c *Controller) RemoveCluster(key string) (string, error) {
 	}
 	text := "Remove " + clusterLabel(old.sc, key)
 	c.applying = text
-	_, err := c.applyScenario(next, false)
+	_, err := c.applyEdit(next)
 	c.applying = ""
 	if err != nil {
 		c.fail(text, err, "", nil, "/cluster/"+key)

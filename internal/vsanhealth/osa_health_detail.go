@@ -60,7 +60,7 @@ func (s *ClusterHealthSystem) osaHealthDetail(ctx *simulator.Context, sum *vsan.
 	for _, h := range cl.Hosts {
 		partition.Hosts = append(partition.Hosts, h.Name)
 		sum.EncryptionHealth.HostResults = append(sum.EncryptionHealth.HostResults, vsan.VsanEncryptionHealthSummary{Hostname: h.Name, EncryptionInfo: &vsan.VsanHostEncryptionInfo{Enabled: vim.NewBool(false)}, OverallKmsHealth: "green"})
-		ref := s.env.hostRefs[h]
+		ref := s.env.hostRef(h)
 		netHost := vsan.VsanNetworkHealthResult{Host: &ref, Hostname: h.Name, VsanVmknicPresent: vim.NewBool(true), IssueFound: vim.NewBool(false), InUnicast: vim.NewBool(true), IpSubnets: []string{h.VsanIP + "/24"}}
 		for _, peer := range cl.Hosts {
 			if peer == h {

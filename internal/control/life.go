@@ -130,16 +130,17 @@ func (c *Controller) wireLife(r *running, live sim.Live) {
 	c.life.Load(w)
 }
 
-// carryLife moves activity from the vCenter being replaced to the new one.
-// A new environment ("Replace everything") starts with nothing done to it:
-// the settings are kept and the limits follow the new number of VMs.
-func (c *Controller) carryLife(old, next *running, fresh bool) {
+// carryLife moves activity from the vCenter being replaced, as was says
+// it was, to the new one. A new environment ("Replace everything") starts
+// with nothing done to it: the settings are kept and the limits follow the
+// new number of VMs.
+func (c *Controller) carryLife(was *origin, next *running, fresh bool) {
 	if c.life == nil {
 		return
 	}
 	var live sim.Live
 	if !fresh {
-		live = old.sim.Life().Snapshot()
+		live = was.live
 	} else {
 		_, _, vms, _ := next.topo.Counts()
 		c.life.Settings.MinVMs, c.life.Settings.MaxVMs = life.Bounds(vms)
@@ -148,12 +149,8 @@ func (c *Controller) carryLife(old, next *running, fresh bool) {
 	// a VM number a cluster has used stays used, even when the hosts that
 	// gave it are gone, so Activity never adds a VM under an old number
 	if !fresh && c.lifeSetUp {
-		was := map[string]int{}
-		for _, cl := range old.topo.Clusters() {
-			was[cl.Key] = cl.VMHigh
-		}
 		for _, cl := range next.topo.Clusters() {
-			if h := was[cl.Key]; h > cl.VMHigh {
+			if h := was.high[cl.Key]; h > cl.VMHigh {
 				cl.VMHigh = h
 				override(next.sc, cl.Key).VMHigh = h
 			}
@@ -161,10 +158,9 @@ func (c *Controller) carryLife(old, next *running, fresh bool) {
 	}
 	// the owner's own change to clusters or hosts moves the limits by as many VMs as came or went
 	if !fresh {
-		_, _, before, _ := old.topo.Counts()
 		_, _, after, _ := next.topo.Counts()
-		c.life.Settings.MinVMs = max(0, c.life.Settings.MinVMs+after-before)
-		c.life.Settings.MaxVMs = max(c.life.Settings.MinVMs, c.life.Settings.MaxVMs+after-before)
+		c.life.Settings.MinVMs = max(0, c.life.Settings.MinVMs+after-was.vms)
+		c.life.Settings.MaxVMs = max(c.life.Settings.MinVMs, c.life.Settings.MaxVMs+after-was.vms)
 	}
 	c.wireLife(next, live)
 	c.lifeDirty = true
