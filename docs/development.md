@@ -58,6 +58,7 @@ screen, Home and request capture are all counted from it.
 | Chart: `helm lint --strict` with each `charts/vcenter-api-simulator/ci/*-values.yaml`, [`test.sh`](../charts/vcenter-api-simulator/test.sh) (default ingress paths, image tag, install notes), `helm template`, `kubeconform` | `.github/workflows/package.yml` | CI `chart` job |
 | Image: build, label, non-root check, `docker compose` boot, then PowerCLI ([`smoke.ps1`](../tools/smoke/smoke.ps1)): `Connect-VIServer`, `Get-VMHost`, `Get-VM`, wrong password refused | PowerCLI on `pwsh` | CI `image` job |
 | Chart install in a disposable kind cluster: default values, the smoke through the Service, the certificate unchanged across a pod restart, an upgrade to `tls.existingSecret` | [`tools/smoke/helm-kind.sh`](../tools/smoke/helm-kind.sh) | By hand (needs `kind`, `helm`, `kubectl`, `openssl`, Docker, `pwsh`) |
+| Build time and live heap at 1,200 hosts and at 5,000 VMs | `VCSIM_BUILD_COST=1 go test ./internal/sim -run TestBuildCost -v` | By hand |
 | A week of Activity at the large size | `VCSIM_LARGE=7 go test ./internal/control -run TestActivityADayAtTheLargeSize -v` | By hand. Builds 5,009 VMs. [Numbers](sizing.md#measurements) |
 | A property collector subscription across the large size, two simulated hours of Activity | `VCSIM_LARGE_UPDATES=1 go test ./internal/control -run TestActivityLargePropertyStream -v` | By hand. Builds 5,009 VMs |
 | The reference pack's collector and `mp-test` against every cluster of a scenario | `tools/mp-harness/harness.py`, `tools/mp-harness/mp_test_run.py` | Manual `mp-acceptance` workflow |
@@ -231,7 +232,7 @@ Go dependencies are checked into `vendor/` using `go mod vendor`, pinned by
 build use this tree. Do not build with `-mod=mod` or `-mod=readonly`: those modes
 bypass the local fix.
 
-There are five functional local dependency changes in govmomi v0.56.2, and a
+There are seven functional local dependency changes in govmomi v0.56.2, and a
 list of later collector fixes after them. The
 second is in `simulator/virtual_machine.go`: a `StorageOverridden` field on
 `VirtualMachine` that makes `updateStorage` and `RefreshStorageInfo` return
@@ -417,5 +418,39 @@ reapply each if upstream still needs it and run the tests it names:
   when a page is stored, now drops them. Test:
   `TestAbandonedRetrievalIsReleased`.
 
+The sixth functional change is in `simulator/copy.go`, a new file, with its
+callers in `simulator/host_system.go` (`NewHostSystem`) and
+`simulator/virtual_machine.go` (`addDefaultDevices`). A new host copied its
+config template, and a new VM the default device list, with `deepCopy`: an XML
+encode and decode, about 4.5 ms for a host's config (8.5 ms where issue 116
+measured it) and half the time of a host-heavy build. `copyDirect` makes the
+same copy in memory by reflection, in about 0.1 ms. It is a deep copy: every
+pointer, slice, map and interface value in the result is new, and only strings
+and `time.Time` values, which nothing can change in place, are taken as they
+are. It gives what the XML round trip gave for these templates, value for
+value, including a nil slice where the source had an empty one. In
+`NewHostSystem` the advanced options are now copied into a slice of their own
+and appended. The decoder used to append only the first option of the
+reference list, which has one. The other `deepCopy` callers (a snapshot's
+config, `CloneVM`, `Checkpoint`, the in-process round trip, the collector's
+result) copy values a client or the model produced, not a template, and still
+go through XML. On an upgrade, reapply it and run `TestBuildMatchesGolden`,
+`TestBuiltObjectsShareNoMemory` and `TestChangingOneObjectChangesNoOther`.
+
+The seventh is in `simulator/task_manager.go`: `TaskManager.ForgetHistory`
+empties the task history, which vcsim does not expose. The builder removes the
+Task objects of its own creation calls when the build ends, and calls it so
+that the history lists no entry whose `TaskInfo.task` cannot be read. On an
+upgrade, reapply it and run `TestTaskHistoryNamesOnlyReadableTasks` and
+`TestToolTaskAfterBuild`.
+
+`TestBuildMatchesGolden` compares every property of every object of three
+example scenarios, read as a client reads them, with digests recorded at
+v0.7.2 (`internal/sim/testdata/build-golden`). A change that alters what a
+build serves fails it. When the change is meant, regenerate the files with
+`go test ./internal/sim -run TestBuildMatchesGolden -update-build-golden` and
+say in the pull request which objects changed. `VCSIM_BUILD_DUMP=<dir>` makes
+the test write every property as text, to diff two builds.
+
 View re-entry (a ListView filter still collects its whole view when the view
-changes) and XML copy reduction remain separate follow-ups.
+changes) remains a separate follow-up.

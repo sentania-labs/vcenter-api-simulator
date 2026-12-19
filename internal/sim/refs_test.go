@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"context"
+	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/types"
 )
@@ -129,6 +130,15 @@ func TestInventoryReferencesPointAtRealObjects(t *testing.T) {
 		}
 	}
 	objs = append(objs, e.client.ServiceContent.RootFolder)
+	// the build keeps none of its own tasks: a tool's call makes one to check
+	off, err := object.NewVirtualMachine(e.client, e.cl().VMs[0]).PowerOff(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := off.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	inventory := len(objs)
 	tasks, err := methods.RetrievePropertiesEx(ctx, e.client, &types.RetrievePropertiesEx{This: pc, SpecSet: []types.PropertyFilterSpec{{
 		PropSet:   []types.PropertySpec{{Type: "TaskManager", PathSet: []string{"recentTask"}}},
 		ObjectSet: []types.ObjectSpec{{Obj: *e.client.ServiceContent.TaskManager}},
@@ -143,7 +153,10 @@ func TestInventoryReferencesPointAtRealObjects(t *testing.T) {
 			}
 		}
 	}
-	if len(objs) < 30 {
+	if len(objs) == inventory {
+		t.Fatal("the task manager remembers no task to check")
+	}
+	if len(objs) < 29 {
 		t.Fatalf("only %d objects to check", len(objs))
 	}
 	offenders := map[string]int{}

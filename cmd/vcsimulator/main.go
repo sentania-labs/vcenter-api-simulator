@@ -113,6 +113,7 @@ func run() error {
 	publicURL := flag.String("public-url", "", "the address tools should use, shown in the console (env VCSIM_PUBLIC_URL; default https://<name>:<port>)")
 	lookupTrust := flag.String("lookup-trust-cert", "", "PEM file with the certificate tools see at the simulator's address when a proxy in front of it ends TLS; the lookup service names it as the certificate to trust instead of the simulator's own (env VCSIM_LOOKUP_TRUST_CERT)")
 	reportURL := flag.String("report-url", "", "where the console sends people to report a request the simulator cannot answer (env VCSIM_REPORT_URL; default the project's new-issue page)")
+	goMemory := flag.String("go-memory-limit", "", "soft memory limit for the Go runtime: auto (85% of the container's memory limit, if there is one and GOMEMLIMIT is not set), off, or a size such as 1536MiB (env VCSIM_GO_MEMORY_LIMIT; default auto)")
 	flag.Parse()
 	adminSet := false
 	flag.Visit(func(f *flag.Flag) {
@@ -144,6 +145,9 @@ func run() error {
 	if *lookupTrust == "" {
 		*lookupTrust = os.Getenv("VCSIM_LOOKUP_TRUST_CERT")
 	}
+	if *goMemory == "" {
+		*goMemory = os.Getenv("VCSIM_GO_MEMORY_LIMIT")
+	}
 	if *role != "" && *role != "administrator" && *role != "read-only" {
 		return errors.New("-role must be administrator or read-only")
 	}
@@ -165,6 +169,12 @@ func run() error {
 	if *showVersion {
 		fmt.Printf("vcsimulator %s (%s)\n", version, commit)
 		return nil
+	}
+	// before anything is built: a build is when the heap grows fastest
+	if note, err := applyGoMemoryLimit(*goMemory, control.ContainerMemoryLimit()); err != nil {
+		return err
+	} else if note != "" && !*describe {
+		fmt.Println("vcsimulator: " + note)
 	}
 	if len(listen) == 0 {
 		listen = multi{"0.0.0.0:8443"}

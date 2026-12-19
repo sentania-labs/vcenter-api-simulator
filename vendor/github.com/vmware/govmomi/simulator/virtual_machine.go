@@ -192,7 +192,7 @@ func (o VirtualMachine) addDefaultDevices(
 	// the PCI controller's Device list, is visible on every other VM and
 	// races with concurrent readers of those VMs.
 	defaults := types.ArrayOfVirtualDevice{}
-	deepCopy(types.ArrayOfVirtualDevice{VirtualDevice: esx.VirtualDevice}, &defaults)
+	copyDirect(types.ArrayOfVirtualDevice{VirtualDevice: esx.VirtualDevice}, &defaults)
 	defaultDevices := object.VirtualDeviceList(defaults.VirtualDevice)
 
 	for i := range src.DeviceChange {

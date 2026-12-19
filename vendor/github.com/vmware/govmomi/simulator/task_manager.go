@@ -46,6 +46,19 @@ func (m *TaskManager) init(r *Registry) {
 	r.AddHandler(m)
 }
 
+// ForgetHistory empties the task history: a collector made afterwards lists
+// only the tasks put after this call. It is for a caller that has removed
+// every Task object from the registry before anyone signed in, so that the
+// history names no task that cannot be read. Collectors that already exist
+// keep their pages.
+func (m *TaskManager) ForgetHistory() {
+	m.Lock()
+	defer m.Unlock()
+	m.history.Lock()
+	defer m.history.Unlock()
+	m.history.page.Init()
+}
+
 func recentTask(recent []types.ManagedObjectReference, ref types.ManagedObjectReference) []types.PropertyChange {
 	// TODO: tasks completed > 10m ago should be removed
 	recent = append(recent, ref)
