@@ -412,6 +412,26 @@ reapply each if upstream still needs it and run the tests it names:
   its own `Get`). The read used the live collector and its filter slice while
   filters were created and destroyed. Test, with `-race`:
   `TestFilterPropertyReadDuringChurn`.
+- **Waits read an edit made in place whole, and hear of it**
+  (`simulator/registry.go`, `simulator/property_collector.go`,
+  `simulator/property_filter.go`). Three parts. `Registry.RoundGate`, when
+  set, is a lock each round of a wait holds while it collects
+  (`holdRoundGate` in `firstRound` and `waitRound`, after `round`);
+  `internal/sim` sets it to its request gate, so a round never reads what an
+  edit made in place has half made, and the wait goes on meanwhile.
+  `Registry.Notify` tells listeners of changes already made without applying
+  them: `Update` applies each change first, which replaces every pointer it
+  assigns with a copy and breaks what points into the object.
+  And a filter's resync (when a root with a selection set changes, such as a
+  datacenter whose datastore list grows) entered every object again but
+  forgot the ones it no longer reached, so a removed object never left:
+  `PropertyFilter.update` now returns what the filter had sent, and
+  `waitRound` sends a leave for each object of it the resync no longer
+  reaches. A reference can also leave and come back within one round (a
+  host removed and one added in its place gets its VMs' references again):
+  `waitRound` sends a round's leaves before its enters, and drops the
+  changes queued for an object before it last left. Tests: `TestInPlaceEditsReachWaitingTools` (in `internal/control`),
+  `TestListViewMixedFilter`.
 - **Unused tokens expire on an idle collector**
   (`simulator/property_collector.go`, `sweepLater`). Expired pages were only
   dropped by the collector's next retrieval call. A timer per collector, set

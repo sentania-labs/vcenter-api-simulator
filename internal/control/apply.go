@@ -119,12 +119,26 @@ func (c *Controller) applyScenario(next *scenario.Scenario, freshRegistry bool) 
 			old = saved
 		}
 	}
+	if !freshRegistry && !inPlaceOff && c.inPlaceOK {
+		if e, ok := inPlaceEdit(old.sc, next); ok {
+			return c.applyInPlace(old, next, e)
+		}
+	}
+	return c.rebuild(old, next, freshRegistry)
+}
+
+// rebuild builds next as a new vCenter beside the running one, old, and
+// swaps them; see applyScenario. c.mu is held, and VM resizes are held back.
+func (c *Controller) rebuild(old *running, next *scenario.Scenario, freshRegistry bool) (rebuilt bool, err error) {
 	fresh := freshRegistry || next.Seed != old.sc.Seed
 	var newReg *registry.Registry
 	if fresh {
 		newReg = registry.InMemory(next.Seed)
 	} else {
 		newReg = c.reg.Clone()
+		// what is new takes references above every one the running vCenter
+		// handed out, as it does when it is added in place
+		newReg.RaiseMorefHigh(old.sim.Counter())
 	}
 
 	what := c.applying
@@ -315,3 +329,7 @@ func scrub(kind string, params json.RawMessage) json.RawMessage {
 	}
 	return b
 }
+
+// inPlaceOff makes every change rebuild the vCenter, as before there was an
+// in-place path; for tests that compare the two.
+var inPlaceOff bool

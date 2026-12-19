@@ -26,6 +26,10 @@ type Env struct {
 	// Knobs are the scenario's fault and latency settings; nil means none.
 	Knobs *Knobs
 
+	// vsan is the /vsanHealth registry once Install made it: hosts that
+	// come and go after it get and lose their extended vSAN system there.
+	vsan *simulator.Registry
+
 	clusters map[vim25types.ManagedObjectReference]*topology.Cluster
 	hosts    map[vim25types.ManagedObjectReference]hostEntry
 	hostRefs map[*topology.Host]vim25types.ManagedObjectReference
@@ -57,6 +61,41 @@ func (e *Env) RegisterCluster(ref vim25types.ManagedObjectReference, c *topology
 func (e *Env) RegisterHost(ref vim25types.ManagedObjectReference, c *topology.Cluster, h *topology.Host) {
 	e.hosts[ref] = hostEntry{host: h, cluster: c}
 	e.hostRefs[h] = ref
+	if e.vsan != nil {
+		e.vsan.Put(&HostSystemEx{ManagedObjectReference: systemExRef(ref), env: e, cluster: c})
+	}
+}
+
+// systemExRef is the extended vSAN system of a host.
+func systemExRef(host vim25types.ManagedObjectReference) vim25types.ManagedObjectReference {
+	return vim25types.ManagedObjectReference{Type: "VsanSystemEx", Value: "vsanSystemEx-" + strings.TrimPrefix(host.Value, "host-")}
+}
+
+// References lists the objects /vsanHealth serves.
+func (e *Env) References() []vim25types.ManagedObjectReference {
+	if e.vsan == nil {
+		return nil
+	}
+	var out []vim25types.ManagedObjectReference
+	for _, o := range e.vsan.AllReference("") {
+		out = append(out, o.Reference())
+	}
+	return out
+}
+
+// Unregister forgets a cluster and its hosts, removed from the running
+// vCenter.
+func (e *Env) Unregister(ref vim25types.ManagedObjectReference, hosts []vim25types.ManagedObjectReference) {
+	delete(e.clusters, ref)
+	for _, h := range hosts {
+		if entry, ok := e.hosts[h]; ok {
+			delete(e.hostRefs, entry.host)
+			delete(e.hosts, h)
+			if e.vsan != nil {
+				e.vsan.Remove(&simulator.Context{}, systemExRef(h))
+			}
+		}
+	}
 }
 
 // clusterByValue resolves a cluster MoRef value.
@@ -105,9 +144,9 @@ func Install(s *simulator.Service, env *Env) {
 	r.Put(&IscsiSystem{ManagedObjectReference: IscsiSystemRef, env: env})
 	r.Put(&CapabilitySystem{ManagedObjectReference: CapabilitySystemRef, env: env})
 	for ref, entry := range env.hosts {
-		systemRef := vim25types.ManagedObjectReference{Type: "VsanSystemEx", Value: "vsanSystemEx-" + strings.TrimPrefix(ref.Value, "host-")}
-		r.Put(&HostSystemEx{ManagedObjectReference: systemRef, env: env, cluster: entry.cluster})
+		r.Put(&HostSystemEx{ManagedObjectReference: systemExRef(ref), env: env, cluster: entry.cluster})
 	}
+	env.vsan = r
 	s.RegisterSDK(r)
 }
 

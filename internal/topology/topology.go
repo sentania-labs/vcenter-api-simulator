@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -873,4 +874,76 @@ func vmDatastore(vmKey string, datastores []string) string {
 func hashHex(parent, kind string, i, n int) string {
 	sum := sha256.Sum256([]byte(parent + "|" + kind + ":" + fmt.Sprint(i)))
 	return hex.EncodeToString(sum[:])[:n]
+}
+
+// SameHost reports whether two generations of a host are the same host
+// with the same identities and hardware: everything but its place in the
+// cluster's host list (Index), which the hosts beside it decide.
+func SameHost(a, b *Host) bool {
+	x, y := *a, *b
+	x.Index, y.Index = 0, 0
+	x.Cluster, y.Cluster = nil, nil
+	x.Devices, y.Devices = nil, nil
+	if len(a.Devices) != len(b.Devices) {
+		return false
+	}
+	for i := range a.Devices {
+		if *a.Devices[i] != *b.Devices[i] {
+			return false
+		}
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+// SameVM reports whether two generations of a VM are the same VM with the
+// same identities and role: everything but the host it is placed on and
+// the capacity of its disks, which the number of hosts decides, and its
+// configured size, which a tool changes on the running VM before the
+// scenario keeps it (the caller compares that with the running VM).
+func SameVM(a, b *VM) bool {
+	x, y := *a, *b
+	x.Host, y.Host = 0, 0
+	x.CPUs, y.CPUs = 0, 0
+	x.MemoryMB, y.MemoryMB = 0, 0
+	x.Cluster, y.Cluster = nil, nil
+	x.snapshot, y.snapshot = nil, nil
+	x.Disks, y.Disks = nil, nil
+	if len(a.Disks) != len(b.Disks) || a.SnapshotBytes() != b.SnapshotBytes() {
+		return false
+	}
+	for i := range a.Disks {
+		if a.Disks[i].Path != b.Disks[i].Path || a.Disks[i].Device != b.Disks[i].Device {
+			return false
+		}
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+// SameCluster reports whether two generations of a cluster are the same
+// cluster with the same identities and settings, whatever hosts and VMs
+// each has: what an edit of its hosts leaves as it was.
+func SameCluster(a, b *Cluster) bool {
+	x, y := *a, *b
+	x.Hosts, y.Hosts = nil, nil
+	x.VMs, y.VMs = nil, nil
+	x.Datacenter, y.Datacenter = nil, nil
+	x.DiskKB, y.DiskKB = 0, 0
+	x.Spec.Hosts, y.Spec.Hosts = 0, 0
+	x.VMHigh, y.VMHigh = 0, 0
+	x.VMRoles, y.VMRoles = nil, nil
+	x.VMSizes, y.VMSizes = nil, nil
+	x.hasPinnedVM, y.hasPinnedVM = false, false
+	x.live, y.live = nil, nil
+	x.usedDelta, y.usedDelta = nil, nil
+	x.perfOff, y.perfOff = nil, nil
+	return reflect.DeepEqual(x, y)
+}
+
+// Carry moves onto next, a new generation of the cluster, what the running
+// one holds that the scenario does not say: the console's switch of the
+// performance service and what Activity filled the datastore with.
+func (c *Cluster) Carry(next *Cluster) {
+	if c.perfOff != nil && next.perfOff != nil {
+		next.perfOff.Store(c.perfOff.Load())
+	}
 }

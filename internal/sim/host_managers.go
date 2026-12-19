@@ -18,7 +18,9 @@ func installHostManagers(ctx *simulator.Context, host *simulator.HostSystem) err
 	for i := 0; i < managers.NumField(); i++ {
 		field := managers.Field(i)
 		ref, ok := field.Interface().(*types.ManagedObjectReference)
-		if !ok || ref == nil || ctx.Map.Get(*ref) != nil {
+		// the legacy image manager New registers after the build is no
+		// manager vcsim owns: a host added later gets its own, as a built one
+		if !ok || ref == nil || (ctx.Map.Get(*ref) != nil && *ref != legacyImageManager) {
 			continue
 		}
 		own := types.ManagedObjectReference{Type: ref.Type, Value: host.Self.Value + "-" + managers.Type().Field(i).Name}
@@ -72,8 +74,10 @@ func (m *hostAccessManager) QueryLockdownExceptions(_ *simulator.Context, _ *typ
 
 // Install the retained ESXi template reference after every host has received
 // its own manager, so the alias does not short-circuit per-host installation.
+var legacyImageManager = types.ManagedObjectReference{Type: "HostImageConfigManager", Value: "ha-image-config-manager"}
+
 func installLegacyImageManager(ctx *simulator.Context) {
 	m := &hostImageManager{}
-	m.Self = types.ManagedObjectReference{Type: "HostImageConfigManager", Value: "ha-image-config-manager"}
+	m.Self = legacyImageManager
 	ctx.Map.Put(m)
 }

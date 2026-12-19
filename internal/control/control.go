@@ -168,11 +168,15 @@ type Controller struct {
 	changing *changeRun
 	// applying is the words of the change being carried out, for changing.
 	applying string
-	sched    []*Scheduled
-	failure  *Failure
-	unsaved  string // why the state file could not be written, while it cannot
-	ended    []EndedCondition
-	expiry   *time.Timer
+	// inPlaceOK is set by the changes that may be made in place (adding or
+	// removing clusters and hosts) while they apply: any other caller of
+	// applyScenario rebuilds, whatever its change turns out to be.
+	inPlaceOK bool
+	sched     []*Scheduled
+	failure   *Failure
+	unsaved   string // why the state file could not be written, while it cannot
+	ended     []EndedCondition
+	expiry    *time.Timer
 
 	signMu    sync.Mutex // guards the two below; taken after mu when both are held, never the other way round
 	signins   map[string]time.Time
@@ -370,8 +374,9 @@ func New(opts Options) (_ *Controller, retErr error) {
 
 func (c *Controller) statePath() string { return filepath.Join(c.opts.DataDir, "console.json") }
 
-// buildHook, when set (by tests), runs at the start of every build, without
-// c.mu held during a change. An error fails the build.
+// buildHook, when set (by tests), runs at the start of every build, and of
+// every change made in place, without c.mu held during a change. An error
+// fails the build or the change.
 var buildHook func() error
 
 // build generates a topology from sc against reg and starts a simulator.

@@ -84,6 +84,13 @@ type Registry struct {
 	// given, relative to the working directory when it is not absolute).
 	FileRoot string
 
+	// RoundGate, when set, is held by each round of a wait for updates,
+	// while the round collects (vcsimulator local change; upstream has no
+	// such lock). A change that makes many objects can hold it to keep
+	// rounds from reading them part made: waits go on, and see the change
+	// whole in their next round.
+	RoundGate sync.Locker
+
 	tagManager tagManager
 
 	// ContainerImages maps VM config attributes to OCI container images.
@@ -356,6 +363,27 @@ func (r *Registry) Update(ctx *Context, obj mo.Reference, changes []types.Proper
 	val := getManagedObject(obj).Addr().Interface().(mo.Reference)
 
 	mo.ApplyPropertyChange(val, changes)
+
+	r.applyHandlers(func(o RegisterObject) {
+		o.UpdateObject(ctx, val, changes)
+	})
+}
+
+// Notify tells the listeners of changes already made to obj, without
+// applying them (vcsimulator local change; upstream's Update applies them
+// first, and in doing so replaces each pointer it assigns with a copy).
+func (r *Registry) Notify(ctx *Context, obj mo.Reference, changes []types.PropertyChange) {
+	for i := range changes {
+		if changes[i].Op == "" {
+			changes[i].Op = types.PropertyChangeOpAssign
+		}
+		if changes[i].Val != nil {
+			rval := reflect.ValueOf(changes[i].Val)
+			changes[i].Val = wrapValue(rval, rval.Type())
+		}
+	}
+
+	val := getManagedObject(obj).Addr().Interface().(mo.Reference)
 
 	r.applyHandlers(func(o RegisterObject) {
 		o.UpdateObject(ctx, val, changes)

@@ -1142,6 +1142,16 @@ func beforeRound(wait context.Context, first bool) {
 	}
 }
 
+// holdRoundGate takes the registry's RoundGate, if it has one, and returns
+// what releases it. Local change: see Registry.RoundGate.
+func holdRoundGate(ctx *Context) func() {
+	if ctx.Map == nil || ctx.Map.RoundGate == nil {
+		return func() {}
+	}
+	ctx.Map.RoundGate.Lock()
+	return ctx.Map.RoundGate.Unlock
+}
+
 // waitEnded reports whether the wait's context, or the request it answers,
 // has ended. The request's end reaches the wait's context a moment later.
 func waitEnded(ctx *Context, wait context.Context) bool {
@@ -1251,6 +1261,7 @@ func (pc *PropertyCollector) firstRound(ctx *Context, wait context.Context, r *t
 	beforeRound(wait, true)
 	pc.round.Lock()
 	defer pc.round.Unlock()
+	defer holdRoundGate(ctx)()
 
 	// Local change: a wait that ended while it queued for the round (its
 	// client gone, its deadline passed, cancelled) takes nothing; the
@@ -1304,6 +1315,7 @@ func (pc *PropertyCollector) waitRound(ctx *Context, wait context.Context, body 
 	beforeRound(wait, false)
 	pc.round.Lock()
 	defer pc.round.Unlock()
+	defer holdRoundGate(ctx)()
 
 	// Local change: as in firstRound, a wait that ended while it queued
 	// takes no page and no updates.
@@ -1332,10 +1344,37 @@ func (pc *PropertyCollector) waitRound(ctx *Context, wait context.Context, body 
 	// updates kept for the next round, if a filter's fault discards the
 	// answer.
 	var undo roundUndo
+	// Local change: a reference can leave and come back in one round (an
+	// object removed and made again with the same reference). Its leave
+	// goes out before the enter that brings it back, and the changes queued
+	// before its last leave, which were the old object's, are dropped.
+	// Other leaves go out as before, after the object's changes.
+	lastLeave := map[types.ManagedObjectReference]int{}
+	for i, update := range updates {
+		if update.Kind == types.ObjectUpdateKindLeave && ctx.Map.Get(update.Obj) != nil {
+			lastLeave[update.Obj] = i
+		}
+	}
 	for _, filter := range filters {
 		f := filter.Self
-		resynced := filter.update(ctx, &undo)
+		resynced, sent := filter.update(ctx, &undo)
 		fu := types.PropertyFilterUpdate{Filter: f}
+
+		gone := types.PropertyFilterUpdate{Filter: f}
+		for _, update := range updates {
+			if _, back := lastLeave[update.Obj]; update.Kind != types.ObjectUpdateKindLeave || !back {
+				continue
+			}
+			if _, ok := filter.refs[update.Obj]; !ok {
+				continue
+			}
+			delete(filter.refs, update.Obj)
+			undo.add(func() { filter.refs[update.Obj] = struct{}{} })
+			gone.ObjectSet = append(gone.ObjectSet, update)
+		}
+		if len(gone.ObjectSet) != 0 {
+			set.FilterSet = append(set.FilterSet, gone)
+		}
 
 		// Local change: collect this filter once for the round, and
 		// only if the updates can have added objects to it, instead
@@ -1352,12 +1391,26 @@ func (pc *PropertyCollector) waitRound(ctx *Context, wait context.Context, body 
 			}
 		}
 
-		for _, update := range updates {
+		// Local change: a resync enters what the filter reaches now; what
+		// it had sent and no longer reaches leaves. Upstream forgot those
+		// objects, so a client kept them, removed or not.
+		if resynced {
+			for ref := range sent {
+				if _, ok := filter.refs[ref]; !ok {
+					fu.ObjectSet = append(fu.ObjectSet, types.ObjectUpdate{Obj: ref, Kind: types.ObjectUpdateKindLeave})
+				}
+			}
+		}
+
+		for i, update := range updates {
 			switch update.Kind {
 			case types.ObjectUpdateKindEnter: // Create
 				// entered above if the filter matches it
 			case types.ObjectUpdateKindModify: // Update
 				tracef("%s has %d changes", update.Obj, len(update.ChangeSet))
+				if last, ok := lastLeave[update.Obj]; ok && i < last {
+					continue
+				}
 				if _, ok := filter.refs[update.Obj]; ok {
 					// This object has already been applied by the filter,
 					// now check if the property spec applies for this update.
@@ -1367,6 +1420,9 @@ func (pc *PropertyCollector) waitRound(ctx *Context, wait context.Context, body 
 					}
 				}
 			case types.ObjectUpdateKindLeave: // Delete
+				if _, back := lastLeave[update.Obj]; back {
+					continue // sent above, before the enter
+				}
 				if _, ok := filter.refs[update.Obj]; !ok {
 					continue
 				}

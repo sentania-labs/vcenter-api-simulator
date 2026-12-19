@@ -50,6 +50,10 @@ import (
 //go:embed fixtures/vimService.wsdl
 var vimServiceWSDL string
 
+// evalLicenseProperties is how many properties vcsim's evaluation license
+// has before any vCenter is made.
+var evalLicenseProperties = len(simulator.EvalLicense.Properties)
+
 // Options configure a Simulator.
 type Options struct {
 	Topology *topology.Topology
@@ -134,6 +138,11 @@ type Simulator struct {
 	// life is the in-place operations of package life, made on first use.
 	lifeOnce sync.Once
 	life     *Life
+	// gate is held by an edit made in place, and for reading by every
+	// request but a wait for updates: while the edit runs no request takes
+	// a reference from vcsim's counter or reads what it changes. A request
+	// waits for the edit; it is not refused.
+	gate sync.RWMutex
 	// vmRefOffset and vmRefSpan are where a VM's own reference falls in the
 	// range of references its creation takes, and how long that range is:
 	// the same for every VM, and what lets a VM added while tools are
@@ -179,6 +188,10 @@ func New(opts Options) (*Simulator, error) {
 		cat.VsanServiceVersions = selectVsanVersions(cat.VsanServiceVersions, v.APIVersion)
 	}
 
+	// vcsim appends this vCenter's product to its evaluation license, a
+	// package variable, every time a vCenter is made: without this, each
+	// rebuild in a process would list the product once more
+	simulator.EvalLicense.Properties = simulator.EvalLicense.Properties[:evalLicenseProperties:evalLicenseProperties]
 	content := vpx.ServiceContent
 	content.About = aboutInfo(cat, topo)
 	m := &simulator.Model{ServiceContent: content, RootFolder: vpx.RootFolder}
@@ -218,6 +231,9 @@ func New(opts Options) (*Simulator, error) {
 	m.Service.Context.Map.Handler = denyMethod
 	m.Service.Context.Map.HandlerFaultString = faultString
 	m.Service.Context.Map.FileRoot = s.home
+	// a wait's rounds read the inventory as requests do, so an edit made in
+	// place (which holds the gate) is not read part made
+	m.Service.Context.Map.RoundGate = s.gate.RLocker()
 	creds := opts.Credentials
 	if opts.Username != "" {
 		// Fold the single user into a copy of the map (the caller's stays
@@ -281,6 +297,10 @@ func (s *Simulator) Close() {
 	if s.server != nil {
 		s.server.Close()
 	}
+	// an edit made in place finishes before the inventory goes; one that
+	// had not started sees the simulator closed and does nothing
+	s.gate.Lock()
+	defer s.gate.Unlock()
 	if s.model != nil {
 		s.model.Remove()
 	}
@@ -395,6 +415,13 @@ func (s *Simulator) runReserved(ctx *simulator.Context, serial int, fn func() er
 	if !known {
 		s.registry.SetMorefRange(serial, registry.MorefRange{Start: target, End: end})
 	}
+	// a reserved range below where the counter was (Activity's alarms, made
+	// after the build) leaves it where it was, past every reference made
+	if end < start {
+		if err := setCounter(ctx, start); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -472,34 +499,9 @@ func (s *Simulator) build() error {
 			}
 		}
 		for _, cl := range dc.Clusters {
-			cl := cl
 			refs := &ClusterRefs{Cluster: cl}
 			s.Clusters = append(s.Clusters, refs)
-			steps = append(steps, step{serial: cl.Serial, order: cl.Serial, run: func() error { return s.createCluster(ctx, refs) }})
-			for _, h := range cl.Hosts {
-				h := h
-				steps = append(steps, step{serial: h.Serial, order: h.Serial, run: func() error { return s.createHost(ctx, refs, h) }, host: cl.Key})
-				for _, d := range h.Devices {
-					d := d
-					if d.Claimed {
-						continue
-					}
-					order := d.Serial
-					if legacyOrder {
-						order = h.Serial
-					}
-					steps = append(steps, step{serial: d.Serial, order: order, run: func() error { return s.createLocalDatastore(ctx, refs, h, d) }})
-				}
-			}
-			for _, vm := range cl.VMs {
-				vm := vm
-				// VMs are created in their own serial order on whichever of
-				// the cluster's hosts exist at that point, so adding hosts
-				// never reorders VM creation (and so never changes a VM's
-				// MoRef); finishCluster then moves each VM to the host the
-				// topology places it on
-				steps = append(steps, step{serial: vm.Serial, order: vm.Serial, run: func() error { return s.createVM(ctx, refs, vm) }, vm: cl.Key})
-			}
+			steps = append(steps, s.clusterSteps(ctx, refs, legacyOrder)...)
 		}
 	}
 	if s.registry != nil {
@@ -513,34 +515,8 @@ func (s *Simulator) build() error {
 			return err
 		}
 	}
-	// Old snapshots get their own reserved identity ranges outside each VM's
-	// range, so enabling oldSnapshots never overflows an existing VM's range
-	// and snapshot MoRefs stay stable across restarts even after Activity
-	// adds or removes VMs.
-	for _, refs := range s.Clusters {
-		// Creation follows serial order; a re-added object can have a later
-		// serial than objects that follow it in topology order.
-		hosts := make(map[string]types.ManagedObjectReference)
-		for _, ref := range refs.Hosts {
-			hosts[ctx.Map.Get(ref).(*simulator.HostSystem).Name] = ref
-		}
-		for i, h := range refs.Cluster.Hosts {
-			refs.Hosts[i] = hosts[h.Name]
-		}
-		vms := make(map[string]types.ManagedObjectReference)
-		for _, ref := range refs.VMs {
-			vms[ctx.Map.Get(ref).(*simulator.VirtualMachine).Name] = ref
-		}
-		for i, vm := range refs.Cluster.VMs {
-			refs.VMs[i] = vms[vm.Name]
-			if vm.Role == scenario.RoleOldSnapshot {
-				obj := ctx.Map.Get(refs.VMs[i]).(*simulator.VirtualMachine)
-				if err := s.takeReservedOldSnapshot(ctx, obj, vm); err != nil {
-					return err
-				}
-			}
-		}
-		s.finishCluster(ctx, refs)
+	if err := s.finishClusters(ctx, s.Clusters, nil); err != nil {
+		return err
 	}
 	// Leave the vcsim counter past every reserved range so runtime creations
 	// (such as Activity adding VMs) never land inside an earlier reservation.
@@ -567,17 +543,94 @@ func (s *Simulator) build() error {
 		iscsiRefs[key] = ds
 	}
 	s.installStoragePerformance(iscsiRefs)
-	for _, refs := range s.Clusters {
+	s.learnVMRefSpan(s.Clusters)
+	s.forgetBuildTasks(ctx)
+	return nil
+}
+
+// clusterSteps are the creation steps of one cluster: the cluster, each
+// host and each of its local datastores, and each VM, by serial.
+func (s *Simulator) clusterSteps(ctx *simulator.Context, refs *ClusterRefs, legacyOrder bool) []step {
+	cl := refs.Cluster
+	steps := []step{{serial: cl.Serial, order: cl.Serial, run: func() error { return s.createCluster(ctx, refs) }}}
+	for _, h := range cl.Hosts {
+		h := h
+		steps = append(steps, step{serial: h.Serial, order: h.Serial, run: func() error { return s.createHost(ctx, refs, h) }, host: cl.Key})
+		for _, d := range h.Devices {
+			d := d
+			if d.Claimed {
+				continue
+			}
+			order := d.Serial
+			if legacyOrder {
+				order = h.Serial
+			}
+			steps = append(steps, step{serial: d.Serial, order: order, run: func() error { return s.createLocalDatastore(ctx, refs, h, d) }})
+		}
+	}
+	for _, vm := range cl.VMs {
+		vm := vm
+		// VMs are created in their own serial order on whichever of
+		// the cluster's hosts exist at that point, so adding hosts
+		// never reorders VM creation (and so never changes a VM's
+		// MoRef); finishCluster then moves each VM to the host the
+		// topology places it on
+		steps = append(steps, step{serial: vm.Serial, order: vm.Serial, run: func() error { return s.createVM(ctx, refs, vm) }, vm: cl.Key})
+	}
+	return steps
+}
+
+// finishClusters completes clusters whose steps have run: the references
+// in topology order, the old snapshots of the VMs made (all, when made is
+// nil) and finishCluster.
+func (s *Simulator) finishClusters(ctx *simulator.Context, clusters []*ClusterRefs, made func(*topology.VM) bool) error {
+	// Old snapshots get their own reserved identity ranges outside each VM's
+	// range, so enabling oldSnapshots never overflows an existing VM's range
+	// and snapshot MoRefs stay stable across restarts even after Activity
+	// adds or removes VMs.
+	for _, refs := range clusters {
+		// Creation follows serial order; a re-added object can have a later
+		// serial than objects that follow it in topology order.
+		hosts := make(map[string]types.ManagedObjectReference)
+		for _, ref := range refs.Hosts {
+			hosts[ctx.Map.Get(ref).(*simulator.HostSystem).Name] = ref
+		}
+		for i, h := range refs.Cluster.Hosts {
+			refs.Hosts[i] = hosts[h.Name]
+		}
+		vms := make(map[string]types.ManagedObjectReference)
+		for _, ref := range refs.VMs {
+			vms[ctx.Map.Get(ref).(*simulator.VirtualMachine).Name] = ref
+		}
+		for i, vm := range refs.Cluster.VMs {
+			refs.VMs[i] = vms[vm.Name]
+			if vm.Role == scenario.RoleOldSnapshot && (made == nil || made(vm)) {
+				obj := ctx.Map.Get(refs.VMs[i]).(*simulator.VirtualMachine)
+				if err := s.takeReservedOldSnapshot(ctx, obj, vm); err != nil {
+					return err
+				}
+			}
+		}
+		s.finishCluster(ctx, refs)
+	}
+	return nil
+}
+
+// learnVMRefSpan reads, from the first built VM that has a reservation,
+// where a VM's own reference falls in the range its creation takes.
+func (s *Simulator) learnVMRefSpan(clusters []*ClusterRefs) {
+	if s.vmRefSpan > 0 {
+		return
+	}
+	for _, refs := range clusters {
 		if len(refs.VMs) == 0 || s.registry == nil {
 			continue
 		}
 		if rng, ok := s.registry.MorefRange(refs.Cluster.VMs[0].Serial); ok {
 			s.vmRefOffset, s.vmRefSpan = refNumber(refs.VMs[0])-rng.Start, rng.End-rng.Start
-			break
+			return
 		}
 	}
-	s.forgetBuildTasks(ctx)
-	return nil
 }
 
 // forgetBuildTasks takes out of the registry the Task object vcsim made for
@@ -624,6 +677,29 @@ func (s *Simulator) forgetBuildTasks(ctx *simulator.Context) {
 	}
 }
 
+// liveCounter reads vcsim's counter without moving it: the last reference
+// handed out. Safe while other requests run.
+func liveCounter(ctx *simulator.Context) (int64, error) {
+	if err := counterLayout(ctx); err != nil {
+		return 0, err
+	}
+	return atomic.LoadInt64((*int64)(unsafe.Pointer(ctx.Map))), nil
+}
+
+// Counter is the last reference number the running vCenter handed out.
+func (s *Simulator) Counter() int64 {
+	n, _ := liveCounter(s.model.Service.Context)
+	return n
+}
+
+func counterLayout(ctx *simulator.Context) error {
+	field, ok := reflect.TypeOf(ctx.Map).Elem().FieldByName("counter")
+	if !ok || field.Type.Kind() != reflect.Int64 || field.Offset != 0 {
+		return fmt.Errorf("sim: unsupported vcsim registry counter layout")
+	}
+	return nil
+}
+
 // counter probes the next generated reference and restores the counter. The
 // probe is removed before the counter is restored.
 func counter(ctx *simulator.Context) (int64, error) {
@@ -645,9 +721,8 @@ func counter(ctx *simulator.Context) (int64, error) {
 // Validate the upstream layout before accessing the counter, and only do this
 // during the single-threaded inventory build after each task has completed.
 func setCounter(ctx *simulator.Context, n int64) error {
-	field, ok := reflect.TypeOf(ctx.Map).Elem().FieldByName("counter")
-	if !ok || field.Type.Kind() != reflect.Int64 || field.Offset != 0 {
-		return fmt.Errorf("sim: unsupported vcsim registry counter layout")
+	if err := counterLayout(ctx); err != nil {
+		return err
 	}
 	atomic.StoreInt64((*int64)(unsafe.Pointer(ctx.Map)), n)
 	return nil
@@ -1089,10 +1164,23 @@ func relocateVM(ctx *simulator.Context, vref, hostRef types.ManagedObjectReferen
 		}
 	}
 	host := ctx.Map.Get(hostRef).(*simulator.HostSystem)
-	ctx.Map.AppendReference(ctx, host, &host.Vm, vref)
+	ctx.WithLock(host, func() {
+		ctx.Map.Update(ctx, host, []types.PropertyChange{{Name: "vm", Val: inRefOrder(without(host.Vm, vref), vref)}})
+	})
 	ref := hostRef
 	vm.Runtime.Host = &ref
 	vm.Summary.Runtime.Host = &ref
+}
+
+// inRefOrder is list with ref added in the order of reference numbers: a
+// host lists its VMs in the order they were made, however they came to it,
+// so a host reads the same whichever way its VMs were placed on it.
+func inRefOrder(list []types.ManagedObjectReference, ref types.ManagedObjectReference) []types.ManagedObjectReference {
+	n := refNumber(ref)
+	i := sort.Search(len(list), func(i int) bool { return refNumber(list[i]) > n })
+	out := make([]types.ManagedObjectReference, 0, len(list)+1)
+	out = append(append(append(out, list[:i]...), ref), list[i:]...)
+	return out
 }
 
 // handler serves the service version documents from the capture and
@@ -1258,6 +1346,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// a call to /sdk or /vsanHealth takes the gate after the delay the
+	// scenario puts on it, so that an edit never waits out a delay
+	soapCall := r.Method == http.MethodPost && (strings.HasPrefix(r.URL.Path, "/sdk") || strings.HasPrefix(r.URL.Path, "/vsanHealth"))
+	if !soapCall && !ungated(r) {
+		h.sim.gate.RLock()
+		defer h.sim.gate.RUnlock()
+	}
 	// Serialize session creation with credential changes, without making a
 	// slow inventory or performance query delay an administrative update.
 	if (r.URL.Path == "/api/session" || r.URL.Path == legacySessionPath) && r.Method == http.MethodPost {
@@ -1377,12 +1472,38 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if soapCall && !ungated(r) {
+			h.sim.gate.RLock()
+			defer h.sim.gate.RUnlock()
+		}
 		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/sdk") && predates90(r) {
 			serveBefore90(w, r, next)
 			return
 		}
 		next.ServeHTTP(w, r)
 	}
+}
+
+// ungated reports a request that an edit made in place does not wait for:
+// a wait for updates, which is parked for as long as its client asks and
+// reads objects under their own locks, and the JSON-RPC endpoints, whose
+// statistics streams stay attached and read nothing an edit changes.
+func ungated(r *http.Request) bool {
+	switch {
+	case r.URL.Path == "/api" || r.URL.Path == "/stats":
+		return true
+	case r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/sdk"):
+		return false
+	}
+	body, err := serve.Body(r)
+	if err != nil || !bytes.Contains(body, []byte("For")) {
+		return false
+	}
+	switch soapOperation(body) {
+	case "WaitForUpdatesEx", "WaitForUpdates", "CheckForUpdates":
+		return true
+	}
+	return false
 }
 
 // noteLogins records the session cookies an /sdk answer set, and keeps the
@@ -1527,4 +1648,14 @@ func attachDisks(devices object.VirtualDeviceList, scsi types.BaseVirtualControl
 		devices = append(devices, disk)
 	}
 	return devices, nil
+}
+
+// References lists every object the running vCenter's registry holds, for
+// checks that compare one vCenter with another as a client reads them.
+func (s *Simulator) References() []types.ManagedObjectReference {
+	var out []types.ManagedObjectReference
+	for _, o := range s.model.Service.Context.Map.AllReference("") {
+		out = append(out, o.Reference())
+	}
+	return out
 }

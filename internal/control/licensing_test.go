@@ -225,8 +225,13 @@ func TestLicensingTaskNamesAManager(t *testing.T) {
 	}
 	shows(tool)
 
-	// a change that builds a new vCenter keeps it
+	// a change made in place keeps it, and the tool stays signed in
 	must(t, c, "add-hosts", map[string]string{"cluster": "dc-01/cluster-01"}, map[string]any{"n": 1})
+	shows(tool)
+	// so does a change that builds a new vCenter
+	withRebuild(func() {
+		must(t, c, "add-hosts", map[string]string{"cluster": "dc-01/cluster-01"}, map[string]any{"n": 1})
+	})
 	if !tool.login("administrator@vsphere.local", "first-password") {
 		t.Fatal("login after the rebuild")
 	}

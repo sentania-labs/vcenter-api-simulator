@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,9 @@ type Life struct {
 	vms map[string]map[string]*lifeVM // by cluster key, then VM name
 	off map[string]map[string]bool    // by cluster key: VMs that are powered off
 	old []oldTask                     // tasks to forget once they are old
+	// tools are the tasks anyone else started (a tool, vcsim itself),
+	// forgotten once they are old and done, as vCenter forgets its own
+	tools *toolTasks
 	// posted counts the events and tasks recorded, by type.
 	posted map[string]int
 	ctxs   map[string]*simulator.Context
@@ -109,6 +113,8 @@ func (s *Simulator) Life() *Life {
 			l.off[refs.Cluster.Key] = off
 		}
 		l.reg.Put(&clusterLoad{ManagedObjectReference: loadRef})
+		l.tools = &toolTasks{now: l.now}
+		l.reg.AddHandler(l.tools)
 		// vcsim's event catalogue has no words for some of what a real
 		// vCenter records; these are a real vCenter 9.1.1's
 		em := l.reg.EventManager()
@@ -129,17 +135,33 @@ func (s *Simulator) Life() *Life {
 				}
 			}
 		})
-		for _, spec := range activityHostAlarms {
-			ctx := l.as(lifeUser)
-			am := ctx.Map.AlarmManager()
-			ctx.WithLock(am, func() {
-				am.CreateAlarm(ctx, &types.CreateAlarm{This: am.Self, Entity: s.model.ServiceContent.RootFolder, Spec: &spec})
-			})
+		// in a range of references of their own, kept in the registry: a
+		// cluster added in place, and so before them in the registry, takes
+		// the references a rebuild gives it, and they keep theirs
+		create := func() error {
+			for _, spec := range activityHostAlarms {
+				ctx := l.as(lifeUser)
+				am := ctx.Map.AlarmManager()
+				ctx.WithLock(am, func() {
+					am.CreateAlarm(ctx, &types.CreateAlarm{This: am.Self, Entity: s.model.ServiceContent.RootFolder, Spec: &spec})
+				})
+			}
+			return nil
+		}
+		if s.registry == nil {
+			_ = create()
+		} else {
+			// an error is a range too small for them, which only a damaged
+			// registry has: they are made all the same
+			_ = s.runReserved(s.model.Service.Context, s.registry.Serial(activityAlarmsKey), create)
 		}
 		s.life = l
 	})
 	return s.life
 }
+
+// activityAlarmsKey is the registry entry of the alarms Activity adds.
+const activityAlarmsKey = "activity/alarms"
 
 // as is a context that acts as a user: "" for what the system does itself.
 func (l *Life) as(user string) *simulator.Context {
@@ -383,10 +405,81 @@ func (l *Life) Sweep(now time.Time) {
 		// copied, so the tasks already forgotten do not stay in memory behind the rest
 		l.old = append([]oldTask(nil), l.old[n:]...)
 	}
+	if l.tools == nil {
+		return
+	}
+	for _, o := range l.tools.old(now) {
+		task, ok := l.reg.Get(o.ref).(*simulator.Task)
+		if !ok {
+			continue // forgotten already
+		}
+		var entity *types.ManagedObjectReference
+		done := false
+		ctx.WithLock(task, func() {
+			entity = task.Info.Entity
+			done = task.Info.State == types.TaskInfoStateSuccess || task.Info.State == types.TaskInfoStateError
+		})
+		if !done {
+			l.tools.again(o)
+			continue
+		}
+		var e types.ManagedObjectReference
+		if entity != nil {
+			e = *entity
+		}
+		l.forget(ctx, tm, o.ref, e)
+	}
+}
+
+// toolTasks notes every task that is made, when it is made, for Sweep:
+// a registry handler, so it sees the tasks a tool's request makes.
+type toolTasks struct {
+	mu    sync.Mutex
+	now   func() time.Time
+	tasks []oldTask
+}
+
+var toolTasksRef = types.ManagedObjectReference{Type: "VcsimulatorToolTasks", Value: "tool-tasks"}
+
+func (w *toolTasks) Reference() types.ManagedObjectReference { return toolTasksRef }
+
+func (w *toolTasks) PutObject(_ *simulator.Context, o mo.Reference) {
+	if ref := o.Reference(); ref.Type == "Task" {
+		w.mu.Lock()
+		w.tasks = append(w.tasks, oldTask{ref: ref, at: w.now()})
+		w.mu.Unlock()
+	}
+}
+
+func (w *toolTasks) UpdateObject(*simulator.Context, mo.Reference, []types.PropertyChange) {}
+
+func (w *toolTasks) RemoveObject(*simulator.Context, types.ManagedObjectReference) {}
+
+// old takes out the tasks made taskAge or more before now.
+func (w *toolTasks) old(now time.Time) []oldTask {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for n < len(w.tasks) && now.Sub(w.tasks[n].at) >= taskAge {
+		n++
+	}
+	out := w.tasks[:n:n]
+	w.tasks = append([]oldTask(nil), w.tasks[n:]...)
+	return out
+}
+
+// again keeps a task that is not done, for the next sweep.
+func (w *toolTasks) again(o oldTask) {
+	w.mu.Lock()
+	w.tasks = append([]oldTask{o}, w.tasks...)
+	w.mu.Unlock()
 }
 
 // forget takes a task out of vCenter's list, its entity's and vCenter.
 func (l *Life) forget(ctx *simulator.Context, tm *simulator.TaskManager, ref, entity types.ManagedObjectReference) {
+	if l.reg.Get(ref) == nil {
+		return // forgotten already
+	}
 	if tm != nil {
 		ctx.WithLock(tm, func() {
 			updateLife(ctx, tm, []types.PropertyChange{{Name: "recentTask", Val: without(tm.RecentTask, ref)}})
@@ -467,7 +560,7 @@ func (l *Life) move(refs *ClusterRefs, vm *lifeVM, to types.ManagedObjectReferen
 	place := func(ctx *simulator.Context) {
 		ctx.WithLock(src, func() { updateLife(ctx, src, []types.PropertyChange{{Name: "vm", Val: without(src.Vm, vm.ref)}}) })
 		ctx.WithLock(dst, func() {
-			updateLife(ctx, dst, []types.PropertyChange{{Name: "vm", Val: append(without(dst.Vm, vm.ref), vm.ref)}})
+			updateLife(ctx, dst, []types.PropertyChange{{Name: "vm", Val: inRefOrder(without(dst.Vm, vm.ref), vm.ref)}})
 		})
 		ctx.WithLock(obj, func() {
 			updateLife(ctx, obj, []types.PropertyChange{{Name: "runtime.host", Val: to}, {Name: "summary.runtime.host", Val: to}})
@@ -1323,6 +1416,73 @@ func (l *Life) Snapshot() Live {
 	return out
 }
 
+// restoreCluster is Restore for one cluster; off and maint are live's
+// lists as sets.
+func (l *Life) restoreCluster(ctx *simulator.Context, refs *ClusterRefs, live Live, off, maint map[string]bool) {
+	cl := refs.Cluster
+	byName := map[string]types.ManagedObjectReference{}
+	for i, h := range cl.Hosts {
+		byName[shortName(h.Name)] = refs.Hosts[i]
+		hs := l.host(refs.Hosts[i])
+		built, known := live.Built[h.Key]
+		if p, ok := live.Products[h.Key]; ok && hs.Config != nil && p.Version == hs.Config.Product.Version && (!known || built == builtAs(h)) {
+			ctx.WithLock(hs, func() {
+				hs.Config.Product = p
+				hs.Summary.Config.Product = &hs.Config.Product
+				updateLife(ctx, hs, []types.PropertyChange{{Name: "config.product", Val: &hs.Config.Product}, {Name: "summary.config", Val: hs.Summary.Config}})
+			})
+		}
+		if live.Down[h.Key] {
+			l.connection(ctx, hs, true)
+			if !maint[h.Key] {
+				l.hostAlarm(refs, hs, "Host connection and power state", true, false)
+				l.hostAlarm(refs, hs, "vSphere HA host status", true, false)
+			}
+		}
+		if maint[h.Key] {
+			hs := l.host(refs.Hosts[i])
+			hs.Runtime.InMaintenanceMode = true
+			if hs.Summary.Runtime != nil {
+				hs.Summary.Runtime.InMaintenanceMode = true
+			}
+		}
+	}
+	// a VM whose host is now in maintenance mode, or gone, goes to the emptiest host in service
+	for _, name := range l.names(cl.Key, nil) {
+		vm := l.vms[cl.Key][name]
+		to, ok := byName[shortName(live.Hosts[vm.vm.Key])]
+		if !ok {
+			to = refs.Hosts[vm.vm.Host%len(refs.Hosts)]
+		}
+		if hs := l.host(to); hs == nil || hs.Runtime.InMaintenanceMode {
+			if free := lightest(l.loads(ctx, refs, types.ManagedObjectReference{}), nil); free != nil {
+				to = free.ref
+			}
+		}
+		l.placeVM(ctx, vm.ref, to)
+		obj := l.reg.Get(vm.ref).(*simulator.VirtualMachine)
+		if hs := l.host(to); hs != nil && hs.Runtime.ConnectionState != types.HostSystemConnectionStateConnected {
+			ctx.WithLock(obj, func() {
+				updateLife(ctx, obj, []types.PropertyChange{{Name: "runtime.connectionState", Val: types.VirtualMachineConnectionStateDisconnected}, {Name: "summary.runtime.connectionState", Val: types.VirtualMachineConnectionStateDisconnected}})
+			})
+		}
+		if at, ok := live.Backups[vm.vm.Key]; ok && vm.vm.Role == "" {
+			ctx.WithLock(obj, func() { l.restoreBackup(ctx, obj, vm.vm, at) })
+		}
+		if off[vm.vm.Key] && vm.vm.Role == "" {
+			if obj, ok := l.reg.Get(vm.ref).(*simulator.VirtualMachine); ok {
+				l.setPower(ctx, obj, vm.vm, false)
+				l.off[cl.Key][name] = true
+			}
+		}
+	}
+	if d := live.Filled[cl.Key]; d != 0 {
+		cl.AddUsed(d)
+	}
+	l.counts(ctx, refs)
+	l.space(ctx, refs)
+}
+
 // builtAs is the version and build a host is configured with.
 func builtAs(h *topology.Host) string { return h.Version.Version + " " + h.Version.Build }
 
@@ -1341,67 +1501,6 @@ func (l *Life) Restore(live Live) {
 		maint[k] = true
 	}
 	for _, refs := range l.s.Clusters {
-		cl := refs.Cluster
-		byName := map[string]types.ManagedObjectReference{}
-		for i, h := range cl.Hosts {
-			byName[shortName(h.Name)] = refs.Hosts[i]
-			hs := l.host(refs.Hosts[i])
-			built, known := live.Built[h.Key]
-			if p, ok := live.Products[h.Key]; ok && hs.Config != nil && p.Version == hs.Config.Product.Version && (!known || built == builtAs(h)) {
-				ctx.WithLock(hs, func() {
-					hs.Config.Product = p
-					hs.Summary.Config.Product = &hs.Config.Product
-					updateLife(ctx, hs, []types.PropertyChange{{Name: "config.product", Val: &hs.Config.Product}, {Name: "summary.config", Val: hs.Summary.Config}})
-				})
-			}
-			if live.Down[h.Key] {
-				l.connection(ctx, hs, true)
-				if !maint[h.Key] {
-					l.hostAlarm(refs, hs, "Host connection and power state", true, false)
-					l.hostAlarm(refs, hs, "vSphere HA host status", true, false)
-				}
-			}
-			if maint[h.Key] {
-				hs := l.host(refs.Hosts[i])
-				hs.Runtime.InMaintenanceMode = true
-				if hs.Summary.Runtime != nil {
-					hs.Summary.Runtime.InMaintenanceMode = true
-				}
-			}
-		}
-		// a VM whose host is now in maintenance mode, or gone, goes to the emptiest host in service
-		for _, name := range l.names(cl.Key, nil) {
-			vm := l.vms[cl.Key][name]
-			to, ok := byName[shortName(live.Hosts[vm.vm.Key])]
-			if !ok {
-				to = refs.Hosts[vm.vm.Host%len(refs.Hosts)]
-			}
-			if hs := l.host(to); hs == nil || hs.Runtime.InMaintenanceMode {
-				if free := lightest(l.loads(ctx, refs, types.ManagedObjectReference{}), nil); free != nil {
-					to = free.ref
-				}
-			}
-			l.placeVM(ctx, vm.ref, to)
-			obj := l.reg.Get(vm.ref).(*simulator.VirtualMachine)
-			if hs := l.host(to); hs != nil && hs.Runtime.ConnectionState != types.HostSystemConnectionStateConnected {
-				ctx.WithLock(obj, func() {
-					updateLife(ctx, obj, []types.PropertyChange{{Name: "runtime.connectionState", Val: types.VirtualMachineConnectionStateDisconnected}, {Name: "summary.runtime.connectionState", Val: types.VirtualMachineConnectionStateDisconnected}})
-				})
-			}
-			if at, ok := live.Backups[vm.vm.Key]; ok && vm.vm.Role == "" {
-				ctx.WithLock(obj, func() { l.restoreBackup(ctx, obj, vm.vm, at) })
-			}
-			if off[vm.vm.Key] && vm.vm.Role == "" {
-				if obj, ok := l.reg.Get(vm.ref).(*simulator.VirtualMachine); ok {
-					l.setPower(ctx, obj, vm.vm, false)
-					l.off[cl.Key][name] = true
-				}
-			}
-		}
-		if d := live.Filled[cl.Key]; d != 0 {
-			cl.AddUsed(d)
-		}
-		l.counts(ctx, refs)
-		l.space(ctx, refs)
+		l.restoreCluster(ctx, refs, live, off, maint)
 	}
 }

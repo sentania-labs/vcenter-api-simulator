@@ -171,10 +171,14 @@ requests must be same-origin JSON.
   do, and one button makes it: right away, or at a time later the same day. There
   is no shared draft. A scheduled change shows as a bar on every screen with "Do
   it now" and "Cancel it", locks nothing, and does not survive a restart.
-- **Changes to clusters, hosts, storage and versions build a new vCenter** next
-  to the running one and swap them. Connected tools are signed out and sign in
-  again, as after a vCenter restart. Every identity the change keeps is
-  unchanged. Users, the certificate, idle sign-out, slowness and faults, how
+- **Adding or removing a cluster, and adding or removing hosts, change the
+  running vCenter in place**, with the identities a rebuild would give: tools
+  stay signed in and their waits for updates report the change. **Other changes
+  to clusters, hosts, storage and versions build a new vCenter** next to the
+  running one and swap them (so do the four in a datacenter with NFS or iSCSI
+  storage, or mixed with another change). Connected tools are then signed out
+  and sign in again, as after a vCenter restart. Every identity the change keeps
+  is unchanged. Users, the certificate, idle sign-out, slowness and faults, how
   licensing looks to tools, and everything Activity does change in place.
 - **The simulator names clusters** (`cluster-12`) and invents storage connection
   details. Hosts are removed by name, and a removed host's number is not reused.

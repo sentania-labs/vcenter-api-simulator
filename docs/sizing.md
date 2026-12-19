@@ -32,9 +32,24 @@ same rule carried on, and tools that read less than everything need less.
 
 ## What a change costs
 
-Every change to clusters, hosts, storage, versions or the domain builds a whole
-second vCenter next to the running one, then swaps them. That takes about as long
-as starting up, and memory roughly doubles until the swap.
+Adding a cluster, removing one, adding hosts to a cluster and removing hosts
+from one change the running vCenter in place. Only what the change adds or
+removes is made or taken away, with the identities a rebuild would give them.
+Tools stay signed in, and a `WaitForUpdatesEx` that is open goes on and reports
+the change as ordinary updates: objects that enter, objects that leave, and the
+properties that changed on the others. Requests wait while the change is made,
+then carry on. Activity holds still meanwhile, as during a rebuild. At 300
+clusters of 4 hosts with a VM each, adding one took 0.15 s in place and raised
+peak memory by 30 MB, where a rebuild on the same machine took 1.5 s and 150 MB
+(`VCSIM_MEASURE_EDIT=inplace` or `rebuild` with `TestMeasureAddClusterAt300`).
+
+Every other change to clusters, hosts, storage, versions or the domain builds a
+whole second vCenter next to the running one, then swaps them: changing host
+hardware, storage, versions, the domain, the YAML editor, "Replace everything",
+and any of the four above in a datacenter with NFS or iSCSI storage, mixed with
+another change, or that the simulator cannot prove leaves the vCenter a rebuild
+would (it then says so in its log and rebuilds). That takes about as long as
+starting up, and memory roughly doubles until the swap.
 
 **Every rebuild signs connected tools out.** After the swap, every request on a
 session made before it is refused (`NotAuthenticated` on SOAP, 401 on REST), at
@@ -54,7 +69,9 @@ running vCenter and what was saved stay as they were, and the console says why.
 
 Measured on loopback with 6 CPUs and no caps, vSAN ESA clusters of 4 hosts, the
 default VM shape, and no tool collecting. "One change" is the console's "add one
-cluster". Memory is RSS as the operating system reports it.
+cluster", made by a rebuild as it was before it was made in place: it is what
+any change that still rebuilds costs. Memory is RSS as the operating system
+reports it.
 
 | Size | Hosts | VMs | Start-up | One change | Memory idle | Peak during the change | Console allows |
 |---|---:|---:|---:|---:|---:|---:|---:|

@@ -19,6 +19,30 @@ func (*privilegeBody) Fault() *soap.Fault { return nil }
 type authorization struct {
 	*simulator.AuthorizationManager
 	role func(string) string
+	// set are the entities a tool has given permissions, so that an edit
+	// that removes one can take them away (vcsim keeps them by reference).
+	// Guarded by the manager's lock, which every call to it holds.
+	set map[types.ManagedObjectReference]bool
+}
+
+// SetEntityPermissions is vcsim's, noting the entity.
+func (a *authorization) SetEntityPermissions(req *types.SetEntityPermissions) soap.HasFault {
+	if a.set == nil {
+		a.set = map[types.ManagedObjectReference]bool{}
+	}
+	a.set[req.Entity] = true
+	return a.AuthorizationManager.SetEntityPermissions(req)
+}
+
+// forget takes away the permissions of entities that are gone. Call it
+// holding the manager's lock.
+func (a *authorization) forget(gone map[types.ManagedObjectReference]bool) {
+	for ref := range a.set {
+		if gone[ref] {
+			a.AuthorizationManager.SetEntityPermissions(&types.SetEntityPermissions{This: a.Self, Entity: ref})
+			delete(a.set, ref)
+		}
+	}
 }
 
 func privilegeSessionUser(ctx *simulator.Context, id string) (string, bool) {

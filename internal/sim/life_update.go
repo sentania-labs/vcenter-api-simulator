@@ -284,7 +284,7 @@ func (l *Life) placeVM(ctx *simulator.Context, ref, to types.ManagedObjectRefere
 	}
 	dst := l.host(to)
 	ctx.WithLock(dst, func() {
-		updateLife(ctx, dst, []types.PropertyChange{{Name: "vm", Val: append(without(dst.Vm, ref), ref)}})
+		updateLife(ctx, dst, []types.PropertyChange{{Name: "vm", Val: inRefOrder(without(dst.Vm, ref), ref)}})
 	})
 	ctx.WithLock(vm, func() {
 		updateLife(ctx, vm, []types.PropertyChange{{Name: "runtime.host", Val: to}, {Name: "summary.runtime.host", Val: to}})
