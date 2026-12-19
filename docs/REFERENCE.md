@@ -176,7 +176,11 @@ requests must be same-origin JSON.
   stay signed in and their waits for updates report the change. **Other changes
   to clusters, hosts, storage and versions build a new vCenter** next to the
   running one and swap them (so do the four in a datacenter with NFS or iSCSI
-  storage, or mixed with another change). Connected tools are then signed out
+  storage, mixed with another change, or after a tool changed something a
+  rebuild does not keep, such as a rename, an alarm or a permission). If a
+  change made in place fails part way, the vCenter is rebuilt as asked, or as
+  it was; if neither can be built the API stays paused until a restart, which
+  starts from what was saved. Connected tools are then signed out
   and sign in again, as after a vCenter restart. Every identity the change keeps
   is unchanged. Users, the certificate, idle sign-out, slowness and faults, how
   licensing looks to tools, and everything Activity does change in place.

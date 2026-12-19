@@ -57,7 +57,7 @@ func (m *PerfManager) perfHealthGroup(cl *topology.Cluster, primary bool) (*vsan
 					if i == 0 {
 						yes = "Yes"
 					}
-					table.Rows = append(table.Rows, vsan.VsanClusterHealthResultRow{Values: []string{fmt.Sprintf("mor:ManagedObjectReference:HostSystem:%s", m.env.hostRefs[h].Value), yes, yes}})
+					table.Rows = append(table.Rows, vsan.VsanClusterHealthResultRow{Values: []string{fmt.Sprintf("mor:ManagedObjectReference:HostSystem:%s", m.env.hostRef(h).Value), yes, yes}})
 				}
 			}
 			out.TestDetails = append(out.TestDetails, table)

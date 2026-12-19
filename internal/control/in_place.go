@@ -157,6 +157,44 @@ func clusterPart(sc *scenario.Scenario, key string) string {
 	return string(b)
 }
 
+// errNotRestored is a change that failed part way through the running
+// vCenter, when neither the change nor the vCenter as it was could be
+// built in its place.
+var errNotRestored = errors.New("the vCenter could not be rebuilt, so the simulator is paused; restart it to build the environment as it was saved")
+
+// recoverEdit replaces a vCenter an edit in place left part made, which is
+// never served: by a rebuild of the edit, else of the scenario as it was,
+// both from what the vCenter was before the edit (was). If neither can be
+// built, the API is paused until a restart builds what was saved, which
+// is the scenario as it was. c.mu is held.
+func (c *Controller) recoverEdit(old *running, next *scenario.Scenario, was *origin, cause error) (bool, error) {
+	if c.stopping.Load() {
+		c.halt()
+		return false, errors.New("the simulator was stopped before the change was finished")
+	}
+	log.Printf("control: the change could not be made in place, so the vCenter is rebuilt: %v", cause)
+	rebuilt, err := c.rebuildFrom(old, next, false, was)
+	if err == nil {
+		return rebuilt, nil
+	}
+	log.Printf("control: the changed vCenter could not be built either, so the one before the change is: %v", err)
+	if _, back := c.rebuildFrom(old, old.sc, false, was); back == nil {
+		return false, fmt.Errorf("the change could not be made: %w", err)
+	}
+	c.halt()
+	return false, fmt.Errorf("the change could not be made (%v): %w", err, errNotRestored)
+}
+
+// halt pauses the API for good: what it would serve is part changed. c.mu
+// is held.
+func (c *Controller) halt() {
+	c.broken = true
+	if !c.paused.Swap(true) {
+		c.pausedAt = c.now()
+	}
+	c.addHistory("Simulator paused: a change failed part way and the vCenter could not be rebuilt. Restart the simulator.")
+}
+
 // mayApplyInPlace refuses, with c.mu held, an edit that may no longer be
 // made to the running vCenter: the simulator was stopped, or the vCenter
 // moved on since the change was planned, as a rebuild refuses to swap in.
@@ -215,11 +253,6 @@ func (c *Controller) applyInPlace(old *running, next *scenario.Scenario, e inPla
 			return false, scenario.ErrNoVSANSupport
 		}
 	}
-	_, _, before, _ := old.topo.Counts()
-	was := map[string]int{}
-	for _, cl := range old.topo.Clusters() {
-		was[cl.Key] = cl.VMHigh
-	}
 	edit := sim.Edit{Topology: topo, Registry: newReg, Add: e.add, Remove: e.remove, Hosts: e.hosts}
 	// what the simulator cannot prove is the same is rebuilt, before
 	// anything starts
@@ -254,6 +287,9 @@ func (c *Controller) applyInPlace(old *running, next *scenario.Scenario, e inPla
 		c.changing = nil
 		return false, err
 	}
+	// what a rebuild carries over, read before the edit changes anything:
+	// if it fails part way, the vCenter it leaves is never what is carried
+	was := originOf(old)
 	// with c.mu held: the console reads the topology the edit changes. The
 	// edit takes a fraction of a second, where a build took as long as a
 	// start-up; the simulator calls back into the controller only for
@@ -261,13 +297,8 @@ func (c *Controller) applyInPlace(old *running, next *scenario.Scenario, e inPla
 	err = old.sim.Apply(edit)
 	took := time.Since(start)
 	c.changing = nil
-	if err != nil && c.stopping.Load() {
-		return false, errors.New("the simulator was stopped before the change was finished")
-	}
 	if err != nil {
-		// part made: what either scenario says is had only by a rebuild
-		log.Printf("control: the change could not be made in place, so the vCenter is rebuilt: %v", err)
-		return c.rebuild(old, next, false)
+		return c.recoverEdit(old, next, was, err)
 	}
 	c.buildMs = took.Milliseconds()
 	// only a tool's license marker can move meanwhile (see applyScenario);
@@ -284,15 +315,18 @@ func (c *Controller) applyInPlace(old *running, next *scenario.Scenario, e inPla
 	if c.life != nil {
 		// as carryLife does for a rebuild
 		if c.lifeSetUp {
-			for _, cl := range topo.Clusters() {
-				if h := was[cl.Key]; h > cl.VMHigh {
+			// in the running cluster, whose number Activity takes next,
+			// and in the scenario, which a restart takes it from
+			for _, cl := range nr.topo.Clusters() {
+				if h := was.high[cl.Key]; h > cl.VMHigh {
+					cl.VMHigh = h
 					override(nr.sc, cl.Key).VMHigh = h
 				}
 			}
 		}
 		_, _, after, _ := nr.topo.Counts()
-		c.life.Settings.MinVMs = max(0, c.life.Settings.MinVMs+after-before)
-		c.life.Settings.MaxVMs = max(c.life.Settings.MinVMs, c.life.Settings.MaxVMs+after-before)
+		c.life.Settings.MinVMs = max(0, c.life.Settings.MinVMs+after-was.vms)
+		c.life.Settings.MaxVMs = max(c.life.Settings.MinVMs, c.life.Settings.MaxVMs+after-was.vms)
 		w := nr.sim.Life()
 		c.life.Reconcile(w)
 		c.life.Load(w)

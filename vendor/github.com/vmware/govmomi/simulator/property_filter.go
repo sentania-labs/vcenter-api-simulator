@@ -63,8 +63,28 @@ func (f *PropertyFilter) DestroyPropertyFilter(ctx *Context, c *types.DestroyPro
 }
 
 func (f *PropertyFilter) collect(ctx *Context) (*types.RetrieveResult, types.BaseMethodFault) {
+	// Local change: the spec's reportMissingObjectsInResults governs
+	// creating the filter. An inventory object the filter is rooted at
+	// that the server removes later is not a fault of every later
+	// collection (which kept the collector's other filters from advancing
+	// too): it is skipped, and its leave goes out with the round's. A view
+	// the client itself destroyed still faults, as before.
+	spec := f.Spec
+	spec.ObjectSet = nil
+	for _, o := range f.Spec.ObjectSet {
+		if _, ok := getObject(ctx, o.Obj); !ok {
+			switch o.Obj.Type {
+			case "ContainerView", "ListView", "InventoryView":
+				if isFalse(f.Spec.ReportMissingObjectsInResults) {
+					return nil, &types.ManagedObjectNotFound{Obj: o.Obj}
+				}
+			}
+			continue
+		}
+		spec.ObjectSet = append(spec.ObjectSet, o)
+	}
 	req := &types.RetrievePropertiesEx{
-		SpecSet: []types.PropertyFilterSpec{f.Spec},
+		SpecSet: []types.PropertyFilterSpec{spec},
 	}
 	return collect(ctx, req)
 }

@@ -289,3 +289,77 @@ func (v *ListView) ResetListView(ctx *Context, req *types.ResetListView) soap.Ha
 
 	return body
 }
+
+// Local change: ReconcileViews brings every session's views up to the
+// inventory as it is now, and tells their listeners of what changed. A
+// container view hears of an object when it is put, which can be before it
+// is linked under the view's container, and never of a later link; a list
+// view never hears that an object it lists was removed. A caller that
+// changes the inventory in several steps calls this once it is whole.
+func ReconcileViews(ctx *Context) {
+	sm := ctx.Map.SessionManager()
+	sessionMutex.Lock()
+	regs := make([]*Registry, 0, len(sm.sessions))
+	for _, s := range sm.sessions {
+		if s.Registry != nil {
+			regs = append(regs, s.Registry)
+		}
+	}
+	sessionMutex.Unlock()
+	for _, r := range regs {
+		for _, o := range r.AllReference("ContainerView") {
+			if v, ok := o.(*ContainerView); ok {
+				v.reconcile(ctx)
+			}
+		}
+		for _, o := range r.AllReference("ListView") {
+			if v, ok := o.(*ListView); ok {
+				v.reconcile(ctx, r)
+			}
+		}
+	}
+}
+
+// reconcile keeps the members still under the container, in their order,
+// and adds the ones it lacks.
+func (v *ContainerView) reconcile(ctx *Context) {
+	ctx.WithLock(v, func() {
+		fresh := &ContainerView{ContainerView: mo.ContainerView{Recursive: v.Recursive}, types: v.types}
+		fresh.add(ctx, v.root, make(map[types.ManagedObjectReference]bool))
+		under := make(map[types.ManagedObjectReference]bool, len(fresh.View))
+		for _, ref := range fresh.View {
+			under[ref] = true
+		}
+		var view []types.ManagedObjectReference
+		kept := make(map[types.ManagedObjectReference]bool, len(v.View))
+		for _, ref := range v.View {
+			if under[ref] {
+				view = append(view, ref)
+				kept[ref] = true
+			}
+		}
+		for _, ref := range fresh.View {
+			if !kept[ref] {
+				view = append(view, ref)
+			}
+		}
+		if !reflect.DeepEqual(view, v.View) {
+			ctx.Update(v, []types.PropertyChange{{Name: "view", Val: view}})
+		}
+	})
+}
+
+// reconcile drops the members that no longer exist.
+func (v *ListView) reconcile(ctx *Context, session *Registry) {
+	ctx.WithLock(v, func() {
+		var view []types.ManagedObjectReference
+		for _, ref := range v.View {
+			if session.Get(ref) != nil || ctx.Map.Get(ref) != nil {
+				view = append(view, ref)
+			}
+		}
+		if len(view) != len(v.View) {
+			ctx.Update(v, []types.PropertyChange{{Name: "view", Val: view}})
+		}
+	})
+}

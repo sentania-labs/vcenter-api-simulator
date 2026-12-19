@@ -3,6 +3,7 @@ package sim
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1355,8 +1356,11 @@ type Live struct {
 	// Hosts is the host of each VM that is not on the one the inventory
 	// builder puts it on, by VM key.
 	Hosts map[string]string `json:"hosts,omitempty"`
-	// Off lists the VMs that are powered off, by key.
+	// Off lists the VMs that are powered off, by key: by Activity or by a
+	// tool, other than those built powered off.
 	Off []string `json:"off,omitempty"`
+	// On lists the VMs built powered off that a tool powered on, by key.
+	On []string `json:"on,omitempty"`
 	// Maintenance lists the hosts in maintenance mode, by key.
 	Maintenance []string `json:"maintenance,omitempty"`
 	// Filled is how many bytes activity has added to each cluster's vSAN
@@ -1390,7 +1394,9 @@ func (l *Life) Snapshot() Live {
 			if !ok {
 				continue // destroyed by a client outside Activity
 			}
+			var power types.VirtualMachinePowerState
 			ctx.WithLock(obj, func() {
+				power = obj.Runtime.PowerState
 				if ref := findBackup(obj); ref != nil {
 					out.Backups[vm.vm.Key] = l.now()
 					for _, n := range obj.Snapshot.RootSnapshotList {
@@ -1403,8 +1409,13 @@ func (l *Life) Snapshot() Live {
 			if h := name[l.hostOf(ctx, vm)]; h != "" && h != cl.Hosts[vm.vm.Host%len(cl.Hosts)].Name {
 				out.Hosts[vm.vm.Key] = h
 			}
-			if l.off[cl.Key][vm.vm.Name] && vm.vm.Role != scenario.RolePoweredOff {
+			// the power state the VM has, whoever gave it: a tool's power
+			// change outlives a rebuild and a restart, as Activity's does
+			switch {
+			case power == types.VirtualMachinePowerStatePoweredOff && vm.vm.Role != scenario.RolePoweredOff:
 				out.Off = append(out.Off, vm.vm.Key)
+			case power == types.VirtualMachinePowerStatePoweredOn && vm.vm.Role == scenario.RolePoweredOff:
+				out.On = append(out.On, vm.vm.Key)
 			}
 		}
 		if d := cl.UsedDelta(); d != 0 {
@@ -1412,6 +1423,7 @@ func (l *Life) Snapshot() Live {
 		}
 	}
 	sort.Strings(out.Off)
+	sort.Strings(out.On)
 	sort.Strings(out.Maintenance)
 	return out
 }
@@ -1469,10 +1481,16 @@ func (l *Life) restoreCluster(ctx *simulator.Context, refs *ClusterRefs, live Li
 		if at, ok := live.Backups[vm.vm.Key]; ok && vm.vm.Role == "" {
 			ctx.WithLock(obj, func() { l.restoreBackup(ctx, obj, vm.vm, at) })
 		}
-		if off[vm.vm.Key] && vm.vm.Role == "" {
+		if off[vm.vm.Key] && vm.vm.Role != scenario.RolePoweredOff {
 			if obj, ok := l.reg.Get(vm.ref).(*simulator.VirtualMachine); ok {
 				l.setPower(ctx, obj, vm.vm, false)
 				l.off[cl.Key][name] = true
+			}
+		}
+		if slices.Contains(live.On, vm.vm.Key) && vm.vm.Role == scenario.RolePoweredOff {
+			if obj, ok := l.reg.Get(vm.ref).(*simulator.VirtualMachine); ok {
+				l.setPower(ctx, obj, vm.vm, true)
+				delete(l.off[cl.Key], name)
 			}
 		}
 	}

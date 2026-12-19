@@ -47,8 +47,14 @@ Every other change to clusters, hosts, storage, versions or the domain builds a
 whole second vCenter next to the running one, then swaps them: changing host
 hardware, storage, versions, the domain, the YAML editor, "Replace everything",
 and any of the four above in a datacenter with NFS or iSCSI storage, mixed with
-another change, or that the simulator cannot prove leaves the vCenter a rebuild
-would (it then says so in its log and rebuilds). That takes about as long as
+another change, made after a tool changed something a rebuild does not keep (a
+name, an alarm, a permission, a VM's settings other than its size), or that
+the simulator cannot prove leaves the vCenter a rebuild would (it then says so
+in its log and rebuilds). A tool's power changes are kept by every path. If a
+change made in place fails part way, the simulator rebuilds what was asked for
+from the vCenter as it was before the change, or failing that the vCenter as it
+was; if neither can be built, the API stays paused until a restart, which
+starts from what was saved. That takes about as long as
 starting up, and memory roughly doubles until the swap.
 
 **Every rebuild signs connected tools out.** After the swap, every request on a

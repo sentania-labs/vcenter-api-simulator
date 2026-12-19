@@ -172,11 +172,14 @@ type Controller struct {
 	// removing clusters and hosts) while they apply: any other caller of
 	// applyScenario rebuilds, whatever its change turns out to be.
 	inPlaceOK bool
-	sched     []*Scheduled
-	failure   *Failure
-	unsaved   string // why the state file could not be written, while it cannot
-	ended     []EndedCondition
-	expiry    *time.Timer
+	// broken is set when an edit in place failed part way and nothing
+	// could be rebuilt in its place: the API stays paused until a restart.
+	broken  bool
+	sched   []*Scheduled
+	failure *Failure
+	unsaved string // why the state file could not be written, while it cannot
+	ended   []EndedCondition
+	expiry  *time.Timer
 
 	signMu    sync.Mutex // guards the two below; taken after mu when both are held, never the other way round
 	signins   map[string]time.Time

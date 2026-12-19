@@ -181,14 +181,17 @@ func (s *Simulator) Apply(e Edit) error {
 	s.learnVMRefSpan(edited)
 	s.forgetEditTasks(ctx, known, gone)
 	s.clearAlarmStates(ctx, gone)
-	s.forgetPermissions(ctx, gone)
 	s.reshapeSwitches(ctx)
+	s.emptyDatacenterNetworks(ctx)
 	if s.life != nil {
 		s.life.clustersChanged(added, e.Remove)
 		s.life.hostsChanged(edited, live)
+		s.life.powerChanged(edited)
 	}
 	s.orderVMFolders(ctx, dcs)
 	s.announceEdit(ctx, dcs, edited, before)
+	// the views tools hold, now that the inventory is whole
+	simulator.ReconcileViews(ctx)
 	return nil
 }
 
@@ -197,6 +200,9 @@ func (s *Simulator) Apply(e Edit) error {
 // hosts change: one that is the same cluster, whose hosts and VMs that stay
 // are the same hosts and VMs.
 func (s *Simulator) checkEdit(e Edit) ([]*topology.Cluster, error) {
+	if op := s.unkeptToolWrite(); op != "" {
+		return nil, fmt.Errorf("%w: a tool's %s changed what a rebuild does not keep", ErrNotInPlace, op)
+	}
 	next := map[string]*topology.Cluster{}
 	for _, cl := range e.Topology.Clusters() {
 		next[cl.Key] = cl
@@ -617,8 +623,9 @@ func (s *Simulator) removeDatastore(ctx *simulator.Context, dc *dcRefs, ds *simu
 
 // forgetEditTasks removes what the edit's own creation calls left, as the
 // builder does (forgetBuildTasks): every Task object that was not there
-// before the edit and the references to it. Tasks of removed objects go
-// too: nothing they name is there to read.
+// before the edit and the references to it. Tasks that name a removed
+// object, as theirs or as their result, go too: nothing they name is there
+// to read.
 func (s *Simulator) forgetEditTasks(ctx *simulator.Context, known, gone map[types.ManagedObjectReference]bool) {
 	apart := &simulator.Context{}
 	tm, _ := ctx.Map.Get(*s.model.ServiceContent.TaskManager).(*simulator.TaskManager)
@@ -630,8 +637,15 @@ func (s *Simulator) forgetEditTasks(ctx *simulator.Context, known, gone map[type
 			continue
 		}
 		var entity *types.ManagedObjectReference
-		ctx.Map.WithLock(apart, t, func() { entity = t.Info.Entity })
-		if known[t.Self] && (entity == nil || !gone[*entity]) {
+		var result types.ManagedObjectReference
+		ctx.Map.WithLock(apart, t, func() {
+			entity = t.Info.Entity
+			result, _ = t.Info.Result.(types.ManagedObjectReference)
+		})
+		// a task of an object removed, or whose result is one (a VM's
+		// creation, whose object is the folder)
+		named := (entity != nil && gone[*entity]) || gone[result]
+		if known[t.Self] && !named {
 			continue
 		}
 		if !known[t.Self] {
@@ -996,17 +1010,6 @@ func resizeDisks(obj *simulator.VirtualMachine, cl *topology.Cluster, vm *topolo
 	}
 }
 
-// forgetPermissions takes away the permissions a tool set on objects the
-// edit removed, which vcsim keeps by reference.
-func (s *Simulator) forgetPermissions(ctx *simulator.Context, gone map[types.ManagedObjectReference]bool) {
-	if len(gone) == 0 || s.model.ServiceContent.AuthorizationManager == nil {
-		return
-	}
-	if am, ok := ctx.Map.Get(*s.model.ServiceContent.AuthorizationManager).(*authorization); ok {
-		ctx.WithLock(am, func() { am.forget(gone) })
-	}
-}
-
 // kbSummary is a disk's capacity as vcsim describes it: "1,048,576 KB".
 func kbSummary(kb int64) string {
 	digits := strconv.FormatInt(kb, 10)
@@ -1150,6 +1153,74 @@ func (l *Life) hostsChanged(edited []*ClusterRefs, live Live) {
 		l.vms[refs.Cluster.Key] = idx
 		l.off[refs.Cluster.Key] = offs
 		l.restoreCluster(ctx, refs, live, off, maint)
+	}
+}
+
+// powerChanged brings Activity's record of which VMs are off in step with
+// the VMs, on the clusters the edit did not reshape (those it did were
+// restored from the VMs already), and recounts a cluster whose record
+// changed: a tool's power change, which a rebuild reads the same way.
+func (l *Life) powerChanged(edited []*ClusterRefs) {
+	ctx := l.as("")
+	reshaped := map[*ClusterRefs]bool{}
+	for _, refs := range edited {
+		reshaped[refs] = true
+	}
+	for _, refs := range l.s.Clusters {
+		if reshaped[refs] {
+			continue
+		}
+		key := refs.Cluster.Key
+		changed := false
+		for name, lv := range l.vms[key] {
+			obj, ok := l.reg.Get(lv.ref).(*simulator.VirtualMachine)
+			if !ok {
+				continue
+			}
+			var off bool
+			ctx.WithLock(obj, func() { off = obj.Runtime.PowerState == types.VirtualMachinePowerStatePoweredOff })
+			if off != l.off[key][name] {
+				changed = true
+				if off {
+					if l.off[key] == nil {
+						l.off[key] = map[string]bool{}
+					}
+					l.off[key][name] = true
+				} else {
+					delete(l.off[key], name)
+				}
+			}
+		}
+		if changed {
+			l.counts(ctx, refs)
+		}
+	}
+}
+
+// emptyDatacenterNetworks gives a datacenter the edit left with no cluster
+// the network list a build gives one: its network folder's networks,
+// switch and portgroups, in order. (When hosts join the switch, vcsim
+// appends to a list that shares the datacenter's, which a build with
+// clusters keeps, and an edit that keeps clusters keeps too.)
+func (s *Simulator) emptyDatacenterNetworks(ctx *simulator.Context) {
+	for dc, refs := range s.dcs {
+		if len(dc.Clusters) > 0 {
+			continue
+		}
+		var list []types.ManagedObjectReference
+		ctx.WithLock(refs.netFolder, func() {
+			for _, ref := range refs.netFolder.ChildEntity {
+				switch ref.Type {
+				case "Network", "DistributedVirtualSwitch", "VmwareDistributedVirtualSwitch", "DistributedVirtualPortgroup":
+					list = append(list, ref)
+				}
+			}
+		})
+		ctx.WithLock(refs.dc, func() {
+			if !slices.Equal(list, refs.dc.Network) {
+				ctx.Map.Update(ctx, refs.dc, []types.PropertyChange{{Name: "network", Val: list}})
+			}
+		})
 	}
 }
 

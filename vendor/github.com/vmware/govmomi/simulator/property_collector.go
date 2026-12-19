@@ -611,6 +611,19 @@ func collect(ctx *Context, r *types.RetrievePropertiesEx) (*types.RetrieveResult
 func (pc *PropertyCollector) CreateFilter(ctx *Context, c *types.CreateFilter) soap.HasFault {
 	body := &methods.CreateFilterBody{}
 
+	// Local change: an object the filter names that does not exist is a
+	// fault of the filter's creation, unless the spec asks for missing
+	// objects to be reported; its later collections skip an object that
+	// is removed (see PropertyFilter.collect).
+	if isFalse(c.Spec.ReportMissingObjectsInResults) {
+		for _, o := range c.Spec.ObjectSet {
+			if _, ok := getObject(ctx, o.Obj); !ok {
+				body.Fault_ = Fault("", &types.ManagedObjectNotFound{Obj: o.Obj})
+				return body
+			}
+		}
+	}
+
 	filter := &PropertyFilter{
 		pc:   pc,
 		refs: make(map[types.ManagedObjectReference]struct{}),
@@ -1360,16 +1373,25 @@ func (pc *PropertyCollector) waitRound(ctx *Context, wait context.Context, body 
 		resynced, sent := filter.update(ctx, &undo)
 		fu := types.PropertyFilterUpdate{Filter: f}
 
+		// what the filter had sent: a resync has just forgotten it
+		had := filter.refs
+		if resynced {
+			had = sent
+		}
 		gone := types.PropertyFilterUpdate{Filter: f}
+		left := make(map[types.ManagedObjectReference]bool)
 		for _, update := range updates {
-			if _, back := lastLeave[update.Obj]; update.Kind != types.ObjectUpdateKindLeave || !back {
+			if _, back := lastLeave[update.Obj]; update.Kind != types.ObjectUpdateKindLeave || !back || left[update.Obj] {
 				continue
 			}
-			if _, ok := filter.refs[update.Obj]; !ok {
+			if _, ok := had[update.Obj]; !ok {
 				continue
 			}
-			delete(filter.refs, update.Obj)
-			undo.add(func() { filter.refs[update.Obj] = struct{}{} })
+			left[update.Obj] = true
+			if !resynced {
+				delete(filter.refs, update.Obj)
+				undo.add(func() { filter.refs[update.Obj] = struct{}{} })
+			}
 			gone.ObjectSet = append(gone.ObjectSet, update)
 		}
 		if len(gone.ObjectSet) != 0 {

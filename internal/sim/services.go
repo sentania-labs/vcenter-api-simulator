@@ -552,6 +552,9 @@ func (h *handler) datastoreFetch(w http.ResponseWriter, r *http.Request, body []
 		return false
 	}
 	var value any
+	// under the gate, as the request would read it: an edit made in place
+	// points a datastore's address elsewhere while it makes VMs
+	h.sim.gate.RLock()
 	h.registry.WithLock(&simulator.Context{}, ds, func() {
 		if req.texts[0] == "info.url" {
 			value = ds.Summary.Url
@@ -565,6 +568,7 @@ func (h *handler) datastoreFetch(w http.ResponseWriter, r *http.Request, body []
 			value = ds.Info
 		}
 	})
+	h.sim.gate.RUnlock()
 	encodeSOAP(w, http.StatusOK, struct {
 		XMLName   xml.Name      `xml:"urn:vim25 FetchResponse"`
 		Returnval types.AnyType `xml:"returnval,typeattr"`

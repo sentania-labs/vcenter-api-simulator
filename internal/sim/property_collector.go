@@ -406,6 +406,13 @@ func withCeiling(req *types.WaitForUpdatesEx) *types.WaitForUpdatesEx {
 
 func shapeResponse(ctx *simulator.Context, response soap.HasFault) soap.HasFault {
 	if body, ok := response.(*methods.WaitForUpdatesExBody); ok && body.Res != nil {
+		// a wait is not gated as a request is, and shaping reads objects
+		// again (a datastore's address): under the gate its rounds take,
+		// so that it never reads an edit made in place half made
+		if gate := ctx.Map.RoundGate; gate != nil {
+			gate.Lock()
+			defer gate.Unlock()
+		}
 		shapeUpdates(ctx, body.Res.Returnval)
 	}
 	return response

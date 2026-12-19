@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/vmware/govmomi/object"
 	"github.com/vmware/govmomi/property"
+	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/methods"
 	"github.com/vmware/govmomi/vim25/mo"
@@ -116,29 +118,17 @@ func TestInPlaceEditsMatchRebuild(t *testing.T) {
 				b := newCtlAt(t, size.sc(t), dirB, "h", clk.now)
 				// a tool is signed in to each, as one would be
 				ca, _ := dumpClient(t, a)
-				// and has given permissions on every cluster and host
-				grantAll(t, a, ca)
-				was := a.applied().sim
+				wasA, wasB := a.applied().sim, b.applied().sim
 				e.run(t, a)
 				withRebuild(func() { e.run(t, b) })
-				if a.applied().sim != was {
+				if a.applied().sim != wasA {
 					t.Errorf("%s rebuilt the vCenter; it is to be made in place", e.name)
 				}
-				if b.applied().sim == was {
+				if b.applied().sim == wasB {
 					t.Fatal("the rebuild path did not rebuild")
 				}
 				if _, err := methods.GetCurrentTime(context.Background(), ca); err != nil {
 					t.Errorf("the tool's session did not survive %s: %v", e.name, err)
-				}
-				// what was removed keeps no permission
-				all, err := methods.RetrieveAllPermissions(context.Background(), ca, &types.RetrieveAllPermissions{This: *ca.ServiceContent.AuthorizationManager})
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, p := range all.Returnval {
-					if p.Entity != nil && a.applied().sim.Get(*p.Entity) == nil {
-						t.Errorf("a permission on %s, which %s removed, is still listed", *p.Entity, e.name)
-					}
 				}
 				da := dumpVC(t, a, since)
 				db := dumpVC(t, b, since)
@@ -194,14 +184,15 @@ func dumpClient(t *testing.T, c *Controller) (*vim25.Client, string) {
 }
 
 var (
-	dumpStampRE   = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)`)
-	dumpChangeRE  = regexp.MustCompile(`<changeVersion>\d+</changeVersion>`)
-	dumpScratchRE = regexp.MustCompile(`/(vcsimulator|govcsim)-\d+`)
-	dumpListenRE  = regexp.MustCompile(`127\.0\.0\.1:\d+`)
-	dumpWall      = "WALL-CLOCK"
-	// a host's and a VM's boot time and uptime, and when a VM's storage
-	// figures were taken, as a build sets them from the clock
-	dumpBuiltRE = regexp.MustCompile(`<(bootTime|uptime|uptimeSeconds|timestamp)>[^<]*</(?:bootTime|uptime|uptimeSeconds|timestamp)>`)
+	// the properties whose value a vCenter takes from the wall clock when
+	// it makes or changes something: an extension's heartbeat, an alarm's
+	// and a customization's last change, a VM's configuration change, a
+	// host certificate's expiry, when a datastore's and a VM's storage
+	// figures were read
+	dumpStampRE  = regexp.MustCompile(`<(lastHeartbeatTime|lastModifiedTime|lastUpdateTime|modified|notAfter|timestamp)>([^<]*)</(?:lastHeartbeatTime|lastModifiedTime|lastUpdateTime|modified|notAfter|timestamp)>`)
+	dumpChangeRE = regexp.MustCompile(`<changeVersion>\d+</changeVersion>`)
+	dumpBootRE   = regexp.MustCompile(`<bootTime>([^<]*)</bootTime>`)
+	dumpWall     = "WALL-CLOCK"
 )
 
 // historyProperties are what records the history of a vCenter rather than
@@ -214,13 +205,19 @@ var historyProperties = map[string]bool{
 }
 
 // dumpVC reads every property of every object of the controller's vCenter
-// as a client reads it: RetrievePropertiesEx over /sdk with all set. Values
-// that record the wall clock, read after since, are replaced by a marker,
-// so that they compare equal wherever both sides have one; every other
-// value is kept as it is.
-func dumpVC(t *testing.T, c *Controller, since time.Time, clockMoved ...bool) map[string]string {
+// as a client reads it: RetrievePropertiesEx over /sdk with all set. A few
+// named values are replaced by a marker, so that they compare equal where
+// both sides have one: the wall-clock stamps above when read after since;
+// the directories and addresses that are this run's (behind the
+// datastores, vcsim's own, the one the dump reads through); and, when
+// builds are given, what a build at one of those moments stamps, which a
+// rebuild at a later moment stamps later: a host's or VM's boot time (the
+// build's clock less whole hours, as shapeHostRuntime and shapeVM count
+// them), the uptime that follows from it, and when a VM's storage figures
+// were set. Every other value is kept as it is.
+func dumpVC(t *testing.T, c *Controller, since time.Time, builds ...time.Time) map[string]string {
 	t.Helper()
-	client, _ := dumpClient(t, c)
+	client, url := dumpClient(t, c)
 	ctx := context.Background()
 	refs := c.applied().sim.References()
 	sort.Slice(refs, func(i, j int) bool {
@@ -229,11 +226,48 @@ func dumpVC(t *testing.T, c *Controller, since time.Time, clockMoved ...bool) ma
 		}
 		return refs[i].Value < refs[j].Value
 	})
-	tmp := os.TempDir()
+	home := simHome(t, c)
+	listen := strings.TrimPrefix(url, "http://")
+	// vcsim's own directory and address, which it shows as settings
+	setting := func(name string) string {
+		opts, err := methods.QueryOptions(ctx, client, &types.QueryOptions{This: *client.ServiceContent.Setting, Name: name})
+		if err != nil || len(opts.Returnval) != 1 {
+			t.Fatalf("%s: %v", name, err)
+		}
+		v, _ := opts.Returnval[0].GetOptionValue().Value.(string)
+		if v == "" {
+			t.Fatalf("%s is not set", name)
+		}
+		return v
+	}
+	vcsimHome, vcsimURL := setting("vcsim.home"), setting("vcsim.server.url")
+	now := c.now()
+	built := func(v string) bool {
+		at, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil {
+			return false
+		}
+		for _, b := range builds {
+			d := b.Sub(at)
+			if d >= 24*time.Hour && d < 264*time.Hour && d%time.Hour == 0 {
+				return true
+			}
+		}
+		return false
+	}
 	norm := func(s string) string {
 		s = dumpStampRE.ReplaceAllStringFunc(s, func(v string) string {
-			if at, err := time.Parse(time.RFC3339Nano, v); err == nil && at.After(since) {
-				return dumpWall
+			m := dumpStampRE.FindStringSubmatch(v)
+			at, err := time.Parse(time.RFC3339Nano, m[2])
+			if err != nil {
+				return v
+			}
+			if at.After(since) {
+				return "<" + m[1] + ">" + dumpWall + "</" + m[1] + ">"
+			}
+			// when a VM's storage figures were set: by a build, at its moment
+			if m[1] == "timestamp" && slices.ContainsFunc(builds, at.Equal) {
+				return "<timestamp>BUILD-CLOCK</timestamp>"
 			}
 			return v
 		})
@@ -243,15 +277,25 @@ func dumpVC(t *testing.T, c *Controller, since time.Time, clockMoved ...bool) ma
 			}
 			return v
 		})
-		if len(clockMoved) > 0 && clockMoved[0] {
-			// what records when the vCenter was built: the simulator's
-			// clock then, which in service is the wall clock, so a
-			// rebuild later reads later; present on both sides
-			s = dumpBuiltRE.ReplaceAllString(s, "<$1>BUILD-CLOCK</$1>")
+		// a host's or VM's uptime is the clock less its boot time: when
+		// that boot time is a build's, the uptime follows it
+		if m := dumpBootRE.FindStringSubmatch(s); m != nil && built(m[1]) {
+			boot, _ := time.Parse(time.RFC3339Nano, m[1])
+			up := strconv.FormatInt(int64(now.Sub(boot)/time.Second), 10)
+			for _, name := range []string{"uptime", "uptimeSeconds"} {
+				s = strings.ReplaceAll(s, "<"+name+">"+up+"</"+name+">", "<"+name+">SINCE-BUILD-CLOCK</"+name+">")
+			}
 		}
-		s = strings.ReplaceAll(s, tmp, "TMP")
-		s = dumpScratchRE.ReplaceAllString(s, "/$1-N")
-		return dumpListenRE.ReplaceAllString(s, "LISTEN")
+		s = dumpBootRE.ReplaceAllStringFunc(s, func(v string) string {
+			if built(dumpBootRE.FindStringSubmatch(v)[1]) {
+				return "<bootTime>BUILD-CLOCK</bootTime>"
+			}
+			return v
+		})
+		s = strings.ReplaceAll(s, home, "HOME")
+		s = strings.ReplaceAll(s, vcsimHome, "VCSIM-HOME")
+		s = strings.ReplaceAll(s, vcsimURL, "VCSIM-URL")
+		return strings.ReplaceAll(s, listen, "LISTEN")
 	}
 	out := map[string]string{}
 	// the objects /vsanHealth serves, which /sdk does not read
@@ -293,6 +337,31 @@ func dumpVC(t *testing.T, c *Controller, since time.Time, clockMoved ...bool) ma
 			b, _ := xml.Marshal(m)
 			out[key+" (missing) "+m.Path] = norm(string(b))
 		}
+	}
+	return out
+}
+
+// simHome is the directory the controller's vCenter keeps its datastores
+// in.
+func simHome(t *testing.T, c *Controller) string {
+	t.Helper()
+	ds, ok := c.applied().sim.Get(c.applied().sim.Clusters[0].Datastore).(*simulator.Datastore)
+	if !ok {
+		t.Fatal("no datastore")
+	}
+	return filepath.Dir(ds.Info.GetDatastoreInfo().Url)
+}
+
+// withoutTaskHistory is a dump without the tasks the vCenter lists, and
+// what lists them: a rebuild starts that history again, where a vCenter
+// changed in place keeps it, for ten minutes after each task ends.
+func withoutTaskHistory(m map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range m {
+		if strings.HasPrefix(k, "Task:") || strings.HasSuffix(k, " recentTask") {
+			continue
+		}
+		out[k] = v
 	}
 	return out
 }
@@ -529,7 +598,7 @@ func encodeVal(t *testing.T, v any) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dumpChangeRE.ReplaceAllString(string(b), "")
+	return string(b)
 }
 
 // compareSeen requires what a tool holds from its updates to be what a
@@ -561,20 +630,30 @@ func TestInPlaceEditSequenceMatchesRebuild(t *testing.T) {
 	a := newCtlAt(t, pair(t), dirA, "h", clk.now)
 	b := newCtlAt(t, pair(t), dirB, "h", clk.now)
 	step := 0
+	// the moments each side built hosts and VMs: the start, then each edit
+	builds := []time.Time{clk.now()}
 	both := func(f func(c *Controller)) {
-		was := a.applied().sim
+		wasA, wasB := a.applied().sim, b.applied().sim
 		f(a)
-		if a.applied().sim != was {
+		if a.applied().sim != wasA {
 			t.Errorf("step %d rebuilt the vCenter; it is to be made in place", step)
 		}
 		step++
 		withRebuild(func() { f(b) })
-	}
-	both(func(c *Controller) {
-		if _, err := c.ActivityStart(true); err != nil {
-			t.Fatal(err)
+		if b.applied().sim == wasB {
+			t.Fatalf("step %d: the rebuild path did not rebuild", step)
 		}
-	})
+		builds = append(builds, clk.now())
+		// at once, as a tool reads it straight after the edit: everything
+		// but the task history a rebuild starts again
+		compareDumps(t, "in place", withoutTaskHistory(dumpVC(t, a, since, builds...)), "rebuilt", withoutTaskHistory(dumpVC(t, b, since, builds...)))
+	}
+	if _, err := a.ActivityStart(true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ActivityStart(true); err != nil {
+		t.Fatal(err)
+	}
 	tick := func(minutes int) {
 		for i := 0; i < minutes; i++ {
 			clk.add(time.Minute)
@@ -608,7 +687,8 @@ func TestInPlaceEditSequenceMatchesRebuild(t *testing.T) {
 		must(t, c, "add-cluster", nil, map[string]any{"count": 1, "hosts": 4, "vms": 2})
 	})
 	tick(2)
-	both(func(c *Controller) { resize(c, "dc-01/cluster-02", "cluster-02-vm-003", 6, 12288) })
+	resize(a, "dc-01/cluster-02", "cluster-02-vm-003", 6, 12288)
+	resize(b, "dc-01/cluster-02", "cluster-02-vm-003", 6, 12288)
 	both(func(c *Controller) {
 		must(t, c, "add-hosts", map[string]string{"cluster": "dc-01/cluster-02"}, map[string]any{"n": 2})
 	})
@@ -630,18 +710,18 @@ func TestInPlaceEditSequenceMatchesRebuild(t *testing.T) {
 	// a rebuild forgets the tasks vCenter lists for ten minutes after they
 	// end, which the vCenter changed in place keeps: Activity stops, and
 	// the comparison waits until they are gone from both
-	both(func(c *Controller) {
+	for _, c := range []*Controller{a, b} {
 		if _, err := c.ActivityStop(true); err != nil {
 			t.Fatal(err)
 		}
-	})
+	}
 	tick(11)
-	da := dumpVC(t, a, since, true)
-	compareDumps(t, "in place", da, "rebuilt", dumpVC(t, b, since, true))
+	da := dumpVC(t, a, since, builds...)
+	compareDumps(t, "in place", da, "rebuilt", dumpVC(t, b, since, builds...))
 	compareSaved(t, dirA, dirB)
 	a.Close()
 	r := newCtlAt(t, pair(t), dirA, "h", clk.now)
-	compareDumps(t, "in place", da, "restarted", dumpVC(t, r, since, true))
+	compareDumps(t, "in place", da, "restarted", dumpVC(t, r, since, append(builds, clk.now())...))
 }
 
 // vmRef is the reference of a cluster's VM, by its short name.

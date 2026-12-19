@@ -7,6 +7,7 @@ package vsanhealth
 
 import (
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/vmware/govmomi/simulator"
@@ -30,6 +31,9 @@ type Env struct {
 	// come and go after it get and lose their extended vSAN system there.
 	vsan *simulator.Registry
 
+	// mu guards the three lookups below: an edit made in place changes
+	// them while a request resolves its target before it is gated.
+	mu       sync.RWMutex
 	clusters map[vim25types.ManagedObjectReference]*topology.Cluster
 	hosts    map[vim25types.ManagedObjectReference]hostEntry
 	hostRefs map[*topology.Host]vim25types.ManagedObjectReference
@@ -54,13 +58,21 @@ func NewEnv(t *topology.Topology, c *catalog.Catalog) *Env {
 
 // RegisterCluster records the MoRef vcsim assigned to a cluster.
 func (e *Env) RegisterCluster(ref vim25types.ManagedObjectReference, c *topology.Cluster) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.clusters[ref] = c
 }
 
-// RegisterHost records the MoRef vcsim assigned to a host.
+// RegisterHost records the MoRef vcsim assigned to a host. A host
+// registered again (its cluster's next generation) replaces its entry.
 func (e *Env) RegisterHost(ref vim25types.ManagedObjectReference, c *topology.Cluster, h *topology.Host) {
+	e.mu.Lock()
+	if was, ok := e.hosts[ref]; ok && was.host != h {
+		delete(e.hostRefs, was.host)
+	}
 	e.hosts[ref] = hostEntry{host: h, cluster: c}
 	e.hostRefs[h] = ref
+	e.mu.Unlock()
 	if e.vsan != nil {
 		e.vsan.Put(&HostSystemEx{ManagedObjectReference: systemExRef(ref), env: e, cluster: c})
 	}
@@ -86,20 +98,28 @@ func (e *Env) References() []vim25types.ManagedObjectReference {
 // Unregister forgets a cluster and its hosts, removed from the running
 // vCenter.
 func (e *Env) Unregister(ref vim25types.ManagedObjectReference, hosts []vim25types.ManagedObjectReference) {
+	e.mu.Lock()
 	delete(e.clusters, ref)
+	var gone []vim25types.ManagedObjectReference
 	for _, h := range hosts {
 		if entry, ok := e.hosts[h]; ok {
 			delete(e.hostRefs, entry.host)
 			delete(e.hosts, h)
-			if e.vsan != nil {
-				e.vsan.Remove(&simulator.Context{}, systemExRef(h))
-			}
+			gone = append(gone, h)
+		}
+	}
+	e.mu.Unlock()
+	if e.vsan != nil {
+		for _, h := range gone {
+			e.vsan.Remove(&simulator.Context{}, systemExRef(h))
 		}
 	}
 }
 
 // clusterByValue resolves a cluster MoRef value.
 func (e *Env) clusterByValue(value string) *topology.Cluster {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	return e.clusters[vim25types.ManagedObjectReference{Type: "ClusterComputeResource", Value: value}]
 }
 
@@ -108,13 +128,24 @@ func (e *Env) Cluster(ref *vim25types.ManagedObjectReference) *topology.Cluster 
 	if ref == nil {
 		return nil
 	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	return e.clusters[*ref]
 }
 
 // Host resolves a host MoRef.
 func (e *Env) Host(ref vim25types.ManagedObjectReference) (*topology.Host, *topology.Cluster) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	h := e.hosts[ref]
 	return h.host, h.cluster
+}
+
+// hostRef is the MoRef vcsim assigned to a host.
+func (e *Env) hostRef(h *topology.Host) vim25types.ManagedObjectReference {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.hostRefs[h]
 }
 
 // Refs of the managed objects, as the management pack's bindings name them.
@@ -143,9 +174,11 @@ func Install(s *simulator.Service, env *Env) {
 	r.Put(&StretchSystem{ManagedObjectReference: StretchSystemRef, env: env})
 	r.Put(&IscsiSystem{ManagedObjectReference: IscsiSystemRef, env: env})
 	r.Put(&CapabilitySystem{ManagedObjectReference: CapabilitySystemRef, env: env})
+	env.mu.RLock()
 	for ref, entry := range env.hosts {
 		r.Put(&HostSystemEx{ManagedObjectReference: systemExRef(ref), env: env, cluster: entry.cluster})
 	}
+	env.mu.RUnlock()
 	env.vsan = r
 	s.RegisterSDK(r)
 }

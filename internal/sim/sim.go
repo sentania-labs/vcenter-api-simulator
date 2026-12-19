@@ -128,6 +128,11 @@ type Simulator struct {
 	tasks    *taskWaiter
 	registry *registry.Registry
 
+	// toolWrite is the first change a tool made that a rebuild does not
+	// keep (see keptWrite), under writeMu.
+	writeMu   sync.Mutex
+	toolWrite string
+
 	// closed is closed by Close, ending parked collector waits.
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -1399,12 +1404,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, h.cat.VsanServiceVersions)
 	default:
 		next := http.Handler(h.mux)
+		// a wait: not gated, and not a write (decided once, after the body
+		// is read: it decodes a body that can be large)
+		free := false
 		if r.Method == http.MethodPost && (strings.HasPrefix(r.URL.Path, "/sdk") || strings.HasPrefix(r.URL.Path, "/vsanHealth")) {
 			body, err := serve.Body(r)
 			if err != nil {
 				serve.BodyError(w, err)
 				return
 			}
+			free = ungated(r)
 			if strings.HasPrefix(r.URL.Path, "/sdk") && bytes.Contains(body, []byte("SessionManager")) {
 				h.accessMu.RLock()
 				defer h.accessMu.RUnlock()
@@ -1422,6 +1431,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case strings.HasPrefix(r.URL.Path, "/sdk"):
 				defer h.noteLogins(w)
+				if !free {
+					if op := writeOperation(body); !keptWrite(op, body) {
+						// a change a rebuild does not keep: what is edited in
+						// place from now on would keep it, so it is rebuilt
+						// instead (see Simulator.checkEdit)
+						written := &writeStatus{ResponseWriter: w}
+						w = written
+						defer func() {
+							if written.ok() {
+								h.sim.noteToolWrite(op)
+							}
+						}()
+					}
+				}
 				if bytes.Contains(body, []byte("LoginBySessionTicket")) && soapOperation(body) == "LoginBySessionTicket" {
 					invalidTicket(w)
 					return
@@ -1435,7 +1458,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						request := summaryExFetch(original)
 						inner.Body, inner.ContentLength = io.NopCloser(bytes.NewReader(request)), int64(len(request))
 						read := &fetchShape{ResponseWriter: w}
+						// after the request let go of the gate: this read
+						// takes it again
+						h.sim.gate.RLock()
 						h.mux.ServeHTTP(read, inner)
+						h.sim.gate.RUnlock()
 						if read.status == 0 {
 							read.status = http.StatusOK
 						}
@@ -1472,7 +1499,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if soapCall && !ungated(r) {
+		if soapCall && !free {
 			h.sim.gate.RLock()
 			defer h.sim.gate.RUnlock()
 		}
@@ -1581,17 +1608,22 @@ func (h *handler) readOnlyRequest(r *http.Request, body []byte) bool {
 	if h.role(user) != "read-only" {
 		return false
 	}
-	op := soapOperation(body)
+	return !readOperation(soapOperation(body))
+}
+
+// readOperation reports an operation that changes nothing in the
+// inventory: a read, a session's own, or a collector's or view's.
+func readOperation(op string) bool {
 	for _, prefix := range []string{"Retrieve", "Query", "Fetch", "Find", "Has", "List", "Search", "Get", "VsanPerfQuery", "VsanPerfGet", "VsanQuery", "VsanGet", "VsanClusterGet", "VsanHealthQuery", "VsanHealthGet", "VsanHealthIs", "VsanVitGet", "VsanVitQuery"} {
 		if strings.HasPrefix(op, prefix) {
-			return false
+			return true
 		}
 	}
 	switch op {
 	case "DataProviderQuery", "Login", "LoginByToken", "Logout", "CurrentTime", "SessionIsActive", "ContinueRetrievePropertiesEx", "CancelRetrievePropertiesEx", "CreateContainerView", "CreateListView", "ModifyListView", "ResetListView", "DestroyView", "WaitForUpdates", "WaitForUpdatesEx", "CancelWaitForUpdates", "CreateFilter", "CreatePropertyCollector", "DestroyPropertyFilter", "DestroyPropertyCollector", "CreateCollectorForEvents", "CreateCollectorForTasks", "ReadNextEvents", "ReadNextTasks", "ReadPreviousEvents", "ReadPreviousTasks", "DestroyCollector", "ResetCollector", "RewindCollector", "SetCollectorPageSize":
-		return false
+		return true
 	}
-	return true
+	return false
 }
 
 // soapOperation follows the same Envelope and deferred Body decoding as
