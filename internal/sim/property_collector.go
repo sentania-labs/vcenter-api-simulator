@@ -334,19 +334,7 @@ func (p *propertyCollector) WaitForUpdates(ctx *simulator.Context, req *types.Wa
 // WaitForUpdatesEx numbers what the client sees as vCenter does (capture
 // in #58). vcsim only tells an empty version from any other and answers
 // '-' and then 'P' on every page; versionState translates both ways.
-//
-// A page version (one with "_") is single use, as the API has it: the last
-// page delivered can be continued by one call, and a page of the latest
-// paged set that was continued already, or that another call is
-// continuing, is InvalidCollectorVersion. vcsim hands its pending page to
-// whichever call arrives first, so the caller following its versions would
-// miss the page another call took. A page version this collector did not
-// issue is treated as current, as before.
 func (p *propertyCollector) WaitForUpdatesEx(ctx *simulator.Context, req *types.WaitForUpdatesEx) soap.HasFault {
-	claimed, stale := p.versions.claim(req.Version)
-	if stale {
-		return &methods.WaitForUpdatesExBody{Fault_: simulator.Fault("", new(types.InvalidCollectorVersion))}
-	}
 	inner := *req
 	if inner.Version != "" {
 		inner.Version = "-"
@@ -355,8 +343,6 @@ func (p *propertyCollector) WaitForUpdatesEx(ctx *simulator.Context, req *types.
 	if body, ok := response.(*methods.WaitForUpdatesExBody); ok && body.Fault_ == nil && body.Res != nil && body.Res.Returnval != nil {
 		set := body.Res.Returnval
 		set.Version = p.versions.next(req.Version == "", set.Truncated != nil && *set.Truncated)
-	} else if claimed {
-		p.versions.unclaim() // no page delivered: the version can be sent again
 	}
 	return response
 }
@@ -637,44 +623,6 @@ type versionState struct {
 	first bool   // the open set began with an empty version
 	base  string // the open set's page prefix
 	pages int    // pages of the open set delivered; 0: no open set
-	// claimed is set while a call continues the last page delivered.
-	claimed bool
-	// The latest set delivered in pages: its prefix and how many pages.
-	pagedBase string
-	paged     int
-}
-
-// claim looks at the version a wait sent. The last page delivered, which
-// no other call is continuing, is claimed for this call; a page of the
-// latest paged set that was continued, or is being continued, is stale.
-// Any other version is neither.
-func (v *versionState) claim(version string) (claimed, stale bool) {
-	base, n, ok := strings.Cut(version, "_")
-	if !ok {
-		return false, false
-	}
-	page, err := strconv.Atoi(n)
-	if err != nil {
-		return false, false
-	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.pages > 0 && base == v.base && page == v.pages && !v.claimed {
-		v.claimed = true
-		return true, false
-	}
-	if v.paged > 0 && base == v.pagedBase && page >= 1 && page <= v.paged {
-		return false, true
-	}
-	return false, false
-}
-
-// unclaim lets the last page delivered be continued again, after a call
-// that claimed it delivered nothing.
-func (v *versionState) unclaim() {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.claimed = false
 }
 
 // next returns the version of a delivered set and records it. first is a
@@ -682,7 +630,6 @@ func (v *versionState) unclaim() {
 func (v *versionState) next(first, truncated bool) string {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.claimed = false // a delivered set ends any continuation
 	if first {
 		v.pages = 0 // an empty version restarts the snapshot
 	}
@@ -695,7 +642,6 @@ func (v *versionState) next(first, truncated bool) string {
 	}
 	if truncated {
 		v.pages++
-		v.pagedBase, v.paged = v.base, v.pages
 		return v.base + "_" + strconv.Itoa(v.pages)
 	}
 	v.pages = 0

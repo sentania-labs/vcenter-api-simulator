@@ -108,6 +108,19 @@ func (m *SessionManager) putSession(s Session) {
 	m.sessions[s.Key] = s
 }
 
+// refreshSession stores s, the activity of a session in use, only if the
+// session still exists, under the lock that deletes it, and reports whether
+// it did. Local change: an ended session cannot be put back.
+func (m *SessionManager) refreshSession(s Session) bool {
+	sessionMutex.Lock()
+	defer sessionMutex.Unlock()
+	if _, ok := m.sessions[s.Key]; !ok {
+		return false
+	}
+	m.sessions[s.Key] = s
+	return true
+}
+
 func (s *SessionManager) Authenticate(u url.URL, req *types.Login) bool {
 	if u.User == nil || u.User == DefaultLogin {
 		return req.UserName != "" && req.Password != ""
@@ -462,7 +475,15 @@ func (c *Context) SetSession(session Session, login bool) {
 	session.CallCount++
 
 	m := c.sessionManager()
-	m.putSession(session)
+	if login {
+		m.putSession(session)
+	} else if !m.refreshSession(session) {
+		// Local change: the session ended after the request looked it up.
+		// Storing it again put an ended session back, with its call able
+		// to register listeners that nothing would remove. The request
+		// goes on without a session.
+		return
+	}
 	c.Session = &session
 
 	if login {

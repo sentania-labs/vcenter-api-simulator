@@ -349,8 +349,7 @@ reapply each if upstream still needs it and run the tests it names:
   filter that had been destroyed. Now `PropertyCollector.round` serializes
   the pending pages, the first collection and each round of the wait loop
   (`takePending`, `waitRound`; never held while a wait sleeps), so a page goes
-  to one wait only (and, since "A pending page stays with its set" below, only
-  to the call that continues the set). `mu` guards the filter list's writers (`CreateFilter`,
+  to one wait only. `mu` guards the filter list's writers (`CreateFilter`,
   `DestroyPropertyFilter`, `Filters`, `RenameFilter`). `ownFilters` skips a
   listed filter that is gone or belongs to another collector. Every wait
   registers its own cancel (`addCancel`), and `CancelWaitForUpdates` cancels
@@ -429,12 +428,20 @@ reapply each if upstream still needs it and run the tests it names:
   under the lock and removed after it. Test:
   `TestSessionEndsUnderContainerViewReaders`.
 - **A view of an ended session does not listen**
-  (`simulator/view_manager.go`, `CreateContainerView`). The view registered
+  (`simulator/view_manager.go`, `CreateContainerView`;
+  `simulator/session_manager.go`, `SetSession`). The view registered
   itself with `Map.AddHandler`, so a call dispatched before its session ended
   registered it after the session's listeners were removed, for good. It now
   registers through `Context.AddSessionHandler`, and when the session has
-  gone the view is removed and the call answers `NotAuthenticated`. Test:
-  `TestContainerViewOfEndedSessionListensToNothing`.
+  gone the view is removed and the call answers `NotAuthenticated`. A request
+  also put its ended session back: `mapSession` looks the session up and
+  `SetSession` stored its activity in a separate step, so a Logout between
+  them was undone, and the view's registration then saw a live session.
+  `SetSession` now stores an existing session's activity through
+  `refreshSession`, only while the session is still there, under the lock
+  that deletes it; a request whose session ended meanwhile goes on without
+  one. Test: `TestContainerViewOfEndedSessionListensToNothing` (session and
+  listener counts).
 - **A session's first calls share its default collector**
   (`simulator/session_manager.go`, `Session.Get`; `simulator/registry.go`,
   `putFirst`). The per-session instance of the default collector was made by
@@ -444,22 +451,12 @@ reapply each if upstream still needs it and run the tests it names:
   there, under the registry lock, and returns the one registered. Test:
   `TestParallelFirstCallsShareTheDefaultCollector`.
 - **A queued wait of an ended session takes no page**
-  (`simulator/property_collector.go`, `waitEnded`). `waitEnded` also checks
-  the request's session, so a wait whose session logged out while it queued
-  for `round` takes no pending page; the loop answers `RequestCanceled`.
+  (`simulator/property_collector.go`, `waitEnded`, `WaitForUpdatesEx`).
+  `waitEnded` also checks the request's session, so a wait whose session
+  logged out while it queued for `round` takes no pending page; the loop
+  answers `RequestCanceled`, also when the wait's deadline passed while it
+  queued (it answered no update).
   Test: `TestQueuedWaitOfEndedSessionTakesNoPage`.
-- **A pending page stays with its set** (`simulator/property_collector.go`,
-  `waitRound`; `internal/sim/property_collector.go`, `versionState.claim`).
-  A wait already in the loop took the page another call's answer left
-  pending, and the caller following its versions missed it with no fault.
-  `waitRound` now leaves a pending page for the call that continues the set
-  (`firstRound` takes it on arrival) and runs no round while one is pending,
-  since its answer would replace it. In `internal/sim`, a page version is
-  single use: the last page delivered can be continued by one call, and a
-  page version of the latest paged set already continued, or being
-  continued, answers `InvalidCollectorVersion`. A version the collector did
-  not issue is still treated as current. Tests:
-  `TestPendingPageStaysWithItsSet`, `TestConcurrentContinuationsShareNoPage`.
 
 The sixth functional change is in `simulator/copy.go`, a new file, with its
 callers in `simulator/host_system.go` (`NewHostSystem`) and

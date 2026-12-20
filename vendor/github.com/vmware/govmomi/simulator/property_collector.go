@@ -1217,6 +1217,13 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 				body.Res = nil
 			case context.DeadlineExceeded:
 				tracef("%s: WaitForUpdates MaxWaitSeconds exceeded", pc.Self)
+				// Local change: a wait whose session ended while it
+				// queued, and whose deadline passed meanwhile, answers
+				// the session's fault rather than no update.
+				if !ctx.sessionAlive() {
+					body.Fault_ = Fault("", new(types.RequestCanceled))
+					body.Res = nil
+				}
 			}
 
 			return body
@@ -1298,8 +1305,10 @@ func (pc *PropertyCollector) takePending(body *methods.WaitForUpdatesExBody, max
 }
 
 // waitRound applies the updates the listeners collected to the filters and
-// reports whether body holds the wait's answer: updates or a fault. Local
-// change: it was the body of WaitForUpdatesEx's loop; it runs under round.
+// reports whether body holds the wait's answer: updates, a pending page or
+// a fault. Local change: it was the body of WaitForUpdatesEx's loop; it
+// runs under round, and a wait that finds a page another wait left pending
+// answers that page.
 func (pc *PropertyCollector) waitRound(ctx *Context, wait context.Context, body *methods.WaitForUpdatesExBody, set *types.UpdateSet, maxObject int) bool {
 	beforeRound(wait, false)
 	pc.round.Lock()
@@ -1310,12 +1319,8 @@ func (pc *PropertyCollector) waitRound(ctx *Context, wait context.Context, body 
 	if waitEnded(ctx, wait) {
 		return false
 	}
-	// Local change: a page left pending is for the call that continues its
-	// set, which takes it on arrival (firstRound). A wait already in the
-	// loop took it, and the caller following its versions missed it. No
-	// round runs meanwhile: its answer would replace the pending page.
-	if pc.pending != nil {
-		return false
+	if pc.takePending(body, maxObject) {
+		return true
 	}
 
 	filters := pc.ownFilters(ctx)

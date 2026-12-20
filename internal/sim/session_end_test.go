@@ -8,10 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/session"
 	"github.com/vmware/govmomi/simulator"
 	"github.com/vmware/govmomi/vim25"
 	"github.com/vmware/govmomi/vim25/methods"
+	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
 
 	"github.com/sentania/vcenter-api-simulator/internal/sim"
@@ -48,9 +51,29 @@ func answersWithin(d time.Duration, f func()) bool {
 	}
 }
 
+// renameAndWait renames ref and waits for the task to succeed.
+func renameAndWait(ctx context.Context, c *vim25.Client, ref types.ManagedObjectReference, name string) error {
+	task, err := object.NewVirtualMachine(c, ref).Rename(ctx, name)
+	if err != nil {
+		return err
+	}
+	return task.Wait(ctx)
+}
+
+// sessionCount is the number of sessions the SessionManager lists.
+func sessionCount(t *testing.T, c *vim25.Client) int {
+	t.Helper()
+	var sm mo.SessionManager
+	if err := property.DefaultCollector(c).RetrieveOne(context.Background(), *c.ServiceContent.SessionManager, []string{"sessionList"}, &sm); err != nil {
+		t.Fatal(err)
+	}
+	return len(sm.SessionList)
+}
+
 // A session that reads through a ContainerView is ended meanwhile: by an
 // administrator's TerminateSession, and by its own Logout. The end answers,
-// the reader finishes, and another session's task still completes. Ending a
+// the reader finishes, and another session's task still succeeds: one
+// started while the end overlaps the reader, and one started after. Ending a
 // session held the session's registry while it told the views, and a reader
 // held a view while it looked up the session's objects; the deadlock between
 // them stopped every later task and object creation, whoever made it.
@@ -75,7 +98,7 @@ func TestSessionEndsUnderContainerViewReaders(t *testing.T) {
 				view := vmContainerView(t, reader)
 				spec := types.PropertyFilterSpec{ObjectSet: []types.ObjectSpec{throughContainerView(view)},
 					PropSet: []types.PropertySpec{{Type: "VirtualMachine", PathSet: []string{"name", "runtime.powerState"}}}}
-				read, ended := make(chan struct{}), make(chan error, 1)
+				read, ended, overlap := make(chan struct{}), make(chan error, 1), make(chan error, 1)
 				sim.LockedRef(p.sim, view, func() {
 					go func() {
 						defer close(read)
@@ -90,6 +113,9 @@ func TestSessionEndsUnderContainerViewReaders(t *testing.T) {
 						}
 					}()
 					time.Sleep(100 * time.Millisecond) // and so does the end
+					go func() {
+						overlap <- renameAndWait(ctx, p.client, p.vms[1], fmt.Sprintf("session-end-overlap-%s-%d", how, round))
+					}()
 				})
 				var err error
 				if !answersWithin(10*time.Second, func() { err = <-ended }) {
@@ -102,8 +128,19 @@ func TestSessionEndsUnderContainerViewReaders(t *testing.T) {
 				if !answersWithin(10*time.Second, func() { <-read }) {
 					stuck("round %d: the reader did not finish in 10 s", round)
 				}
-				if !answersWithin(10*time.Second, func() { rename(t, p.client, p.vms[0], fmt.Sprintf("session-end-%s-%d", how, round)) }) {
-					stuck("round %d: another session's rename did not complete in 10 s", round)
+				if !answersWithin(10*time.Second, func() { err = <-overlap }) {
+					stuck("round %d: another session's rename, started during the end, did not finish in 10 s", round)
+				}
+				if err != nil {
+					t.Fatalf("round %d: another session's rename, started during the end: %v", round, err)
+				}
+				if !answersWithin(10*time.Second, func() {
+					err = renameAndWait(ctx, p.client, p.vms[0], fmt.Sprintf("session-end-%s-%d", how, round))
+				}) {
+					stuck("round %d: another session's rename did not finish in 10 s", round)
+				}
+				if err != nil {
+					t.Fatalf("round %d: another session's rename: %v", round, err)
 				}
 			}
 		})
@@ -112,11 +149,14 @@ func TestSessionEndsUnderContainerViewReaders(t *testing.T) {
 
 // A CreateContainerView that was dispatched before its session ended does
 // not register its view after the session's listeners were removed: the
-// view would hear of every object created from then on, for good.
+// view would hear of every object created from then on, for good. Nor does
+// the request put its ended session back: storing the session's activity
+// did, after Logout had removed it.
 func TestContainerViewOfEndedSessionListensToNothing(t *testing.T) {
 	p := startPaging(t)
 	ctx := context.Background()
 	listeners := sim.HandlerCount(p.sim)
+	sessions := sessionCount(t, p.client)
 	for i := 0; i < 300; i++ {
 		c, _ := secondSession(t, p.env)
 		var wg sync.WaitGroup
@@ -131,6 +171,9 @@ func TestContainerViewOfEndedSessionListensToNothing(t *testing.T) {
 			}
 		})
 		wg.Wait()
+	}
+	if n := sessionCount(t, p.client); n != sessions {
+		t.Errorf("%d sessions after 300 sessions ended while creating a view, want the %d from before", n, sessions)
 	}
 	if n := sim.HandlerCount(p.sim); n != listeners {
 		t.Fatalf("%d update listeners after 300 sessions ended while creating a view, want the %d from before", n, listeners)
@@ -248,113 +291,57 @@ func addObjects(seen map[types.ManagedObjectReference]bool, set *types.UpdateSet
 
 // A wait that was queued for the collector's round when its session logged
 // out takes no page: it answers RequestCanceled, the fault the API gives for
-// a session closed after the call was received.
+// a session closed after the call was received. So does one whose deadline
+// also passed while it queued, instead of answering no update.
 func TestQueuedWaitOfEndedSessionTakesNoPage(t *testing.T) {
-	p := startPaging(t)
-	ctx := context.Background()
-	reader, _ := secondSession(t, p.env)
-	q := &pagingEnv{env: &env{t: t, sim: p.sim, srv: p.srv, client: reader}, vms: p.vms}
-	pc, first := pendingPage(t, q)
-	var armed atomic.Bool
-	armed.Store(true)
-	held, release := make(chan struct{}), make(chan struct{})
-	t.Cleanup(simulator.SetWaitRoundHook(func(context.Context, bool) {
-		if armed.CompareAndSwap(true, false) {
-			close(held)
-			<-release
-		}
-	}))
-	type answer struct {
-		set *types.UpdateSet
-		err error
-	}
-	done := make(chan answer, 1)
-	go func() {
-		r, err := methods.WaitForUpdatesEx(ctx, reader, &types.WaitForUpdatesEx{This: pc, Version: first.Version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(10), MaxObjectUpdates: 10}})
-		if err != nil {
-			done <- answer{err: err}
-			return
-		}
-		done <- answer{set: r.Returnval}
-	}()
-	<-held
-	if err := session.NewManager(reader).Logout(ctx); err != nil {
-		t.Fatal(err)
-	}
-	close(release)
-	a := <-done
-	if !isFault[types.RequestCanceled](a.err) {
-		n := map[types.ManagedObjectReference]bool{}
-		addObjects(n, a.set)
-		t.Fatalf("the queued wait of a logged-out session: got %d objects (err %v), want RequestCanceled", len(n), a.err)
-	}
-}
-
-// Two incremental waits on one collector from the same version, when a new
-// filter brings a set of many pages: the page the first answer leaves
-// pending is for the call that continues it. The first caller follows its
-// own versions to every VM, the other wait takes none of its pages, and a
-// page version once used is InvalidCollectorVersion.
-func TestPendingPageStaysWithItsSet(t *testing.T) {
-	p := startPaging(t)
-	ctx := context.Background()
-	created, err := methods.CreatePropertyCollector(ctx, p.client, &types.CreatePropertyCollector{This: p.client.ServiceContent.PropertyCollector})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pc := created.Returnval
-	createFilter(t, p.client, pc, types.PropertyFilterSpec{ObjectSet: []types.ObjectSpec{{Obj: p.client.ServiceContent.RootFolder}},
-		PropSet: []types.PropertySpec{{Type: "Folder", PathSet: []string{"name"}}}})
-	start := pageOf(t, p.client, pc, "", 10)
-	if start == nil || isTruncated(start) {
-		t.Fatalf("snapshot: %+v", start)
-	}
-	type answer struct {
-		set *types.UpdateSet
-		err error
-	}
-	answers := make(chan answer, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			r, err := methods.WaitForUpdatesEx(ctx, p.client, &types.WaitForUpdatesEx{This: pc, Version: start.Version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(3), MaxObjectUpdates: 10}})
-			if err != nil {
-				answers <- answer{err: err}
-				return
+	for _, c := range []struct {
+		name    string
+		maxWait int32
+		queued  time.Duration
+	}{
+		{"within its deadline", 10, 0},
+		{"past its deadline", 1, 1500 * time.Millisecond},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := startPaging(t)
+			ctx := context.Background()
+			reader, _ := secondSession(t, p.env)
+			q := &pagingEnv{env: &env{t: t, sim: p.sim, srv: p.srv, client: reader}, vms: p.vms}
+			pc, first := pendingPage(t, q)
+			var armed atomic.Bool
+			armed.Store(true)
+			held, release := make(chan struct{}), make(chan struct{})
+			t.Cleanup(simulator.SetWaitRoundHook(func(context.Context, bool) {
+				if armed.CompareAndSwap(true, false) {
+					close(held)
+					<-release
+				}
+			}))
+			type answer struct {
+				set *types.UpdateSet
+				err error
 			}
-			answers <- answer{set: r.Returnval}
-		}()
-	}
-	time.Sleep(200 * time.Millisecond) // both are waiting
-	createFilter(t, p.client, pc, vmNameSpec(throughContainerView(vmContainerView(t, p.client))))
-	a := <-answers
-	if a.err != nil || !isTruncated(a.set) {
-		t.Fatalf("first answer: %+v (err %v), want a truncated page", a.set, a.err)
-	}
-	seen := map[types.ManagedObjectReference]bool{}
-	addObjects(seen, a.set)
-	time.Sleep(100 * time.Millisecond) // the first caller reads its page
-	set, used := a.set, []string{}
-	for isTruncated(set) {
-		used = append(used, set.Version)
-		set = pageOf(t, p.client, pc, set.Version, 10)
-		addObjects(seen, set)
-	}
-	if len(seen) != len(p.vms) {
-		t.Fatalf("the first caller followed its versions to %d of %d VMs", len(seen), len(p.vms))
-	}
-	b := <-answers
-	if b.err != nil {
-		t.Fatalf("the other wait: %v", b.err)
-	}
-	other := map[types.ManagedObjectReference]bool{}
-	addObjects(other, b.set)
-	if len(other) != 0 {
-		t.Fatalf("the other wait took %d objects of the first caller's set", len(other))
-	}
-	for _, version := range used {
-		_, err := methods.WaitForUpdatesEx(ctx, p.client, &types.WaitForUpdatesEx{This: pc, Version: version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(0)}})
-		if !isFault[types.InvalidCollectorVersion](err) {
-			t.Fatalf("wait at page version %q: err %v, want InvalidCollectorVersion", version, err)
-		}
+			done := make(chan answer, 1)
+			go func() {
+				r, err := methods.WaitForUpdatesEx(ctx, reader, &types.WaitForUpdatesEx{This: pc, Version: first.Version, Options: &types.WaitOptions{MaxWaitSeconds: types.NewInt32(c.maxWait), MaxObjectUpdates: 10}})
+				if err != nil {
+					done <- answer{err: err}
+					return
+				}
+				done <- answer{set: r.Returnval}
+			}()
+			<-held
+			if err := session.NewManager(reader).Logout(ctx); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(c.queued)
+			close(release)
+			a := <-done
+			if !isFault[types.RequestCanceled](a.err) {
+				n := map[types.ManagedObjectReference]bool{}
+				addObjects(n, a.set)
+				t.Fatalf("the queued wait of a logged-out session: got %d objects, set %v (err %v), want RequestCanceled", len(n), a.set != nil, a.err)
+			}
+		})
 	}
 }
