@@ -108,6 +108,19 @@ func (m *SessionManager) putSession(s Session) {
 	m.sessions[s.Key] = s
 }
 
+// refreshSession stores s, the activity of a session in use, only if the
+// session still exists, under the lock that deletes it, and reports whether
+// it did. Local change: an ended session cannot be put back.
+func (m *SessionManager) refreshSession(s Session) bool {
+	sessionMutex.Lock()
+	defer sessionMutex.Unlock()
+	if _, ok := m.sessions[s.Key]; !ok {
+		return false
+	}
+	m.sessions[s.Key] = s
+	return true
+}
+
 func (s *SessionManager) Authenticate(u url.URL, req *types.Login) bool {
 	if u.User == nil || u.User == DefaultLogin {
 		return req.UserName != "" && req.Password != ""
@@ -198,18 +211,26 @@ func (s *SessionManager) endSession(ctx *Context, session *Session) {
 	s.delSession(session.Key)
 	pc := ctx.Map.content().PropertyCollector
 
+	// Local change: the listeners are listed under the session's registry
+	// lock and removed after it is released. Removing one tells every
+	// ContainerView, which takes the view's lock; a reader holds that lock
+	// while it looks up the session's objects, so removing them under the
+	// registry lock could deadlock with it, and then every later Put.
+	var listeners []types.ManagedObjectReference
 	if session.Registry != nil {
 		session.Registry.m.Lock()
-		defer session.Registry.m.Unlock()
-
 		for ref, obj := range session.Registry.objects {
 			if ref == pc {
 				continue // don't unregister the PropertyCollector singleton
 			}
 			if _, ok := obj.(RegisterObject); ok {
-				ctx.Map.Remove(ctx, ref) // Remove RegisterObject handlers
+				listeners = append(listeners, ref)
 			}
 		}
+		session.Registry.m.Unlock()
+	}
+	for _, ref := range listeners {
+		ctx.Map.Remove(ctx, ref) // Remove RegisterObject handlers
 	}
 
 	// The session's default collector listens under a key of its own (see
@@ -454,7 +475,15 @@ func (c *Context) SetSession(session Session, login bool) {
 	session.CallCount++
 
 	m := c.sessionManager()
-	m.putSession(session)
+	if login {
+		m.putSession(session)
+	} else if !m.refreshSession(session) {
+		// Local change: the session ended after the request looked it up.
+		// Storing it again put an ended session back, with its call able
+		// to register listeners that nothing would remove. The request
+		// goes on without a session.
+		return
+	}
 	c.Session = &session
 
 	if login {
@@ -616,11 +645,15 @@ func (s *Session) Get(ref types.ManagedObjectReference) mo.Reference {
 		if ref == s.Map.content().PropertyCollector {
 			// Per-session instance of the PropertyCollector singleton.
 			// Using reflection here as PropertyCollector might be wrapped with a custom type.
+			// Local change: made and registered in one step, so that the
+			// first calls of a session made in parallel share one
+			// instance; each made its own, and the last registered won,
+			// with the others' filters and continuation tokens.
 			obj = s.Map.Get(ref)
 			pc := reflect.New(reflect.TypeOf(obj).Elem())
 			obj = pc.Interface().(mo.Reference)
 			s.Registry.setReference(obj, ref)
-			return s.Put(obj)
+			return s.Registry.putFirst(obj)
 		}
 	}
 

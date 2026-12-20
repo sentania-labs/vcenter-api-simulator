@@ -161,3 +161,11 @@ func Locked(s *Simulator, ref types.ManagedObjectReference, f func()) {
 	ctx := s.model.Service.Context
 	ctx.WithLock(ctx.Map.Get(ref), f)
 }
+
+// LockedRef runs f holding the lock vcsim keeps for ref, as a reader or a
+// writer of that object does. Unlike Locked, ref need not be in the
+// registry: a session's views are not.
+func LockedRef(s *Simulator, ref types.ManagedObjectReference, f func()) {
+	ctx := s.model.Service.Context
+	ctx.Map.WithLock(ctx, ref, f)
+}

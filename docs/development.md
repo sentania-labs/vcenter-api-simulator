@@ -417,6 +417,46 @@ reapply each if upstream still needs it and run the tests it names:
   dropped by the collector's next retrieval call. A timer per collector, set
   when a page is stored, now drops them. Test:
   `TestAbandonedRetrievalIsReleased`.
+- **Ending a session does not deadlock with a view reader**
+  (`simulator/session_manager.go`, `endSession`). It removed the session's
+  listeners while holding the session's registry lock. Removing one tells
+  every ContainerView, which takes the view's lock, and a reader holds that
+  lock while it looks up the session's objects in the same registry. A
+  session ended (Logout, TerminateSession, our idle sign-out or session cap)
+  while it read through a ContainerView deadlocked, and so did every later
+  task and object creation, whoever made it. The listeners are now listed
+  under the lock and removed after it. Test:
+  `TestSessionEndsUnderContainerViewReaders`.
+- **A view of an ended session does not listen**
+  (`simulator/view_manager.go`, `CreateContainerView`;
+  `simulator/session_manager.go`, `SetSession`). The view registered
+  itself with `Map.AddHandler`, so a call dispatched before its session ended
+  registered it after the session's listeners were removed, for good. It now
+  registers through `Context.AddSessionHandler`, and when the session has
+  gone the view is removed and the call answers `NotAuthenticated`. A request
+  also put its ended session back: `mapSession` looks the session up and
+  `SetSession` stored its activity in a separate step, so a Logout between
+  them was undone, and the view's registration then saw a live session.
+  `SetSession` now stores an existing session's activity through
+  `refreshSession`, only while the session is still there, under the lock
+  that deletes it; a request whose session ended meanwhile goes on without
+  one. Test: `TestContainerViewOfEndedSessionListensToNothing` (session and
+  listener counts).
+- **A session's first calls share its default collector**
+  (`simulator/session_manager.go`, `Session.Get`; `simulator/registry.go`,
+  `putFirst`). The per-session instance of the default collector was made by
+  a lookup and a separate `Put`, so calls made in parallel right after
+  sign-in could each make one, and the last registered won, with the others'
+  filters and continuation tokens. `putFirst` registers it only if none is
+  there, under the registry lock, and returns the one registered. Test:
+  `TestParallelFirstCallsShareTheDefaultCollector`.
+- **A queued wait of an ended session takes no page**
+  (`simulator/property_collector.go`, `waitEnded`, `WaitForUpdatesEx`).
+  `waitEnded` also checks the request's session, so a wait whose session
+  logged out while it queued for `round` takes no pending page; the loop
+  answers `RequestCanceled`, also when the wait's deadline passed while it
+  queued (it answered no update).
+  Test: `TestQueuedWaitOfEndedSessionTakesNoPage`.
 
 The sixth functional change is in `simulator/copy.go`, a new file, with its
 callers in `simulator/host_system.go` (`NewHostSystem`) and

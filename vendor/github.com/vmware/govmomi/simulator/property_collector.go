@@ -1143,9 +1143,11 @@ func beforeRound(wait context.Context, first bool) {
 }
 
 // waitEnded reports whether the wait's context, or the request it answers,
-// has ended. The request's end reaches the wait's context a moment later.
+// or the request's session has ended. The request's end reaches the wait's
+// context a moment later. Local change: a wait whose session logged out
+// while it queued took a page; the loop answers it RequestCanceled.
 func waitEnded(ctx *Context, wait context.Context) bool {
-	return wait.Err() != nil || ctx.req != nil && ctx.req.Context().Err() != nil
+	return wait.Err() != nil || ctx.req != nil && ctx.req.Context().Err() != nil || !ctx.sessionAlive()
 }
 
 // errWaitCanceled is the cause of a wait ended by CancelWaitForUpdates.
@@ -1215,6 +1217,13 @@ func (pc *PropertyCollector) WaitForUpdatesEx(ctx *Context, r *types.WaitForUpda
 				body.Res = nil
 			case context.DeadlineExceeded:
 				tracef("%s: WaitForUpdates MaxWaitSeconds exceeded", pc.Self)
+				// Local change: a wait whose session ended while it
+				// queued, and whose deadline passed meanwhile, answers
+				// the session's fault rather than no update.
+				if !ctx.sessionAlive() {
+					body.Fault_ = Fault("", new(types.RequestCanceled))
+					body.Res = nil
+				}
 			}
 
 			return body

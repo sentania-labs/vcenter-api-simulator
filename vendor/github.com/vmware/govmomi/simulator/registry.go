@@ -300,6 +300,30 @@ func (r *Registry) reference(item mo.Reference) types.ManagedObjectReference {
 	return ref
 }
 
+// putFirst puts item, whose reference is set, unless the registry already
+// holds an object under that reference, and returns the one it holds.
+// Local change, for Session.Get's per-session singletons.
+func (r *Registry) putFirst(item mo.Reference) mo.Reference {
+	ref := item.Reference()
+	r.m.Lock()
+	if held, ok := r.objects[ref]; ok {
+		r.m.Unlock()
+		return held
+	}
+	r.objects[ref] = item
+	r.m.Unlock()
+
+	ctx := &Context{
+		Map: r,
+	}
+
+	r.applyHandlers(func(o RegisterObject) {
+		o.PutObject(ctx, item)
+	})
+
+	return item
+}
+
 // Put adds a new object to Registry, generating a ManagedObjectReference if not already set.
 func (r *Registry) Put(item mo.Reference) mo.Reference {
 	r.m.Lock()
