@@ -349,7 +349,8 @@ reapply each if upstream still needs it and run the tests it names:
   filter that had been destroyed. Now `PropertyCollector.round` serializes
   the pending pages, the first collection and each round of the wait loop
   (`takePending`, `waitRound`; never held while a wait sleeps), so a page goes
-  to one wait only. `mu` guards the filter list's writers (`CreateFilter`,
+  to one wait only (and, since "A pending page stays with its set" below, only
+  to the call that continues the set). `mu` guards the filter list's writers (`CreateFilter`,
   `DestroyPropertyFilter`, `Filters`, `RenameFilter`). `ownFilters` skips a
   listed filter that is gone or belongs to another collector. Every wait
   registers its own cancel (`addCancel`), and `CancelWaitForUpdates` cancels
@@ -417,6 +418,48 @@ reapply each if upstream still needs it and run the tests it names:
   dropped by the collector's next retrieval call. A timer per collector, set
   when a page is stored, now drops them. Test:
   `TestAbandonedRetrievalIsReleased`.
+- **Ending a session does not deadlock with a view reader**
+  (`simulator/session_manager.go`, `endSession`). It removed the session's
+  listeners while holding the session's registry lock. Removing one tells
+  every ContainerView, which takes the view's lock, and a reader holds that
+  lock while it looks up the session's objects in the same registry. A
+  session ended (Logout, TerminateSession, our idle sign-out or session cap)
+  while it read through a ContainerView deadlocked, and so did every later
+  task and object creation, whoever made it. The listeners are now listed
+  under the lock and removed after it. Test:
+  `TestSessionEndsUnderContainerViewReaders`.
+- **A view of an ended session does not listen**
+  (`simulator/view_manager.go`, `CreateContainerView`). The view registered
+  itself with `Map.AddHandler`, so a call dispatched before its session ended
+  registered it after the session's listeners were removed, for good. It now
+  registers through `Context.AddSessionHandler`, and when the session has
+  gone the view is removed and the call answers `NotAuthenticated`. Test:
+  `TestContainerViewOfEndedSessionListensToNothing`.
+- **A session's first calls share its default collector**
+  (`simulator/session_manager.go`, `Session.Get`; `simulator/registry.go`,
+  `putFirst`). The per-session instance of the default collector was made by
+  a lookup and a separate `Put`, so calls made in parallel right after
+  sign-in could each make one, and the last registered won, with the others'
+  filters and continuation tokens. `putFirst` registers it only if none is
+  there, under the registry lock, and returns the one registered. Test:
+  `TestParallelFirstCallsShareTheDefaultCollector`.
+- **A queued wait of an ended session takes no page**
+  (`simulator/property_collector.go`, `waitEnded`). `waitEnded` also checks
+  the request's session, so a wait whose session logged out while it queued
+  for `round` takes no pending page; the loop answers `RequestCanceled`.
+  Test: `TestQueuedWaitOfEndedSessionTakesNoPage`.
+- **A pending page stays with its set** (`simulator/property_collector.go`,
+  `waitRound`; `internal/sim/property_collector.go`, `versionState.claim`).
+  A wait already in the loop took the page another call's answer left
+  pending, and the caller following its versions missed it with no fault.
+  `waitRound` now leaves a pending page for the call that continues the set
+  (`firstRound` takes it on arrival) and runs no round while one is pending,
+  since its answer would replace it. In `internal/sim`, a page version is
+  single use: the last page delivered can be continued by one call, and a
+  page version of the latest paged set already continued, or being
+  continued, answers `InvalidCollectorVersion`. A version the collector did
+  not issue is still treated as current. Tests:
+  `TestPendingPageStaysWithItsSet`, `TestConcurrentContinuationsShareNoPage`.
 
 The sixth functional change is in `simulator/copy.go`, a new file, with its
 callers in `simulator/host_system.go` (`NewHostSystem`) and

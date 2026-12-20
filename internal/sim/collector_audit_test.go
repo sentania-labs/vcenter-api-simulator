@@ -136,8 +136,10 @@ func TestDefaultCollectorsListenPerSession(t *testing.T) {
 	}
 }
 
-// #85: concurrent continuations of one paged snapshot are each answered, and
-// together deliver every object exactly once.
+// #85: concurrent continuations of one page of a paged snapshot: one is
+// answered, and the others are InvalidCollectorVersion, since a page version
+// is single use. Following the answered page's versions delivers every
+// object exactly once.
 func TestConcurrentContinuationsShareNoPage(t *testing.T) {
 	e := start(t, "audit-continuations")
 	ctx := context.Background()
@@ -176,17 +178,34 @@ func TestConcurrentContinuationsShareNoPage(t *testing.T) {
 	}
 	count(first.Returnval)
 	var wg sync.WaitGroup
+	var answered []*types.UpdateSet
 	for i := 0; i < 6; i++ {
 		wg.Go(func() {
 			r, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{This: pc, Version: first.Returnval.Version, Options: one})
 			if err != nil {
-				t.Errorf("continuation %d: %v", i, err)
+				if !isFault[types.InvalidCollectorVersion](err) {
+					t.Errorf("continuation %d: %v, want InvalidCollectorVersion", i, err)
+				}
 				return
 			}
 			count(r.Returnval)
+			mu.Lock()
+			answered = append(answered, r.Returnval)
+			mu.Unlock()
 		})
 	}
 	wg.Wait()
+	if len(answered) != 1 {
+		t.Fatalf("%d continuations of one page were answered, want 1", len(answered))
+	}
+	for set := answered[0]; set != nil && set.Truncated != nil && *set.Truncated; {
+		r, err := methods.WaitForUpdatesEx(ctx, e.client, &types.WaitForUpdatesEx{This: pc, Version: set.Version, Options: one})
+		if err != nil {
+			t.Fatalf("continuing %q: %v", set.Version, err)
+		}
+		set = r.Returnval
+		count(set)
+	}
 	for _, vm := range vms {
 		if entered[vm] != 1 {
 			t.Errorf("%s entered %d times, want once (all: %v)", vm, entered[vm], entered)

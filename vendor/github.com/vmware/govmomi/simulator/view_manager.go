@@ -104,7 +104,14 @@ func (m *ViewManager) CreateContainerView(ctx *Context, req *types.CreateContain
 	container.add(ctx, root, seen)
 
 	ctx.Session.Registry.Put(container)
-	ctx.Map.AddHandler(container)
+	// Local change: registered only while the session exists, as filters
+	// are. A call dispatched before its session ended registered the view
+	// after the session's listeners were removed, and it heard of every
+	// object created from then on.
+	if !ctx.AddSessionHandler(container) {
+		ctx.Session.Remove(ctx, container.Self)
+		return &methods.CreateContainerViewBody{Fault_: Fault("", new(types.NotAuthenticated))}
+	}
 
 	return body
 }

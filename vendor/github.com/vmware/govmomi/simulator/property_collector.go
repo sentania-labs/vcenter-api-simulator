@@ -1143,9 +1143,11 @@ func beforeRound(wait context.Context, first bool) {
 }
 
 // waitEnded reports whether the wait's context, or the request it answers,
-// has ended. The request's end reaches the wait's context a moment later.
+// or the request's session has ended. The request's end reaches the wait's
+// context a moment later. Local change: a wait whose session logged out
+// while it queued took a page; the loop answers it RequestCanceled.
 func waitEnded(ctx *Context, wait context.Context) bool {
-	return wait.Err() != nil || ctx.req != nil && ctx.req.Context().Err() != nil
+	return wait.Err() != nil || ctx.req != nil && ctx.req.Context().Err() != nil || !ctx.sessionAlive()
 }
 
 // errWaitCanceled is the cause of a wait ended by CancelWaitForUpdates.
@@ -1296,10 +1298,8 @@ func (pc *PropertyCollector) takePending(body *methods.WaitForUpdatesExBody, max
 }
 
 // waitRound applies the updates the listeners collected to the filters and
-// reports whether body holds the wait's answer: updates, a pending page or
-// a fault. Local change: it was the body of WaitForUpdatesEx's loop; it
-// runs under round, and a wait that finds a page another wait left pending
-// answers that page.
+// reports whether body holds the wait's answer: updates or a fault. Local
+// change: it was the body of WaitForUpdatesEx's loop; it runs under round.
 func (pc *PropertyCollector) waitRound(ctx *Context, wait context.Context, body *methods.WaitForUpdatesExBody, set *types.UpdateSet, maxObject int) bool {
 	beforeRound(wait, false)
 	pc.round.Lock()
@@ -1310,8 +1310,12 @@ func (pc *PropertyCollector) waitRound(ctx *Context, wait context.Context, body 
 	if waitEnded(ctx, wait) {
 		return false
 	}
-	if pc.takePending(body, maxObject) {
-		return true
+	// Local change: a page left pending is for the call that continues its
+	// set, which takes it on arrival (firstRound). A wait already in the
+	// loop took it, and the caller following its versions missed it. No
+	// round runs meanwhile: its answer would replace the pending page.
+	if pc.pending != nil {
+		return false
 	}
 
 	filters := pc.ownFilters(ctx)
