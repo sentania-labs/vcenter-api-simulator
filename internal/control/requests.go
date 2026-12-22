@@ -601,7 +601,8 @@ type SupportRow struct {
 // Supported is the compatibility list in plain words, and the version the
 // simulated vCenter reports.
 func (c *Controller) Supported() (rows []SupportRow, vcenter string) {
-	kinds := len(c.cat.Families)
+	topo := c.applied().topo
+	kinds := len(c.served(topo).Families)
 	return []SupportRow{
 		{"Signing in, staying signed in, signing out", "full", "Checked against a real vCenter."},
 		{"Lists of datacenters, clusters, hosts, VMs, datastores and networks", "full", "Checked against a real vCenter."},
@@ -617,7 +618,7 @@ func (c *Controller) Supported() (rows []SupportRow, vcenter string) {
 		{"vSphere performance counters and values", "full", "Tools can read the counter list and changing values."},
 		{"Kubernetes (Supervisor) information", "part", "Tools can check whether Kubernetes is enabled and read empty lists."},
 		{"Fibre Channel storage, and vSAN itself acting as a file server or an iSCSI server", "no", "Tools are told there are none. This does not affect the iSCSI and NFS datastores above."},
-	}, scenario.VersionLabel(c.applied().topo.VCenterVersion)
+	}, scenario.VersionLabel(topo.VCenterVersion)
 }
 
 // ensure the capture type is the one main hands over

@@ -3,7 +3,7 @@
 simulator and judge the result the way recon section 9 test 4 defines it.
 
     python3 tools/mp-harness/harness.py --sim HOST:PORT --mp /path/to/vsanhostmetrics \
-        --fixtures fixtures/live/9.1.1 [--ca cert.pem] [--report out.json]
+        --fixtures fixtures/live/9.1.1 --api-version 9.1.2.0 [--ca cert.pem] [--report out.json]
 
 Uses the pack's app/perfsvc.py unmodified (pyVmomi 8.0.3.0.1 plus the pack's
 vendored vSAN bindings), so the SOAP it sends is what the pack sends. Passing
@@ -73,6 +73,8 @@ def main() -> int:
     ap.add_argument("--sim", required=True, help="simulator host:port")
     ap.add_argument("--mp", required=True, help="vsanhostmetrics checkout (pinned commit)")
     ap.add_argument("--fixtures", required=True)
+    ap.add_argument("--api-version", required=True,
+                    help="apiVersion the served scenario reports (apiVersion in vcsimulator -describe)")
     ap.add_argument("--user", default="user")
     ap.add_argument("--password", default="pass")
     ap.add_argument("--ca", help="simulator certificate PEM; also runs the verify-on path with it as the accepted certificate")
@@ -99,7 +101,7 @@ def main() -> int:
     si, clusters, mos = perfsvc.connect(host, args.user, args.password, verify=False, port=port)
     check("connect (verify off)", True)
     content = si.RetrieveContent()
-    check("about.apiVersion 9.1.2.0", content.about.apiVersion == "9.1.2.0", content.about.apiVersion)
+    check(f"about.apiVersion {args.api_version}", content.about.apiVersion == args.api_version, content.about.apiVersion)
     check("about.instanceUuid present", bool(content.about.instanceUuid))
     check("clusters found", len(clusters) >= 1, len(clusters))
     perf = mos["vsan-performance-manager"]

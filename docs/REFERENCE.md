@@ -477,7 +477,7 @@ gaps be closed from what Operations really sends.
   parent and state filters that apply to each kind and the id filter of each kind,
   in the plain and `filter.`-prefixed spellings. Any other parameter returns 400
   `INVALID_ARGUMENT`. REST reads share SOAP identities.
-- vSAN (`/vsanHealth`): performance data for all 69 kinds on ESA and OSA clusters,
+- vSAN (`/vsanHealth`): performance data for all 70 kinds (69 before 9.1.2) on ESA and OSA clusters,
   settings, disk lists, health summary and the resync summary (always nothing
   to sync). Values are made up, the same every time for the same moment, and inside
   the range a real vCenter showed. The service-versions document

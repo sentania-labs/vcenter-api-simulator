@@ -179,13 +179,15 @@ func (c *Catalog) indexUnits() {
 
 // For returns the catalog as a vCenter of the API version answers: a copy
 // with Later applied when that version is Later's release or newer. The
-// receiver, which may be the shared one, is not changed.
+// receiver, which may be the shared one, is not changed. Calling For again on
+// the result changes nothing.
 func (c *Catalog) For(apiVersion string) *Catalog {
 	out := *c
 	l := c.Later
 	if l == nil || !atLeast(apiVersion, l.Version) {
 		return &out
 	}
+	out.Later = nil
 	out.VimServiceVersions, out.VsanServiceVersions = l.VimServiceVersions, l.VsanServiceVersions
 	out.AddedCapabilities = l.Capabilities
 	out.EntityTypes = append(slices.Clone(c.EntityTypes), l.EntityTypes...)

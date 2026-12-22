@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/sentania/vcenter-api-simulator/internal/catalog"
 )
 
 // Version selects a named release or provides explicit product metadata.
@@ -82,6 +84,19 @@ func VersionPresets() (vcenter, esx []Version) {
 
 func (s *Scenario) VCenterVersion() (Version, error) {
 	return resolveVersion(s.VCenter, vcVersions, "9.1.2")
+}
+
+// servedCatalog is the catalog of the release the scenario's vCenter serves.
+func (s *Scenario) servedCatalog() (*catalog.Catalog, error) {
+	vc, err := s.VCenterVersion()
+	if err != nil {
+		return nil, err
+	}
+	cat, err := catalog.Load()
+	if err != nil {
+		return nil, err
+	}
+	return cat.For(vc.APIVersion), nil
 }
 func (s *Scenario) HostVersion(cluster, host string) (Version, error) {
 	vc, err := s.VCenterVersion()

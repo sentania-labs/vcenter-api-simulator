@@ -477,6 +477,7 @@ func jsonLine(d description, addr string) string {
 type description struct {
 	Addr       string               `json:"addr,omitempty"`
 	Seed       string               `json:"seed"`
+	APIVersion string               `json:"apiVersion"`
 	Clusters   int                  `json:"clusters"`
 	Hosts      int                  `json:"hosts"`
 	VMs        int                  `json:"vms"`
@@ -497,7 +498,7 @@ type clusterDescription struct {
 }
 
 func describeTopology(topo *topology.Topology) description {
-	d := description{Seed: topo.Seed, Projection: control.Project(catalog.MustLoad(), topo)}
+	d := description{Seed: topo.Seed, APIVersion: topo.VCenterVersion.APIVersion, Projection: control.Project(catalog.MustLoad(), topo)}
 	d.Clusters, d.Hosts, d.VMs, d.Devices = topo.Counts()
 	for _, c := range topo.Clusters() {
 		claimed := 0

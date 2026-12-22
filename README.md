@@ -110,7 +110,7 @@ console screen is in [docs/console](docs/console/README.md).
 |---|---|
 | Signing in and out (SOAP `/sdk`, REST `/api/session`) | Answers, for the accounts you set up |
 | Datacenters, clusters, hosts, VMs, datastores, networks (SOAP and REST) | Answers, including legacy REST reads. Some details of VMs on REST are missing |
-| vSAN performance (`/vsanHealth`), all 69 kinds, ESA and OSA | Answers with made-up values inside the range a real vCenter showed |
+| vSAN performance (`/vsanHealth`), all 70 kinds (69 before 9.1.2), ESA and OSA | Answers with made-up values inside the range a real vCenter showed |
 | vSAN settings, disks, health summary, resync summary | Answers. Some detailed health checks are missing. The resync summary says nothing is syncing |
 | vSphere performance counters and values for VMs, hosts, clusters, datastores | Answers with changing values that add up from VM to host to cluster |
 | iSCSI and NFS datastores | Answers when you add them. Their I/O follows the VMs using them |

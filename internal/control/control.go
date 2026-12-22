@@ -195,6 +195,11 @@ type Controller struct {
 	closed   bool
 }
 
+// served is the catalog of the release a topology's vCenter serves.
+func (c *Controller) served(t *topology.Topology) *catalog.Catalog {
+	return c.cat.For(t.VCenterVersion.APIVersion)
+}
+
 // New builds the simulated vCenter and the control plane around it.
 func New(opts Options) (_ *Controller, retErr error) {
 	cat, err := catalog.Load()
