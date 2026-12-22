@@ -612,8 +612,8 @@ the next time they ask.
 
 ## Product versions
 
-`vcenterVersion` and `esxVersion` accept presets `8.0u3`, `9.0`, and
-`9.1.1`. ESX defaults to the selected vCenter release; a cluster can set
+`vcenterVersion` and `esxVersion` accept presets `8.0u3`, `9.0`,
+`9.1.1` and `9.1.2` (the default). ESX defaults to the selected vCenter release; a cluster can set
 `esxVersion` and `hostVersions` can override a host by its topology key.
 A custom version supplies `version`, `build`, `apiVersion`, and `fullName`,
 and may supply `patchLevel` (served as `about.patchLevel`; the Operations
@@ -643,21 +643,25 @@ The release and build pairs come from Broadcom's [vCenter build table](https://k
  and [ESX build table](https://knowledge.broadcom.com/external/article/316595/build-numbers-and-versions-of-vmware-esxi.html).
 The 9.1.1 names, patch levels and API versions, and the 9.0 host names and
 patch level, also come from a read-only probe of real 9.1.1 vCenters and their
-hosts. The 8.0 U3 and 9.0 vCenter product names and patch levels have no
+hosts, and the 9.1.2 ones from a probe of a real 9.1.2 vCenter and its hosts. The 8.0 U3 and 9.0 vCenter product names and patch levels have no
 authoritative source and are synthesized. Every preset
-carries an API version (8.0.3.0, 9.0.0.0 and 9.1.1.0), which hosts report as
+carries an API version (8.0.3.0, 9.0.0.0, 9.1.1.0 and 9.1.2.0), which hosts report as
 their own `about.apiVersion` and `licenseProductVersion` (major.minor of the
 host release), so a mixed cluster shows each host's release, not the
-vCenter's. The vSAN service-version document is the captured 9.1.1 document cut
-back to the newest namespace the selected vCenter can speak: 9.1.1.0, 9.0.0.0,
+vCenter's. The vSAN service-version document of 9.1.2 is the captured one; for an older
+vCenter it is the captured 9.1.1 document, cut
+back to the newest namespace that release can speak: 9.1.1.0, 9.0.0.0,
 or, for 8.0 U3, 8.0.0.4, the newest 8.0 entry in the capture. That mapping is
 inferred from the capture's ordering and has not been checked against a real
 8.0 U3 vCenter. The REST host list keeps the vSphere Automation shape
 (`host`, `name`, `connection_state`, `power_state`), which has no product
 version; the vCenter version is served at `/api/appliance/system/version`
 (a patched appliance such as 9.1.1.0100 reads "Patch for VMware vCenter Server
-9.1") and host versions through `/sdk` (`config.product`) and the vSAN health surfaces.
-Apart from selected version metadata and the advertised API versions,
-release-specific namespaces, properties, and vSAN behavior are not modelled.
+9.1", and so does 9.1.2.0, whose patch level is 0) and host versions through `/sdk` (`config.product`) and the vSAN health surfaces.
+A 9.1.2 vCenter also offers the `object-store-vsan-cluster` performance entity
+type, which answers empty, and four more vSAN capabilities
+([capture](../fixtures/live/9.1.2/README.md)). Apart from that, selected version
+metadata and the advertised API versions, release-specific namespaces,
+properties, and vSAN behavior are not modelled.
 `tools/smoke/smoke.sh` checks a 9.0 vCenter with an 8.0 U3 cluster and one 9.0
 host through govc and REST; `tools/smoke/smoke.ps1` repeats it through PowerCLI.

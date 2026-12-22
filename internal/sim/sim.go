@@ -168,9 +168,8 @@ func New(opts Options) (*Simulator, error) {
 		return nil, err
 	}
 	topo := opts.Topology
-	// The embedded catalog is shared; only the per-instance copy may change.
-	instanceCatalog := *cat
-	cat = &instanceCatalog
+	// The embedded catalog is shared; For gives a copy that may change.
+	cat = cat.For(topo.VCenterVersion.APIVersion)
 	if v := topo.VCenterVersion; v.Version != "" {
 		cat.About.Version, cat.About.Build, cat.About.ApiVersion, cat.About.FullName = v.Version, v.Build, v.APIVersion, v.FullName
 		cat.About.PatchLevel = v.PatchLevel

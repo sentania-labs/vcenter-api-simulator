@@ -247,7 +247,7 @@ func run() error {
 		return err
 	}
 	vimVersions := func(vc scenario.Version) string {
-		return sim.VimVersions(catalog.MustLoad().VimServiceVersions, vc.APIVersion)
+		return sim.VimVersions(catalog.MustLoad().For(vc.APIVersion).VimServiceVersions, vc.APIVersion)
 	}
 	health := &serve.Health{}
 	health.SetVersions(vimVersions(vc))

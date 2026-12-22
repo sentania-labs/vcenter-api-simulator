@@ -506,7 +506,7 @@ gaps be closed from what Operations really sends.
   Tokens use only the simulator's signing key.
 - iSCSI and NFS datastores, when you add them. Capacity matches inventory. I/O
   follows the VMs using each datastore and is zero on unused ones.
-- Which version vCenter and its hosts are: 8.0 Update 3, 9.0, 9.1.1, or a number you
+- Which version vCenter and its hosts are: 8.0 Update 3, 9.0, 9.1.1, 9.1.2, or a number you
   type. One cluster can hold a mix of ESX versions.
 
 **Not answered or only partly.**

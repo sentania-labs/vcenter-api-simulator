@@ -10,12 +10,15 @@ import (
 	"testing"
 )
 
-const fixtures = "../../fixtures/live/9.1.1"
+const (
+	fixtures = "../../fixtures/live/9.1.1"
+	later    = "../../fixtures/live/9.1.2"
+)
 
 // The embedded catalog must be what the generator produces from the fixtures.
 func TestCatalogIsCurrent(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "catalog.json")
-	cmd := exec.Command("go", "run", "./gen", "-fixtures", fixtures, "-out", out)
+	cmd := exec.Command("go", "run", "./gen", "-fixtures", fixtures, "-later", later, "-out", out)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
@@ -70,17 +73,19 @@ func TestFixturesAreSanitized(t *testing.T) {
 	nqn := regexp.MustCompile(`nqn\.\d{4}-\d{2}\.[a-z.]+`)
 	// every file under the fixture tree, including the inventory/ subtree
 	var files []string
-	err := filepath.WalkDir(fixtures, func(path string, d os.DirEntry, err error) error {
+	for _, root := range []string{fixtures, later} {
+		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() {
+				files = append(files, path)
+			}
+			return nil
+		})
 		if err != nil {
-			return err
+			t.Fatal(err)
 		}
-		if !d.IsDir() {
-			files = append(files, path)
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
 	if len(files) < 180 {
 		t.Fatalf("only %d fixture files", len(files))
@@ -111,5 +116,37 @@ func TestFixturesAreSanitized(t *testing.T) {
 	}
 	if inventory == 0 {
 		t.Error("no files under inventory/ were scanned")
+	}
+}
+
+// For applies the 9.1.2 answers from that release on and leaves the shared
+// catalog as it was.
+func TestCatalogForRelease(t *testing.T) {
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const added = "object-store-vsan-cluster"
+	types, families := len(c.EntityTypes), len(c.Families)
+	for _, v := range []string{"8.0.3.0", "9.0.0.0", "9.1.1.0"} {
+		got := c.For(v)
+		if _, ok := got.Families[added]; ok || len(got.EntityTypes) != types || got.AddedCapabilities != nil || got.VimServiceVersions != c.VimServiceVersions {
+			t.Errorf("%s has 9.1.2 answers", v)
+		}
+	}
+	for _, v := range []string{"9.1.2.0", "9.2.0.0"} {
+		got := c.For(v)
+		if got.Families[added].Behaviour != Empty || len(got.EntityTypes) != types+1 || got.Unit(added, "latencyAvgRead") != "time_ms" {
+			t.Errorf("%s lacks the added entity type", v)
+		}
+		if len(got.AddedCapabilities["vc"]) != 2 || len(got.AddedCapabilities["cluster"]) != 4 {
+			t.Errorf("%s: added capabilities %v", v, got.AddedCapabilities)
+		}
+		if !strings.Contains(got.VsanServiceVersions, "<name>urn:vsan</name><version>9.1.2.0</version>") {
+			t.Errorf("%s: %s", v, got.VsanServiceVersions)
+		}
+	}
+	if len(c.EntityTypes) != types || len(c.Families) != families || c.AddedCapabilities != nil {
+		t.Error("For changed the shared catalog")
 	}
 }

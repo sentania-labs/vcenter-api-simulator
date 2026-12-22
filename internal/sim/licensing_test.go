@@ -92,8 +92,8 @@ func TestLicenseServiceVCenterAssetInEvaluation(t *testing.T) {
 	if info.text("instanceId") != topo.InstanceUUID || info.text("scopeId") != topo.NodeID || info.text("name") != name {
 		t.Errorf("instance %q scope %q name %q", info.text("instanceId"), info.text("scopeId"), info.text("name"))
 	}
-	if got := info.text("version"); got != "9.1.1.0" || len(got) != 7 {
-		t.Errorf("version %q, want the four-part 9.1.1.0", got)
+	if got := info.text("version"); got != "9.1.2.0" || len(got) != 7 {
+		t.Errorf("version %q, want the four-part 9.1.2.0", got)
 	}
 	// what the adapter needs: a product, a license with its info, and the
 	// evaluation flag
@@ -457,7 +457,7 @@ func TestLicenseManagedMarkerFromScenario(t *testing.T) {
 		t.Errorf("marker elements %s, want %s (a subject name is left out unless an Operations registered one)", got, want)
 	}
 	if ext.text("description", "label") != "VMware Cloud Foundation Operations" || ext.text("description", "summary") != "VMware Cloud Foundation Operations" ||
-		ext.text("key") != "com.vmware.vrops.license.managed" || ext.text("company") != "Broadcom, Inc." || ext.text("version") != "9.1.1" || ext.text("shownInSolutionManager") != "false" {
+		ext.text("key") != "com.vmware.vrops.license.managed" || ext.text("company") != "Broadcom, Inc." || ext.text("version") != "9.1.2" || ext.text("shownInSolutionManager") != "false" {
 		t.Errorf("marker %v", ext)
 	}
 	if d := ext.child("description"); len(d.Attrs) != 0 || strings.Join(d.names(), ",") != "label,summary" {

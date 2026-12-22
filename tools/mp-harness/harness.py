@@ -99,7 +99,7 @@ def main() -> int:
     si, clusters, mos = perfsvc.connect(host, args.user, args.password, verify=False, port=port)
     check("connect (verify off)", True)
     content = si.RetrieveContent()
-    check("about.apiVersion 9.1.1.0", content.about.apiVersion == "9.1.1.0", content.about.apiVersion)
+    check("about.apiVersion 9.1.2.0", content.about.apiVersion == "9.1.2.0", content.about.apiVersion)
     check("about.instanceUuid present", bool(content.about.instanceUuid))
     check("clusters found", len(clusters) >= 1, len(clusters))
     perf = mos["vsan-performance-manager"]

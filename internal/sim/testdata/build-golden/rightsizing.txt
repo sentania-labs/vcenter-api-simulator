@@ -28,7 +28,7 @@ DistributedVirtualPortgroup:dvportgroup-12 c722a52346267ecadfa9cc9a07a78b6b 0
 DistributedVirtualPortgroup:dvportgroup-13 9bac3d74ca0603bc9584a53448fdcaa0 0
 DistributedVirtualPortgroup:dvportgroup-14 b1c9394d6404f223623b4d41af1e8b16 0
 DistributedVirtualPortgroup:dvportgroup-15 b1dfd2920498cb67383c09cdadf90001 0
-DistributedVirtualSwitch:dvs-8 dd160b0d765bfa4755410bee62aaf27f 10
+DistributedVirtualSwitch:dvs-8 34cd599fe251ef86058807995c24868a 10
 DistributedVirtualSwitchManager:DVSManager e3b0c44298fc1c149afbf4c8996fb924 0
 EnvironmentBrowser:envbrowser-112 e3b0c44298fc1c149afbf4c8996fb924 0
 EnvironmentBrowser:envbrowser-16 e3b0c44298fc1c149afbf4c8996fb924 0
@@ -260,14 +260,14 @@ HostStorageSystem:hoststoragesystem-26 f35acd82fb2df0a62040098454324b4e 0
 HostStorageSystem:hoststoragesystem-37 4a17b6412c441d60ad6963b38befe0ec 0
 HostStorageSystem:hoststoragesystem-48 9304ded941c58267e7216dbb0cd6b21b 0
 HostStorageSystem:hoststoragesystem-59 4e81aaac5ec9e26623f2b9e5c4ee572a 0
-HostSystem:host-124 2b96d0c639a9d86b15490c1d6e27a9aa 0
-HostSystem:host-135 24b873d85e60d586f22369b61dbf0440 0
-HostSystem:host-146 ae7d06250c344ba0026a59fcdd0a23d5 0
-HostSystem:host-157 26c278c3f952d873215c30c82258e139 0
-HostSystem:host-28 363e1db1d2463ce099de185f3dc07235 0
-HostSystem:host-39 5b2ca5e1e99c77a2fa17b595983e0f51 0
-HostSystem:host-50 53fdc59b7a0b594d934c8f4e449e8d48 0
-HostSystem:host-61 d864061023574f081e43c7b408f0c667 0
+HostSystem:host-124 43011d5467b67e678a1230f5ed935a61 0
+HostSystem:host-135 bfa37a03cc0ffde9ceb396555db0f4fb 0
+HostSystem:host-146 46f61f1ac88151f74211e648dd5b4482 0
+HostSystem:host-157 96074c1611820cd066401c5e8ca660eb 0
+HostSystem:host-28 2af43b204b3a133b752df493d114bba2 0
+HostSystem:host-39 d232e977c08dd2b6939a2b8ffac00940 0
+HostSystem:host-50 9ebddeb8b96127ca7118e15bef3d14d6 0
+HostSystem:host-61 b390637c31a17be3b4c5c08268172ded 0
 HostVFlashManager:host-124-VFlashManager e3b0c44298fc1c149afbf4c8996fb924 0
 HostVFlashManager:host-135-VFlashManager e3b0c44298fc1c149afbf4c8996fb924 0
 HostVFlashManager:host-146-VFlashManager e3b0c44298fc1c149afbf4c8996fb924 0
@@ -356,7 +356,7 @@ ResourcePool:resgroup-113 ea2e1520efefe5daaf9fa82b4b2afda9 0
 ResourcePool:resgroup-17 a099940fc3c67f9785c647a4156ec4c4 0
 ScheduledTaskManager:ScheduledTaskManager f6ba87ae1079ff6e4b00870254b38cc5 0
 SearchIndex:SearchIndex e3b0c44298fc1c149afbf4c8996fb924 0
-ServiceInstance:ServiceInstance 83d5a2057663c8300f74a8e5db61baef 0
+ServiceInstance:ServiceInstance 3ecad6a63b739de9275b645c122da723 0
 ServiceManager:ServiceMgr 115afde4d62294f4b5f0f1fee426c493 0
 SessionManager:SessionManager ffa6d5e9e0cf3f732588f557992fa489 0
 StorageResourceManager:StorageResourceManager e3b0c44298fc1c149afbf4c8996fb924 0
@@ -495,4 +495,4 @@ VirtualMachineCompatibilityChecker:CompatChecker e3b0c44298fc1c149afbf4c8996fb92
 VirtualMachineProvisioningChecker:ProvChecker e3b0c44298fc1c149afbf4c8996fb924 0
 VirtualMachineSnapshot:snapshot-209 5b97105d7f1c8c5a9e8c63adf7bf2045 0
 VirtualMachineSnapshot:snapshot-211 1344e8738f3fffd52ec4fdc4d911873c 0
-(TaskHistory):all aad654f3060b6232291593c357f95c9b 0
+(TaskHistory):all 1239f8e8d0448bdef81e7ffe8412bd3a 0
