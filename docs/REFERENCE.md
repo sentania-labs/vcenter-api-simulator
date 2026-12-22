@@ -74,7 +74,7 @@ this reason. Use the same strategy for a custom Deployment with a shared volume.
 | `registry.json` | Legacy identity registry, read when upgrading an older data directory |
 | `tls/` | The self-signed certificate, made once |
 | `sign-on-key.json` | The key sign-on tokens are signed with. Made when first needed, and kept while the seed stays the same |
-| `console.json` | The served scenario, its identity registry and the latest 500 history entries, saved together. On restart an edited scenario file takes precedence |
+| `console.json` | The served scenario, its identity registry and the latest 500 history entries, saved together. On restart an edited scenario file takes precedence, except that a file naming no `vcenterVersion` keeps the [release recorded here](SCENARIO.md#product-versions) |
 | `console.json.previous` | The previous saved generation of `console.json` |
 | `vcenter-users.json` | Accounts made in the console, as password hashes |
 | `console-password` | The console password, as a hash |

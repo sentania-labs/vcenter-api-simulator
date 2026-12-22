@@ -18,7 +18,7 @@ find as [issues](https://github.com/sentania-labs/vcenter-api-simulator/issues).
 
 | | |
 |---|---|
-| Presents as | vCenter 8.0 Update 3, 9.0, 9.1.1 or 9.1.2 (the default). ESX hosts can be a different version |
+| Presents as | vCenter 8.0 Update 3, 9.0, 9.1.1 or 9.1.2 (the default for a new data directory). ESX hosts can be a different version |
 | Get it | [Releases](https://github.com/sentania-labs/vcenter-api-simulator/releases), and the image `ghcr.io/sentania-labs/vcenter-api-simulator` |
 | Checked with | govc and PowerCLI. The vSAN Host Metrics 2.0.0 pack collecting through VCF Operations 9.1.1 was checked with simulator v0.2.0 on 2026-11-07, not since ([details](docs/development.md#what-has-been-checked)) |
 | Not confirmed | VCF Operations' own vCenter adapter collecting from it, not yet run against any simulator version ([#14](https://github.com/sentania-labs/vcenter-api-simulator/issues/14)) |
@@ -181,7 +181,9 @@ Kubernetes deployment uses are in [sizing](docs/sizing.md).
 ## Upgrade it
 
 Pull the new image and start it on the same volume. Identities, the certificate and
-console settings carry over.
+console settings carry over, and so does the vCenter release: a newer default
+applies only to a new data directory. To move an existing one, set
+[`vcenterVersion`](docs/SCENARIO.md#product-versions) or use the console.
 
 - **From 0.3.x:** the old default password is gone. With no account, every sign-in
   is refused until the console's set-up chooses a password. Existing accounts keep

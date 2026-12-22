@@ -242,15 +242,11 @@ func run() error {
 	}
 
 	// Serve health and discovery before the potentially large inventory build.
-	vc, err := sc.VCenterVersion()
-	if err != nil {
-		return err
-	}
+	// The release is the data directory's, so it is known once Resolved is.
 	vimVersions := func(vc scenario.Version) string {
 		return sim.VimVersions(catalog.MustLoad().For(vc.APIVersion).VimServiceVersions, vc.APIVersion)
 	}
 	health := &serve.Health{}
-	health.SetVersions(vimVersions(vc))
 	var ls *serve.Listeners
 	defer func() {
 		if ls != nil {

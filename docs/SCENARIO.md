@@ -613,7 +613,7 @@ the next time they ask.
 ## Product versions
 
 `vcenterVersion` and `esxVersion` accept presets `8.0u3`, `9.0`,
-`9.1.1` and `9.1.2` (the default). ESX defaults to the selected vCenter release; a cluster can set
+`9.1.1` and `9.1.2` (the default for a new data directory). ESX defaults to the selected vCenter release; a cluster can set
 `esxVersion` and `hostVersions` can override a host by its topology key.
 A custom version supplies `version`, `build`, `apiVersion`, and `fullName`,
 and may supply `patchLevel` (served as `about.patchLevel`; the Operations
@@ -628,6 +628,15 @@ asks for a tick before it goes ahead. A version typed into the console that is
 not a preset gets a build number, API version and product name derived from
 the number: plausible strings, not ones a real release carries. Version
 changes rebuild the simulator, preserve inventory identities, and end sessions.
+
+A scenario that names no `vcenterVersion` keeps the release its data directory
+already serves, so a newer simulator does not change it. A new data directory
+takes the default, 9.1.2, and records it in the saved scenario in
+`console.json`. A data directory written before the release was recorded is
+9.1.1, the default it was made with. Hosts that follow vCenter follow the
+recorded release. To change the release, set `vcenterVersion` in the scenario or
+use the console's change-version task. Taking the line out again, from the file
+or from the console's configuration document, keeps the release last served.
 
 ```yaml
 vcenterVersion: {preset: "9.0"}
