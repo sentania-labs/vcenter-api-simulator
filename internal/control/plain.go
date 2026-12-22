@@ -142,6 +142,7 @@ var familyNames = map[string]string{
 	"host-vsansparse":                  "Snapshots",
 	"host-zdom-top-stats":              "Storage engine summary, per host",
 	"ioinsight":                        "IOInsight recordings",
+	"object-store-vsan-cluster":        "Object store use of a cluster",
 	"lsom-world-cpu":                   "Processor use of the disk layer",
 	"rdt-net":                          "Network between hosts",
 	"rdt-network-latency":              "Network delay between hosts, per host",

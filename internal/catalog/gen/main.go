@@ -87,13 +87,45 @@ type catalog struct {
 	EntityTypes         []entityType      `json:"entityTypes"`
 	Families            map[string]family `json:"families"`
 	MetricsCollectInt   int32             `json:"metricsCollectInterval"`
+	Later               *release          `json:"later,omitempty"`
+}
+
+type release struct {
+	Version             string              `json:"version"`
+	VimServiceVersions  string              `json:"vimServiceVersions"`
+	VsanServiceVersions string              `json:"vsanServiceVersions"`
+	EntityTypes         []entityType        `json:"entityTypes"`
+	Capabilities        map[string][]string `json:"capabilities"`
+}
+
+// readRelease reads what a later release answers differently from the base.
+func readRelease(dir, version string) (*release, error) {
+	r := &release{Version: version}
+	for name, doc := range map[string]*string{"00-vimServiceVersions.resp.xml": &r.VimServiceVersions, "00-vsanServiceVersions.resp.xml": &r.VsanServiceVersions} {
+		b, err := read(dir, name)
+		if err != nil {
+			return nil, err
+		}
+		*doc = string(b)
+	}
+	for name, v := range map[string]any{"entitytypes-added.json": &r.EntityTypes, "capabilities-added.json": &r.Capabilities} {
+		b, err := read(dir, name)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(b, v); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return r, nil
 }
 
 func main() {
 	fixtures := flag.String("fixtures", "fixtures/live/9.1.1", "sanitized capture directory")
+	later := flag.String("later", "fixtures/live/9.1.2", "what a later release answers differently")
 	out := flag.String("out", "catalog.json", "output file")
 	flag.Parse()
-	data, err := Build(*fixtures)
+	data, err := Build(*fixtures, *later)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -136,8 +168,14 @@ var (
 )
 
 // Build returns the catalog JSON for a fixture directory.
-func Build(dir string) ([]byte, error) {
+func Build(dir, later string) ([]byte, error) {
 	c := catalog{Source: "fixtures/live/9.1.1 (sanitized capture of vCenter 9.1.1, one vSAN ESA cluster)", Families: map[string]family{}, MetricsCollectInt: 300}
+
+	r, err := readRelease(later, "9.1.2")
+	if err != nil {
+		return nil, err
+	}
+	c.Later = r
 
 	// About, from the capture summary.
 	var summary struct {

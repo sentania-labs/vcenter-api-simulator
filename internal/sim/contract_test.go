@@ -29,6 +29,8 @@ import (
 	vsanmethods "github.com/vmware/govmomi/vsan/methods"
 	vsantypes "github.com/vmware/govmomi/vsan/types"
 
+	"github.com/sentania/vcenter-api-simulator/internal/registry"
+	"github.com/sentania/vcenter-api-simulator/internal/scenario"
 	"github.com/sentania/vcenter-api-simulator/internal/sim"
 	"github.com/sentania/vcenter-api-simulator/internal/topology"
 	"github.com/sentania/vcenter-api-simulator/internal/vsanhealth"
@@ -56,9 +58,13 @@ type env struct {
 // cl is the first (Phase 1) cluster.
 func (e *env) cl() *sim.ClusterRefs { return e.sim.Clusters[0] }
 
+// start runs the Phase1 environment as vCenter 9.1.1, the release of the
+// capture the contract tests compare with.
 func start(t *testing.T, seed string) *env {
 	t.Helper()
-	return startTopology(t, topology.Phase1(seed))
+	sc := scenario.Phase1(seed)
+	sc.VCenter = scenario.Version{Preset: "9.1.1"}
+	return startTopology(t, topology.Generate(sc, registry.InMemory(sc.Seed)))
 }
 
 func startTopology(t *testing.T, topo *topology.Topology) *env {

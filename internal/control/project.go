@@ -102,8 +102,10 @@ func (p *Projection) Selected(scope string) Load {
 	return p.All
 }
 
-// Project computes the cost of a topology.
+// Project computes the cost of a topology, with the entity families the
+// release it serves has.
 func Project(cat *catalog.Catalog, t *topology.Topology) *Projection {
+	cat = cat.For(t.VCenterVersion.APIVersion)
 	p := &Projection{PerCluster: map[string]ClusterLoad{}}
 	for _, dc := range t.Datacenters {
 		p.NFS += len(dc.NFS)

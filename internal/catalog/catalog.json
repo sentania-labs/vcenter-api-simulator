@@ -45098,5 +45098,413 @@
    }
   }
  },
- "metricsCollectInterval": 300
+ "metricsCollectInterval": 300,
+ "later": {
+  "version": "9.1.2",
+  "vimServiceVersions": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\" ?\u003e\u003cnamespaces version=\"1.0\"\u003e\u003cnamespace\u003e\u003cname\u003eurn:vim25\u003c/name\u003e\u003cversion\u003e9.1.2.0\u003c/version\u003e\u003cpriorVersions\u003e\u003cversion\u003e9.1.1.0\u003c/version\u003e\u003cversion\u003em5CA1EF4D\u003c/version\u003e\u003cversion\u003e9.1.0.0\u003c/version\u003e\u003cversion\u003e9.0.0.0\u003c/version\u003e\u003cversion\u003e8.0.3.1\u003c/version\u003e\u003cversion\u003e8.0.3.0\u003c/version\u003e\u003cversion\u003e8.0.2.0\u003c/version\u003e\u003cversion\u003e8.0.1.0\u003c/version\u003e\u003cversion\u003e8.0.0.2\u003c/version\u003e\u003cversion\u003e8.0.0.1\u003c/version\u003e\u003cversion\u003e8.0.0.0\u003c/version\u003e\u003cversion\u003e7.0.3.2\u003c/version\u003e\u003cversion\u003e7.0.3.1\u003c/version\u003e\u003cversion\u003e7.0.3.0\u003c/version\u003e\u003cversion\u003e7.0.2.1\u003c/version\u003e\u003cversion\u003e7.0.2.0\u003c/version\u003e\u003cversion\u003e7.0.1.1\u003c/version\u003e\u003cversion\u003e7.0.1.0\u003c/version\u003e\u003cversion\u003e7.0.0.2\u003c/version\u003e\u003cversion\u003e7.0.0.0\u003c/version\u003e\u003cversion\u003e6.9.1\u003c/version\u003e\u003cversion\u003e6.8.7\u003c/version\u003e\u003cversion\u003e6.7.3\u003c/version\u003e\u003cversion\u003e6.7.2\u003c/version\u003e\u003cversion\u003e6.7.1\u003c/version\u003e\u003cversion\u003e6.7\u003c/version\u003e\u003cversion\u003e6.5\u003c/version\u003e\u003cversion\u003e6.0\u003c/version\u003e\u003cversion\u003e5.5\u003c/version\u003e\u003cversion\u003e5.1\u003c/version\u003e\u003cversion\u003e5.0\u003c/version\u003e\u003cversion\u003e4.1\u003c/version\u003e\u003cversion\u003e4.0\u003c/version\u003e\u003c/priorVersions\u003e\u003c/namespace\u003e\u003c/namespaces\u003e\n",
+  "vsanServiceVersions": "\u003c?xml version=\"1.0\" encoding=\"UTF-8\" ?\u003e\u003cnamespaces version=\"1.0\"\u003e\u003cnamespace\u003e\u003cname\u003eurn:vsan\u003c/name\u003e\u003cversion\u003e9.1.2.0\u003c/version\u003e\u003cpriorVersions\u003e\u003cversion\u003e9.1.1.0\u003c/version\u003e\u003cversion\u003em08AD453F\u003c/version\u003e\u003cversion\u003e9.1.0.0\u003c/version\u003e\u003cversion\u003e9.0.0.0\u003c/version\u003e\u003cversion\u003e8.0.0.4\u003c/version\u003e\u003cversion\u003e8.0.0.3\u003c/version\u003e\u003cversion\u003e8.0.0.2\u003c/version\u003e\u003cversion\u003e8.0.0.1\u003c/version\u003e\u003cversion\u003e7.4\u003c/version\u003e\u003cversion\u003evSAN 7.0U3\u003c/version\u003e\u003cversion\u003e7.3\u003c/version\u003e\u003cversion\u003evSAN 7.0U2\u003c/version\u003e\u003cversion\u003evSAN 7.0U1\u003c/version\u003e\u003cversion\u003e7.2\u003c/version\u003e\u003cversion\u003e7.1\u003c/version\u003e\u003cversion\u003e7.0\u003c/version\u003e\u003cversion\u003evSAN 6.7U3\u003c/version\u003e\u003cversion\u003e6.8.7\u003c/version\u003e\u003cversion\u003evSAN 6.7U1\u003c/version\u003e\u003cversion\u003eVMC M5\u003c/version\u003e\u003cversion\u003e6.7\u003c/version\u003e\u003cversion\u003e6.7.0\u003c/version\u003e\u003cversion\u003e6.6.2\u003c/version\u003e\u003cversion\u003e6.6.1\u003c/version\u003e\u003cversion\u003e6.6\u003c/version\u003e\u003c/priorVersions\u003e\u003c/namespace\u003e\u003c/namespaces\u003e\n",
+  "entityTypes": [
+   {
+    "name": "object-store-vsan-cluster",
+    "id": "com.vmware.vsan.perf.entity.object-store-vsan-cluster",
+    "graphs": [
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.iops",
+      "Metrics": [
+       {
+        "Label": "iopsRead",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Read IOPS",
+        "Description": "Read IOPS consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       },
+       {
+        "Label": "iopsWrite",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Write IOPS",
+        "Description": "Write IOPS consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "number",
+      "Threshold": null,
+      "Name": "IOPS",
+      "Description": "IOPS consumed by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.throughput",
+      "Metrics": [
+       {
+        "Label": "throughputRead",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Read Throughput",
+        "Description": "Read throughput consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       },
+       {
+        "Label": "throughputWrite",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Write Throughput",
+        "Description": "Write throughput consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "rate_bytes",
+      "Threshold": null,
+      "Name": "Throughput",
+      "Description": "Throughput consumed by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.latency",
+      "Metrics": [
+       {
+        "Label": "latencyAvgRead",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Read Latency",
+        "Description": "Average read latency of IOs generated by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       },
+       {
+        "Label": "latencyAvgWrite",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Write Latency",
+        "Description": "Average write latency of IOs generated by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "time_ms",
+      "Threshold": {
+       "Direction": "upper",
+       "Yellow": "15000",
+       "Red": "30000"
+      },
+      "Name": "Latency",
+      "Description": "Average latency of IOs generated by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.congestion",
+      "Metrics": [
+       {
+        "Label": "congestion",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Congestions",
+        "Description": "Congestions of IOs generated by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "number",
+      "Threshold": null,
+      "Name": "Congestions",
+      "Description": "Congestions of IOs generated by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.oio",
+      "Metrics": [
+       {
+        "Label": "oio",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Outstanding IO",
+        "Description": "Outstanding IO from object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "number",
+      "Threshold": null,
+      "Name": "Outstanding IO",
+      "Description": "Outstanding IO from object store in the cluster.",
+      "SecondGraph": null
+     }
+    ],
+    "description": "Metrics about clusters in the perspective of object store consumption.",
+    "advancedGraphs": [
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.iops",
+      "Metrics": [
+       {
+        "Label": "iopsRead",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Read IOPS",
+        "Description": "Read IOPS consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       },
+       {
+        "Label": "iopsWrite",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Write IOPS",
+        "Description": "Write IOPS consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "number",
+      "Threshold": null,
+      "Name": "IOPS",
+      "Description": "IOPS consumed by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.throughput",
+      "Metrics": [
+       {
+        "Label": "throughputRead",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Read Throughput",
+        "Description": "Read throughput consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       },
+       {
+        "Label": "throughputWrite",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Write Throughput",
+        "Description": "Write throughput consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "rate_bytes",
+      "Threshold": null,
+      "Name": "Throughput",
+      "Description": "Throughput consumed by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.latency",
+      "Metrics": [
+       {
+        "Label": "latencyAvgRead",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Read Latency",
+        "Description": "Average read latency of IOs generated by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       },
+       {
+        "Label": "latencyAvgWrite",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Write Latency",
+        "Description": "Average write latency of IOs generated by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "time_ms",
+      "Threshold": {
+       "Direction": "upper",
+       "Yellow": "15000",
+       "Red": "30000"
+      },
+      "Name": "Latency",
+      "Description": "Average latency of IOs generated by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.congestion",
+      "Metrics": [
+       {
+        "Label": "congestion",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Congestions",
+        "Description": "Congestions of IOs generated by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "number",
+      "Threshold": null,
+      "Name": "Congestions",
+      "Description": "Congestions of IOs generated by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.oio",
+      "Metrics": [
+       {
+        "Label": "oio",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Outstanding IO",
+        "Description": "Outstanding IO from object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "number",
+      "Threshold": null,
+      "Name": "Outstanding IO",
+      "Description": "Outstanding IO from object store in the cluster.",
+      "SecondGraph": null
+     }
+    ],
+    "verboseGraphs": [
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.iops",
+      "Metrics": [
+       {
+        "Label": "iopsRead",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Read IOPS",
+        "Description": "Read IOPS consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       },
+       {
+        "Label": "iopsWrite",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Write IOPS",
+        "Description": "Write IOPS consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "number",
+      "Threshold": null,
+      "Name": "IOPS",
+      "Description": "IOPS consumed by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.throughput",
+      "Metrics": [
+       {
+        "Label": "throughputRead",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Read Throughput",
+        "Description": "Read throughput consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       },
+       {
+        "Label": "throughputWrite",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Write Throughput",
+        "Description": "Write throughput consumed by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "rate_bytes",
+      "Threshold": null,
+      "Name": "Throughput",
+      "Description": "Throughput consumed by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.latency",
+      "Metrics": [
+       {
+        "Label": "latencyAvgRead",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Read Latency",
+        "Description": "Average read latency of IOs generated by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       },
+       {
+        "Label": "latencyAvgWrite",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Write Latency",
+        "Description": "Average write latency of IOs generated by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "time_ms",
+      "Threshold": {
+       "Direction": "upper",
+       "Yellow": "15000",
+       "Red": "30000"
+      },
+      "Name": "Latency",
+      "Description": "Average latency of IOs generated by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.congestion",
+      "Metrics": [
+       {
+        "Label": "congestion",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Congestions",
+        "Description": "Congestions of IOs generated by object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "number",
+      "Threshold": null,
+      "Name": "Congestions",
+      "Description": "Congestions of IOs generated by object store in the cluster.",
+      "SecondGraph": null
+     },
+     {
+      "Id": "com.vmware.vsan.perf.graph.object-store-vsan-cluster.oio",
+      "Metrics": [
+       {
+        "Label": "oio",
+        "Group": "",
+        "RollupType": "",
+        "StatsType": "",
+        "Name": "Outstanding IO",
+        "Description": "Outstanding IO from object store in the cluster.",
+        "MetricsCollectInterval": 0
+       }
+      ],
+      "Unit": "number",
+      "Threshold": null,
+      "Name": "Outstanding IO",
+      "Description": "Outstanding IO from object store in the cluster.",
+      "SecondGraph": null
+     }
+    ]
+   }
+  ],
+  "capabilities": {
+   "cluster": [
+    "vsanhcimeshdit",
+    "dataserviceprecheck",
+    "cnsDeleteAllSnapshots",
+    "cnsbatchrelocate"
+   ],
+   "vc": [
+    "cnsDeleteAllSnapshots",
+    "cnsbatchrelocate"
+   ]
+  }
+ }
 }

@@ -1,0 +1,12 @@
+{
+ "vc": [
+  "cnsDeleteAllSnapshots",
+  "cnsbatchrelocate"
+ ],
+ "cluster": [
+  "vsanhcimeshdit",
+  "dataserviceprecheck",
+  "cnsDeleteAllSnapshots",
+  "cnsbatchrelocate"
+ ]
+}

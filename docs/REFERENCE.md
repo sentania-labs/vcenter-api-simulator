@@ -74,7 +74,7 @@ this reason. Use the same strategy for a custom Deployment with a shared volume.
 | `registry.json` | Legacy identity registry, read when upgrading an older data directory |
 | `tls/` | The self-signed certificate, made once |
 | `sign-on-key.json` | The key sign-on tokens are signed with. Made when first needed, and kept while the seed stays the same |
-| `console.json` | The served scenario, its identity registry and the latest 500 history entries, saved together. On restart an edited scenario file takes precedence |
+| `console.json` | The served scenario, its identity registry and the latest 500 history entries, saved together. On restart an edited scenario file takes precedence, except that a file naming no `vcenterVersion` keeps the [release recorded here](SCENARIO.md#product-versions) |
 | `console.json.previous` | The previous saved generation of `console.json` |
 | `vcenter-users.json` | Accounts made in the console, as password hashes |
 | `console-password` | The console password, as a hash |
@@ -477,7 +477,7 @@ gaps be closed from what Operations really sends.
   parent and state filters that apply to each kind and the id filter of each kind,
   in the plain and `filter.`-prefixed spellings. Any other parameter returns 400
   `INVALID_ARGUMENT`. REST reads share SOAP identities.
-- vSAN (`/vsanHealth`): performance data for all 69 kinds on ESA and OSA clusters,
+- vSAN (`/vsanHealth`): performance data for all 70 kinds (69 before 9.1.2) on ESA and OSA clusters,
   settings, disk lists, health summary and the resync summary (always nothing
   to sync). Values are made up, the same every time for the same moment, and inside
   the range a real vCenter showed. The service-versions document
@@ -506,7 +506,7 @@ gaps be closed from what Operations really sends.
   Tokens use only the simulator's signing key.
 - iSCSI and NFS datastores, when you add them. Capacity matches inventory. I/O
   follows the VMs using each datastore and is zero on unused ones.
-- Which version vCenter and its hosts are: 8.0 Update 3, 9.0, 9.1.1, or a number you
+- Which version vCenter and its hosts are: 8.0 Update 3, 9.0, 9.1.1, 9.1.2, or a number you
   type. One cluster can hold a mix of ESX versions.
 
 **Not answered or only partly.**

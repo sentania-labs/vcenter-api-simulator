@@ -59,10 +59,12 @@ jobs:
           "$RUNNER_TEMP/vcsimulator" -listen 127.0.0.1:8443 -data "$RUNNER_TEMP/data" -scenario "$SCENARIO" > "$RUNNER_TEMP/sim.log" 2>&1 &
           for _ in $(seq 1 30); do curl -sk https://127.0.0.1:8443/sdk/vimServiceVersions.xml >/dev/null && break; sleep 1; done
           cat "$RUNNER_TEMP/sim.log"
-          curl -sk https://127.0.0.1:8443/sdk/vimServiceVersions.xml | grep -q '<version>9.1.1.0</version>' || { echo "simulator did not start"; exit 1; }
+          api=$("$RUNNER_TEMP/vcsimulator" -scenario "$SCENARIO" -describe | python3 -c 'import json,sys; print(json.load(sys.stdin)["apiVersion"])')
+          curl -sk https://127.0.0.1:8443/sdk/vimServiceVersions.xml | grep -qF "<version>$api</version>" || { echo "simulator did not start"; exit 1; }
       - name: run the pack's perfsvc functions against the simulator, twice
         run: |
-          python3 tools/mp-harness/harness.py --sim 127.0.0.1:8443 --mp "$RUNNER_TEMP/mp" \
+          api=$("$RUNNER_TEMP/vcsimulator" -scenario "$SCENARIO" -describe | python3 -c 'import json,sys; print(json.load(sys.stdin)["apiVersion"])')
+          python3 tools/mp-harness/harness.py --sim 127.0.0.1:8443 --mp "$RUNNER_TEMP/mp" --api-version "$api" \
             --user administrator@vsphere.local --password 'VMware1!' \
             --fixtures fixtures/live/9.1.1 --ca "$RUNNER_TEMP/data/tls/cert.pem" --report "$RUNNER_TEMP/harness.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -93,7 +95,8 @@ jobs:
           "$RUNNER_TEMP/vcsimulator" -listen 0.0.0.0:8443 -data "$RUNNER_TEMP/data" -scenario "$SCENARIO" > "$RUNNER_TEMP/sim.log" 2>&1 &
           for _ in $(seq 1 30); do curl -sk https://127.0.0.1:8443/sdk/vimServiceVersions.xml >/dev/null && break; sleep 1; done
           cat "$RUNNER_TEMP/sim.log"
-          curl -sk https://127.0.0.1:8443/sdk/vimServiceVersions.xml | grep -q '<version>9.1.1.0</version>' || { echo "simulator did not start"; exit 1; }
+          api=$("$RUNNER_TEMP/vcsimulator" -scenario "$SCENARIO" -describe | python3 -c 'import json,sys; print(json.load(sys.stdin)["apiVersion"])')
+          curl -sk https://127.0.0.1:8443/sdk/vimServiceVersions.xml | grep -qF "<version>$api</version>" || { echo "simulator did not start"; exit 1; }
       - name: mp-test connect, then collect twice, and compare
         run: |
           # the expected object counts come from the scenario itself

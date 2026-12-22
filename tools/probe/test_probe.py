@@ -246,8 +246,8 @@ def main() -> int:
         raw, san = os.path.join(work, "raw"), os.path.join(work, "sanitized")
 
         summary = load(raw, "summary.json")
-        check("about.apiVersion 9.1.1.0",
-              summary["about"]["about"].get("apiVersion") == "9.1.1.0",
+        check("about.apiVersion 9.1.2.0",
+              summary["about"]["about"].get("apiVersion") == "9.1.2.0",
               summary["about"]["about"].get("apiVersion"))
         check("read-only privileges confirmed",
               summary["readonly_privileges"] == ["System.Anonymous", "System.Read", "System.View"],

@@ -14,7 +14,7 @@
 # data directory and checks that the dump is byte-identical: identities
 # survive a restart. Exit status is non-zero on any mismatch.
 #
-# --versions adds govc and REST checks of the 8.0 U3, 9.0 and 9.1.1 presets and
+# --versions adds govc and REST checks of the 8.0 U3, 9.0, 9.1.1 and 9.1.2 presets and
 # of a mixed-ESX cluster; --powercli also runs tools/smoke/smoke.ps1 on the
 # mixed-version scenario (needs pwsh; installs PowerCLI).
 #
@@ -280,6 +280,7 @@ if [ $versions = yes ]; then
   check_release 8.0u3 8.0.3 24022515 8.0.3.0 8.0.3 24022510 8.0.3.00000 8.0.0.4 "VMware vCenter Server 8.0.3.00000.24022515" "" "VMware ESXi 8.0.3 build-24022510" ""
   check_release 9.0 9.0.0 24755230 9.0.0.0 9.0.0 24755229 9.0.0.0 9.0.0.0 "VMware vCenter Server 9.0.0.0.24755230" "" "VMware ESXi 9.0.0.0.24755229" "0.0"
   check_release 9.1.1 9.1.1 25784172 9.1.1.0 9.1.1 25782009 9.1.1.0100 9.1.1.0 "VMware vCenter Server 9.1.1.0100.25784172" 0100 "VMware ESXi 9.1.1.0100.25782009" 1.0100
+  check_release 9.1.2 9.1.2 25946533 9.1.2.0 9.1.2 25946735 9.1.2.0 9.1.2.0 "VMware vCenter Server 9.1.2.0.25946533" 0 "VMware ESXi 9.1.2.0.25946735" 2.0
 
   echo "== mixed versions: 9.0 vCenter, one 8.0 U3 cluster with one 9.0 host"
   stop_sim

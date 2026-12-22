@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/sentania/vcenter-api-simulator/internal/catalog"
 )
 
 // Version selects a named release or provides explicit product metadata.
@@ -14,9 +16,9 @@ type Version struct {
 	APIVersion string `yaml:"apiVersion,omitempty" json:"apiVersion,omitempty"`
 	FullName   string `yaml:"fullName,omitempty" json:"fullName,omitempty"`
 	// PatchLevel is about.patchLevel. vCenter 9.1.1 serves "0100" and its
-	// hosts "1.0100"; the VCF Operations vCenter card shows
-	// version.patchLevel.build, so the card reads 9.1.1.0100.25784172 only
-	// while this is served.
+	// hosts "1.0100", vCenter 9.1.2 "0" and its hosts "2.0"; the VCF
+	// Operations vCenter card shows version.patchLevel.build, so the card
+	// reads 9.1.1.0100.25784172 only while this is served.
 	PatchLevel string `yaml:"patchLevel,omitempty" json:"patchLevel,omitempty"`
 }
 
@@ -24,18 +26,21 @@ type Version struct {
 // (https://knowledge.broadcom.com/external/article/326316 for vCenter,
 // https://knowledge.broadcom.com/external/article/316595 for ESX). The 9.1.1
 // strings and the 9.0 host strings are backed by a read-only probe of real
-// 9.1.1 vCenters and their 9.1.1 and 9.0 hosts. The 8.0u3 and 9.0 vCenter
+// 9.1.1 vCenters and their 9.1.1 and 9.0 hosts, the 9.1.2 strings by one of a
+// real 9.1.2 vCenter and its hosts. The 8.0u3 and 9.0 vCenter
 // fullName and patchLevel have no reachable authoritative source and are as
 // they were.
 var vcVersions = map[string]Version{
 	"8.0u3": {Preset: "8.0u3", Version: "8.0.3", Build: "24022515", APIVersion: "8.0.3.0", FullName: "VMware vCenter Server 8.0.3.00000.24022515"},
 	"9.0":   {Preset: "9.0", Version: "9.0.0", Build: "24755230", APIVersion: "9.0.0.0", FullName: "VMware vCenter Server 9.0.0.0.24755230"},
 	"9.1.1": {Preset: "9.1.1", Version: "9.1.1", Build: "25784172", APIVersion: "9.1.1.0", FullName: "VMware vCenter Server 9.1.1.0100.25784172", PatchLevel: "0100"},
+	"9.1.2": {Preset: "9.1.2", Version: "9.1.2", Build: "25946533", APIVersion: "9.1.2.0", FullName: "VMware vCenter Server 9.1.2.0.25946533", PatchLevel: "0"},
 }
 var esxVersions = map[string]Version{
 	"8.0u3": {Preset: "8.0u3", Version: "8.0.3", Build: "24022510", APIVersion: "8.0.3.0", FullName: "VMware ESXi 8.0.3 build-24022510"},
 	"9.0":   {Preset: "9.0", Version: "9.0.0", Build: "24755229", APIVersion: "9.0.0.0", FullName: "VMware ESXi 9.0.0.0.24755229", PatchLevel: "0.0"},
 	"9.1.1": {Preset: "9.1.1", Version: "9.1.1", Build: "25782009", APIVersion: "9.1.1.0", FullName: "VMware ESXi 9.1.1.0100.25782009", PatchLevel: "1.0100"},
+	"9.1.2": {Preset: "9.1.2", Version: "9.1.2", Build: "25946735", APIVersion: "9.1.2.0", FullName: "VMware ESXi 9.1.2.0.25946735", PatchLevel: "2.0"},
 }
 
 func (v Version) empty() bool { return v == Version{} }
@@ -70,7 +75,7 @@ func resolveVersion(v Version, presets map[string]Version, fallback string) (Ver
 
 // VersionPresets lists selectable vCenter and host releases in ascending order.
 func VersionPresets() (vcenter, esx []Version) {
-	for _, id := range []string{"8.0u3", "9.0", "9.1.1"} {
+	for _, id := range []string{"8.0u3", "9.0", "9.1.1", "9.1.2"} {
 		vcenter = append(vcenter, vcVersions[id])
 		esx = append(esx, esxVersions[id])
 	}
@@ -78,7 +83,20 @@ func VersionPresets() (vcenter, esx []Version) {
 }
 
 func (s *Scenario) VCenterVersion() (Version, error) {
-	return resolveVersion(s.VCenter, vcVersions, "9.1.1")
+	return resolveVersion(s.VCenter, vcVersions, "9.1.2")
+}
+
+// servedCatalog is the catalog of the release the scenario's vCenter serves.
+func (s *Scenario) servedCatalog() (*catalog.Catalog, error) {
+	vc, err := s.VCenterVersion()
+	if err != nil {
+		return nil, err
+	}
+	cat, err := catalog.Load()
+	if err != nil {
+		return nil, err
+	}
+	return cat.For(vc.APIVersion), nil
 }
 func (s *Scenario) HostVersion(cluster, host string) (Version, error) {
 	vc, err := s.VCenterVersion()
@@ -211,7 +229,7 @@ func (s *Scenario) validateVersions() error {
 }
 
 // VersionLabel is the release as a person says it: "8.0 Update 3", "9.0",
-// "9.1.1", or the number itself for a release that is not a preset.
+// "9.1.2", or the number itself for a release that is not a preset.
 func VersionLabel(v Version) string {
 	switch v.Version {
 	case "8.0.3":

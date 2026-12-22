@@ -154,6 +154,8 @@ func planConfig(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 	}
 	next.Auth, next.TLS = scenario.Auth{}, scenario.TLS{}
 	cur := c.applied()
+	// taking the version out of the document does not change the release
+	keepRelease(next, cur.sc.VCenter)
 	if next.Seed != "" && next.Seed != cur.sc.Seed {
 		line, _ := doc.Key("seed")
 		probs = append(probs, scenario.Problem{Line: line, Key: "seed", Msg: fmt.Sprintf(

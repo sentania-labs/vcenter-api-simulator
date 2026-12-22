@@ -195,6 +195,11 @@ type Controller struct {
 	closed   bool
 }
 
+// served is the catalog of the release a topology's vCenter serves.
+func (c *Controller) served(t *topology.Topology) *catalog.Catalog {
+	return c.cat.For(t.VCenterVersion.APIVersion)
+}
+
 // New builds the simulated vCenter and the control plane around it.
 func New(opts Options) (_ *Controller, retErr error) {
 	cat, err := catalog.Load()
@@ -224,12 +229,6 @@ func New(opts Options) (_ *Controller, retErr error) {
 	if err := removeAbandonedStateTemps(opts.DataDir); err != nil {
 		log.Printf("control: could not remove abandoned console save files: %v", err)
 	}
-	if opts.PrepareCertificate != nil {
-		c.opts.Certificate, err = opts.PrepareCertificate()
-		if err != nil {
-			return nil, err
-		}
-	}
 	c.started = c.now()
 	c.tools = newToolbook()
 	if opts.LookupTrustFile != "" {
@@ -249,6 +248,10 @@ func New(opts Options) (_ *Controller, retErr error) {
 	if err != nil {
 		return nil, err
 	}
+	release, err := recordedRelease(opts.DataDir, c.statePath(), st)
+	if err != nil {
+		return nil, err
+	}
 	fromFile := true
 	if st != nil {
 		timeline := st.Timeline
@@ -260,6 +263,7 @@ func New(opts Options) (_ *Controller, retErr error) {
 		if st.Source == opts.SourceHash && st.Scenario != nil {
 			restored, err := decodeScenarioJSON(st.Scenario, opts.Scenario)
 			if err == nil {
+				keepRelease(restored, release)
 				err = restored.CheckServedArchitecture()
 			}
 			var removed int
@@ -287,6 +291,7 @@ func New(opts Options) (_ *Controller, retErr error) {
 			}
 		}
 	}
+	keepRelease(sc, release)
 	if err := sc.CheckServedArchitecture(); err != nil {
 		return nil, err
 	}
@@ -296,6 +301,14 @@ func New(opts Options) (_ *Controller, retErr error) {
 	}
 	if opts.Resolved != nil {
 		opts.Resolved(sc)
+	}
+	// after Resolved, so the discovery listener this may start already names
+	// the release that will be served
+	if opts.PrepareCertificate != nil {
+		c.opts.Certificate, err = opts.PrepareCertificate()
+		if err != nil {
+			return nil, err
+		}
 	}
 	baseCredentials, err := c.credentials(sc)
 	if err != nil {

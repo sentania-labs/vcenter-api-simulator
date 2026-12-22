@@ -242,15 +242,11 @@ func run() error {
 	}
 
 	// Serve health and discovery before the potentially large inventory build.
-	vc, err := sc.VCenterVersion()
-	if err != nil {
-		return err
-	}
+	// The release is the data directory's, so it is known once Resolved is.
 	vimVersions := func(vc scenario.Version) string {
-		return sim.VimVersions(catalog.MustLoad().VimServiceVersions, vc.APIVersion)
+		return sim.VimVersions(catalog.MustLoad().For(vc.APIVersion).VimServiceVersions, vc.APIVersion)
 	}
 	health := &serve.Health{}
-	health.SetVersions(vimVersions(vc))
 	var ls *serve.Listeners
 	defer func() {
 		if ls != nil {
@@ -477,6 +473,7 @@ func jsonLine(d description, addr string) string {
 type description struct {
 	Addr       string               `json:"addr,omitempty"`
 	Seed       string               `json:"seed"`
+	APIVersion string               `json:"apiVersion"`
 	Clusters   int                  `json:"clusters"`
 	Hosts      int                  `json:"hosts"`
 	VMs        int                  `json:"vms"`
@@ -497,7 +494,7 @@ type clusterDescription struct {
 }
 
 func describeTopology(topo *topology.Topology) description {
-	d := description{Seed: topo.Seed, Projection: control.Project(catalog.MustLoad(), topo)}
+	d := description{Seed: topo.Seed, APIVersion: topo.VCenterVersion.APIVersion, Projection: control.Project(catalog.MustLoad(), topo)}
 	d.Clusters, d.Hosts, d.VMs, d.Devices = topo.Counts()
 	for _, c := range topo.Clusters() {
 		claimed := 0

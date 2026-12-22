@@ -209,6 +209,7 @@ Version surfaces (the `smoke` job, `smoke.sh --scenario examples/scenarios/ten-c
 |---|---|---|
 | 8.0 Update 3 | govc, REST, `/sdk/vsanServiceVersions.xml` | vCenter 8.0.3 build 24022515, API 8.0.3.0; every host 8.0.3 build 24022510; REST `8.0.3.00000`; vSAN namespace 8.0.0.4 |
 | 9.1.1 | the same | vCenter 9.1.1 build 25784172, API 9.1.1.0; every host build 25782009; REST `9.1.1.0100`; vSAN namespace 9.1.1.0 |
+| 9.1.2 | the same | vCenter 9.1.2 build 25946533, API 9.1.2.0; every host build 25946735; REST `9.1.2.0`; vSAN namespace 9.1.2.0 |
 | 9.0 vCenter with an 8.0 Update 3 cluster holding one 9.0 host (`tools/smoke/versions.yaml`) | govc and PowerCLI | vCenter 9.0.0 build 24755230; each host's own version and API version |
 
 The vSAN namespace for 8.0 Update 3 is inferred from the order of the 9.1.1

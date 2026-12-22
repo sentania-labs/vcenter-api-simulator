@@ -244,6 +244,18 @@ func planVCenterVersion(c *Controller, raw json.RawMessage, _ Caller) (*Plan, er
 	}
 	next := build(mode)
 	label := scenario.VersionLabel(target)
+	// slowness and faults may name data the chosen release does not have
+	families := c.cat.For(target.APIVersion).Families
+	for _, cond := range next.Conditions {
+		if _, ok := families[cond.Family]; cond.Family != "" && !ok {
+			p.bad("vc", "vCenter %s has no data about %s, and a slowness or fault you set up is about it. Turn that off first.", label, lower1(familyNames[cond.Family]))
+			return p, nil
+		}
+	}
+	if err := clone(next).Validate(); err != nil {
+		p.bad("vc", "%s", upper1(err.Error()))
+		return p, nil
+	}
 	// the hosts whose version really changes
 	moved := 0
 	for _, h := range all {

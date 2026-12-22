@@ -277,9 +277,10 @@ func (s *restSessions) serveAPI(w http.ResponseWriter, r *http.Request, legacy b
 			release = v.Version
 		}
 		// a patched appliance (9.1.1.0100) says "Patch for" and names the
-		// release as major.minor; the others keep the full version number
+		// release as major.minor, as 9.1.2 does with patchLevel 0; the others
+		// keep the full version number
 		summary := "VMware vCenter Server " + v.Version
-		if strings.Trim(v.PatchLevel, "0.") != "" {
+		if strings.Trim(v.PatchLevel, "0.") != "" || v.Version == "9.1.2" {
 			summary = "Patch for VMware vCenter Server " + v.LicenseVer
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"summary": summary, "product": "VMware vCenter Server", "build": v.Build, "name": release, "type": "vCenter Server with an embedded Platform Services Controller", "version": release})

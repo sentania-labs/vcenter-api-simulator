@@ -63,13 +63,14 @@ func formFault(c *Controller, q map[string]string, _ Caller) (*Form, error) {
 	for _, fam := range mainFamilies {
 		main = append(main, [2]string{fam, familyNames[fam]})
 	}
+	families := c.served(r.topo).Families
 	for fam, name := range familyNames {
-		if _, known := c.cat.Families[fam]; known && !slices.Contains(mainFamilies, fam) {
+		if _, known := families[fam]; known && !slices.Contains(mainFamilies, fam) {
 			more = append(more, [2]string{fam, name})
 		}
 	}
 	sort.Slice(more, func(i, j int) bool { return more[i][1] < more[j][1] })
-	f.Options = map[string]any{"clusters": clusters, "main": main, "more": more, "kinds": len(c.cat.Families)}
+	f.Options = map[string]any{"clusters": clusters, "main": main, "more": more, "kinds": len(families)}
 	return f, nil
 }
 
@@ -104,7 +105,7 @@ func planFault(c *Controller, raw json.RawMessage, _ Caller) (*Plan, error) {
 	if cond.Kind != scenario.CondPerfDown {
 		switch cond.Which {
 		case scenario.WhichOne:
-			if _, ok := c.cat.Families[in.One]; !ok {
+			if _, ok := c.served(old.topo).Families[in.One]; !ok {
 				p.bad("one", "Choose a kind from the list.")
 			}
 			cond.Family = in.One

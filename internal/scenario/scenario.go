@@ -25,7 +25,6 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/sentania/vcenter-api-simulator/internal/catalog"
 	"github.com/sentania/vcenter-api-simulator/internal/registry"
 )
 
@@ -899,7 +898,7 @@ func (s *Scenario) Validate() error {
 	if err := s.Licensing.validate(); err != nil {
 		return err
 	}
-	cat, err := catalog.Load()
+	cat, err := s.servedCatalog()
 	if err != nil {
 		return err
 	}

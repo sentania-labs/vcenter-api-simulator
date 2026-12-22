@@ -82,6 +82,9 @@ func (s *CapabilitySystem) VsanGetCapabilities(ctx *simulator.Context, req *vsan
 	if err := json.Unmarshal(capabilityJSON, &cap); err != nil {
 		return &methods.VsanGetCapabilitiesBody{Fault_: simulator.Fault(err.Error(), &vim.SystemError{})}
 	}
+	for kind, added := range s.env.Catalog.AddedCapabilities {
+		cap[kind] = append(cap[kind], added...)
+	}
 	res := &vsan.VsanGetCapabilitiesResponse{}
 	if len(req.Targets) == 0 {
 		res.Returnval = append(res.Returnval, vsan.VsanCapability{Capabilities: cap["vc"]})

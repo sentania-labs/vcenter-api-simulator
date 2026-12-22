@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/sentania/vcenter-api-simulator/internal/registry"
@@ -12,10 +13,14 @@ import (
 	"github.com/sentania/vcenter-api-simulator/internal/topology"
 	"github.com/vmware/govmomi/property"
 	"github.com/vmware/govmomi/vim25/mo"
+	"github.com/vmware/govmomi/vim25/types"
+	"github.com/vmware/govmomi/vsan"
+	vsanmethods "github.com/vmware/govmomi/vsan/methods"
+	vsantypes "github.com/vmware/govmomi/vsan/types"
 )
 
 // What each interface serves for a release, pinned apart from the preset
-// table so the forms cannot drift. 9.1.1 (both products) and the 9.0 host are
+// table so the forms cannot drift. 9.1.1, 9.1.2 (both products) and the 9.0 host are
 // what real vCenters and hosts serve; the 8.0 U3 and 9.0 vCenter strings have
 // no reachable authoritative source and are pinned as they were.
 //
@@ -41,6 +46,15 @@ func TestVersionFormsServedPerInterface(t *testing.T) {
 			form{"9.1.1", "0100", "25784172", "9.1.1.0", "VMware vCenter Server 9.1.1.0100.25784172"},
 			form{"9.1.1", "1.0100", "25782009", "9.1.1.0", "VMware ESXi 9.1.1.0100.25782009"},
 			map[string]string{"version": "9.1.1.0100", "build": "25784172", "summary": "Patch for VMware vCenter Server 9.1"}},
+		{"9.1.2",
+			form{"9.1.2", "0", "25946533", "9.1.2.0", "VMware vCenter Server 9.1.2.0.25946533"},
+			form{"9.1.2", "2.0", "25946735", "9.1.2.0", "VMware ESXi 9.1.2.0.25946735"},
+			map[string]string{"version": "9.1.2.0", "build": "25946533", "summary": "Patch for VMware vCenter Server 9.1"}},
+		// a scenario that names no preset
+		{"",
+			form{"9.1.2", "0", "25946533", "9.1.2.0", "VMware vCenter Server 9.1.2.0.25946533"},
+			form{"9.1.2", "2.0", "25946735", "9.1.2.0", "VMware ESXi 9.1.2.0.25946735"},
+			map[string]string{"version": "9.1.2.0", "build": "25946533"}},
 	}
 	for _, c := range cases {
 		t.Run(c.preset, func(t *testing.T) {
@@ -102,5 +116,41 @@ func TestVersionFormsServedPerInterface(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A 9.1.2 vCenter offers the vSAN entity type and capabilities its capture has
+// over 9.1.1, and a 9.1.1 vCenter does not.
+func TestReleaseAdditionsFollowVCenter(t *testing.T) {
+	for preset, want := range map[string]bool{"9.1.1": false, "9.1.2": true} {
+		sc := scenario.Phase1("additions-" + preset)
+		sc.VCenter = scenario.Version{Preset: preset}
+		e := startWith(t, topology.Generate(sc, registry.InMemory(sc.Seed)), sim.Options{})
+		if err := e.login("reader", "password"); err != nil {
+			t.Fatal(err)
+		}
+		c, err := vsan.NewClient(context.Background(), e.client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		perf := types.ManagedObjectReference{Type: "VsanPerformanceManager", Value: "vsan-performance-manager"}
+		kinds, err := vsanmethods.VsanPerfGetSupportedEntityTypes(context.Background(), c, &vsantypes.VsanPerfGetSupportedEntityTypes{This: perf})
+		if err != nil {
+			t.Fatal(err)
+		}
+		added := false
+		for _, k := range kinds.Returnval {
+			added = added || k.Name == "object-store-vsan-cluster"
+		}
+		caps, err := vsanmethods.VsanGetCapabilities(context.Background(), c, &vsantypes.VsanGetCapabilities{
+			This: types.ManagedObjectReference{Type: "VsanCapabilitySystem", Value: "vsan-vc-capability-system"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch := len(caps.Returnval) == 1 && slices.Contains(caps.Returnval[0].Capabilities, "cnsbatchrelocate")
+		if added != want || batch != want {
+			t.Errorf("vCenter %s: added entity type %v, added capability %v, want %v", preset, added, batch, want)
+		}
 	}
 }

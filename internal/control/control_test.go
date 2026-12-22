@@ -216,7 +216,7 @@ func TestProjectionMatchesEntities(t *testing.T) {
 			t.Errorf("%s: projected %d objects, service enumerates %d", f.Family, f.Objects, want[f.Family])
 		}
 	}
-	if proj.Clusters != 10 || proj.All.Kinds != len(c.cat.Families) || proj.All.Calls != proj.All.Kinds*10 {
+	if proj.Clusters != 10 || proj.All.Kinds != len(c.served(topo).Families) || proj.All.Calls != proj.All.Kinds*10 {
 		t.Errorf("unexpected totals: %+v", proj.All)
 	}
 }

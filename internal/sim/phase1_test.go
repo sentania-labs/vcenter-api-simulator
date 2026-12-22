@@ -19,6 +19,8 @@ import (
 	"github.com/vmware/govmomi/vsan"
 
 	"github.com/sentania/vcenter-api-simulator/internal/catalog"
+	"github.com/sentania/vcenter-api-simulator/internal/registry"
+	"github.com/sentania/vcenter-api-simulator/internal/scenario"
 	"github.com/sentania/vcenter-api-simulator/internal/topology"
 )
 
@@ -212,7 +214,10 @@ func TestDedupSwitch(t *testing.T) {
 		t.Fatalf("dedup on: no data: %s", body)
 	}
 
-	topo := topology.Phase1("dedup")
+	// the capture is of vCenter 9.1.1
+	sc := scenario.Phase1("dedup")
+	sc.VCenter = scenario.Version{Preset: "9.1.1"}
+	topo := topology.Generate(sc, registry.InMemory(sc.Seed))
 	topo.Clusters()[0].Dedup = false
 	off := startTopology(t, topo)
 	status, body := off.replay(req, true)
