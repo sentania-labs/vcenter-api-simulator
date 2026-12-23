@@ -986,14 +986,30 @@ def sanitize_tree(raw: str, san: str, extra_names: dict | None = None) -> dict:
     for name, mask in (extra_names or {}).items():
         if len(name) >= 3 and not IPV4.fullmatch(name):
             mapping.setdefault(name, mask)
+    domains = set()
+    for key in mapping:
+        if not isinstance(key, str):
+            continue
+        labels = key.rstrip(".").split(".")
+        if (len(labels) >= 3 and all(labels) and labels[-1].isalpha()
+                and all(re.fullmatch(r"[A-Za-z0-9_-]+", label) for label in labels)):
+            domains.add(".".join(labels[1:]))
     salt = uuid.uuid4()
 
     def digest(text: str, size: int = 8) -> str:
         return hashlib.sha256((str(salt) + text).encode()).hexdigest()[:size]
 
-    keys = sorted((k for k in mapping if len(k) >= 3), key=len, reverse=True)
+    mapping_lower: dict[str, str] = {}
+    for key, mask in mapping.items():
+        if not isinstance(key, str):
+            continue
+        mapping_lower.setdefault(key.lower(), mask)
+        if key.endswith("."):
+            mapping_lower.setdefault(key.rstrip(".").lower(), mask)
+    known_lower = set(mapping_lower)
+    keys = sorted((k for k in mapping_lower if len(k) >= 3), key=len, reverse=True)
     name_re = (re.compile(r"(?<![A-Za-z0-9_-])(" + "|".join(re.escape(k) for k in keys) + r")"
-                          r"(?![A-Za-z0-9_-])") if keys else None)
+                          r"(?![A-Za-z0-9_-])", re.IGNORECASE) if keys else None)
     uuid_re = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
                          r"-[0-9a-fA-F]{12}\b")
     mac_re = re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
@@ -1001,6 +1017,18 @@ def sanitize_tree(raw: str, san: str, extra_names: dict | None = None) -> dict:
     thumb_re = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){19,63}[0-9A-Fa-f]{2}\b")
     license_re = re.compile(r"\b[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}\b")
     hex_id_re = re.compile(r"^[0-9a-fA-F]{32,}$")
+    domain_res = []
+    for domain in sorted(domains, key=len, reverse=True):
+        escaped = re.escape(domain)
+        tail = r"(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9_-])"
+        host_domain_re = re.compile(
+            r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_-]+\.)+" + escaped + tail, re.IGNORECASE)
+        bare_domain_re = re.compile(
+            r"(?<![A-Za-z0-9_.-])" + escaped + tail, re.IGNORECASE)
+        domain_res.append((host_domain_re, bare_domain_re))
+    t10_re = re.compile(r"(?<![A-Za-z0-9])t10\.[A-Za-z0-9_-]+", re.IGNORECASE)
+    naa_re = re.compile(r"(?<![A-Za-z0-9])(naa|eui)\.([0-9a-fA-F]{16,})"
+                        r"(?![A-Za-z0-9_])", re.IGNORECASE)
 
     def text(value: str) -> str:
         holes: list[str] = []
@@ -1008,21 +1036,51 @@ def sanitize_tree(raw: str, san: str, extra_names: dict | None = None) -> dict:
             value = pattern.sub(lambda m: (holes.append(m.group(0)) or f"\x00{len(holes)-1}\x00"),
                                 value)
         value = pem_re.sub("<pem-redacted>", value)
-        value = thumb_re.sub(lambda m: f"<thumbprint-{digest(m.group(0))}>", value)
+        value = thumb_re.sub(lambda m: f"<thumbprint-{digest(m.group(0).lower())}>", value)
         value = license_re.sub("<license-redacted>", value)
         value = uuid_re.sub(lambda m: str(uuid.uuid5(salt, m.group(0).lower())), value)
         value = mac_re.sub(lambda m: "02:00:00:" + ":".join(
-            digest(m.group(0), 6)[k:k + 2] for k in (0, 2, 4)), value)
+            digest(m.group(0).lower(), 6)[k:k + 2] for k in (0, 2, 4)), value)
         value = IPV4.sub(lambda m: m.group(0) if m.group(0).startswith(("127.", "0.0.0.0", "255."))
                          else "10." + ".".join(str(int(digest(m.group(0), 6)[k:k + 2], 16))
                                                 for k in (0, 2, 4)), value)
+        for host_domain_re, bare_domain_re in domain_res:
+            def mask_host_domain(match):
+                original = match.group(0)
+                if original.lower() in known_lower:
+                    return original
+                return f"host-{digest(original.lower())}.lab.invalid"
+
+            def mask_bare_domain(match):
+                original = match.group(0)
+                if original.lower() in known_lower:
+                    return original
+                return "lab.invalid"
+
+            value = host_domain_re.sub(mask_host_domain, value)
+            value = bare_domain_re.sub(mask_bare_domain, value)
         if name_re:
-            value = name_re.sub(lambda m: mapping[m.group(1)], value)
+            value = name_re.sub(lambda m: mapping_lower[m.group(1).lower()], value)
+
+        def mask_t10(match):
+            token = match.group(0)
+            if "____" not in token:
+                return token
+            letters = re.search(r"[A-Za-z]+", token[len("t10."):])
+            label = letters.group(0) if letters else ""
+            if label.isupper():
+                label = label.lower()
+            return f"t10.{label}____disk-{digest(token.lower(), 12)}"
+
+        value = t10_re.sub(mask_t10, value)
+        value = naa_re.sub(lambda m: f"{m.group(1).lower()}.{digest(m.group(0).lower(), 16)}", value)
         return re.sub(r"\x00(\d+)\x00", lambda m: holes[int(m.group(1))], value)
 
     def walk_json(value, key=None):
         if isinstance(value, dict):
-            out = {k: walk_json(v, k) for k, v in value.items()}
+            out = {}
+            for k, v in value.items():
+                out[k if k in STRUCTURAL_KEYS else text(k)] = walk_json(v, k)
             option, setting = value.get("key"), value.get("value")
             if isinstance(option, str) and isinstance(setting, str) and SENSITIVE_OPTION.search(option):
                 out["value"] = f"<option-{digest(setting)}>"

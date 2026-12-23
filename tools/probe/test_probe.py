@@ -182,6 +182,174 @@ def unit_checks(work: str) -> None:
     check("sanitizer masks the short hostname from the vSAN node record",
           "esx-short-1" not in json.dumps(load(san, "vsan", "VsanPerfQueryNodeInformation.json")))
 
+    mask_raw = os.path.join(work, "unit-mask-raw")
+    mask_san = os.path.join(work, "unit-mask-san")
+    os.makedirs(os.path.join(mask_raw, "inv"), exist_ok=True)
+    os.makedirs(os.path.join(mask_raw, "methods"), exist_ok=True)
+    t10_token = "t10.NVMe____SOME_MODEL_NAME_____________0123456789ABCDEF"
+    embedded_t10 = "t10.NVMe____SOME_MODEL_________0123456789ABCDEF"
+    naa_token = "naa.a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    mask_docs = {
+        "inv/HostSystem.json": [{"_moref": "HostSystem:host-1",
+                                 "props": {"name": "esx7.corp.example.net"}}],
+        "methods/Names.json": {
+            "guest": "web3.corp.example.net",
+            "domain": "corp.example.net",
+            "disk": t10_token,
+            "path": "/vmfs/devices/disks/" + t10_token,
+            "embedded_a": "pcie.900-pcie.0:0-" + embedded_t10,
+            "embedded_b": "key-vim.host.NvmeNamespace-" + embedded_t10 + "@258",
+            "naa": naa_token,
+            "naa_embedded": "key-vim.host.NvmeNamespace-" + naa_token + "@258",
+            "banner": "version 9.1.1.0 build-24000000 urn:vsan/7.0/vsan",
+        },
+    }
+    for rel, doc in mask_docs.items():
+        with open(os.path.join(mask_raw, rel), "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+    probe.sanitize_tree(mask_raw, mask_san)
+    masked = load(mask_san, "methods", "Names.json")
+    check("sanitizer masks a guest host under a learned DNS domain, and the bare domain",
+          re.fullmatch(r"host-[0-9a-f]{8}\.lab\.invalid", masked["guest"])
+          and masked["domain"] == "lab.invalid",
+          (masked["guest"], masked["domain"]))
+    check("sanitizer masks a t10 disk name alone and in a path, same mask, no model or serial",
+          re.fullmatch(r"t10\.NVMe____disk-[0-9a-f]{12}", masked["disk"])
+          and masked["path"] == "/vmfs/devices/disks/" + masked["disk"]
+          and "SOME_MODEL" not in json.dumps(masked["disk"])
+          and "0123456789ABCDEF" not in json.dumps(masked["disk"]),
+          (masked["disk"], masked["path"]))
+    embedded_mask = masked["embedded_a"][len("pcie.900-pcie.0:0-"):]
+    check("sanitizer masks t10 tokens after a dash and stops before @",
+          re.fullmatch(r"t10\.NVMe____disk-[0-9a-f]{12}", embedded_mask)
+          and masked["embedded_b"] == "key-vim.host.NvmeNamespace-" + embedded_mask + "@258"
+          and "SOME_MODEL" not in json.dumps([masked["embedded_a"], masked["embedded_b"]])
+          and "0123456789ABCDEF" not in masked["embedded_a"],
+          (masked["embedded_a"], masked["embedded_b"]))
+    check("sanitizer masks a naa disk identifier",
+          re.fullmatch(r"naa\.[0-9a-f]{16}", masked["naa"])
+          and masked["naa_embedded"] == "key-vim.host.NvmeNamespace-" + masked["naa"] + "@258"
+          and naa_token not in json.dumps(masked["naa"]),
+          (masked["naa"], masked["naa_embedded"]))
+    check("sanitizer keeps version strings and urn:vsan values unchanged",
+          masked["banner"] == mask_docs["methods/Names.json"]["banner"],
+          masked["banner"])
+
+    def sanitize_case(tag: str, hosts: list[str], doc: dict) -> dict:
+        case_raw = os.path.join(work, f"unit-{tag}-raw")
+        case_san = os.path.join(work, f"unit-{tag}-san")
+        os.makedirs(os.path.join(case_raw, "inv"), exist_ok=True)
+        os.makedirs(os.path.join(case_raw, "methods"), exist_ok=True)
+        with open(os.path.join(case_raw, "inv", "HostSystem.json"), "w", encoding="utf-8") as fh:
+            json.dump([{"_moref": f"HostSystem:host-{i}", "props": {"name": name}}
+                       for i, name in enumerate(hosts, 1)], fh)
+        with open(os.path.join(case_raw, "methods", "Strings.json"), "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        probe.sanitize_tree(case_raw, case_san)
+        return load(case_san, "methods", "Strings.json")
+
+    trailing = sanitize_case("trailing-dot", ["node.example.test"], {
+        "guest": "guest.example.test.",
+        "domain": "example.test.",
+        "url": "https://guest.example.test./ui",
+        "email": "user@guest.example.test.",
+    })
+    check("sanitizer masks domains with a trailing dot and keeps the dot after the mask",
+          re.fullmatch(r"host-[0-9a-f]{8}\.lab\.invalid\.", trailing["guest"])
+          and trailing["domain"] == "lab.invalid."
+          and trailing["url"] == "https://" + trailing["guest"] + "/ui"
+          and trailing["email"] == "user@" + trailing["guest"],
+          trailing)
+    trailing_known = sanitize_case("trailing-known", ["node.example.test."], {
+        "guest": "guest.example.test",
+        "domain": "example.test",
+    })
+    check("sanitizer learns the domain from a known host name ending in a dot",
+          re.fullmatch(r"host-[0-9a-f]{8}\.lab\.invalid", trailing_known["guest"])
+          and trailing_known["domain"] == "lab.invalid",
+          trailing_known)
+
+    prop_names = sanitize_case("property-names", ["node.example.test"], {
+        "guest.example.test": "x",
+        "nested": {"guest.example.test": "y"},
+        "_type": "VirtualMachineConfigInfo",
+    })
+    check("sanitizer masks JSON property names except structural keys",
+          "guest.example.test" not in json.dumps(prop_names)
+          and any(k.startswith("host-") and k.endswith(".lab.invalid") for k in prop_names)
+          and "_type" in prop_names and prop_names["_type"] == "VirtualMachineConfigInfo"
+          and any(k.startswith("host-") and k.endswith(".lab.invalid")
+                  for k in prop_names["nested"]),
+          prop_names)
+
+    disks = sanitize_case("naa-delimiters", ["node.example.test"], {
+        "colon": "naa.1234567890abcdef:1",
+        "dot": "naa.1234567890abcdef.",
+        "eui": "eui.0123456789abcdef-suffix",
+    })
+    check("sanitizer masks naa/eui ids before a delimiter and keeps the suffix",
+          re.fullmatch(r"naa\.[0-9a-f]{16}:1", disks["colon"])
+          and re.fullmatch(r"naa\.[0-9a-f]{16}\.", disks["dot"])
+          and re.fullmatch(r"eui\.[0-9a-f]{16}-suffix", disks["eui"])
+          and disks["colon"].split(":")[0] == disks["dot"].rstrip(".")
+          and "1234567890abcdef" not in json.dumps(disks)
+          and "0123456789abcdef" not in json.dumps(disks),
+          disks)
+
+    t10_case = sanitize_case("t10-case", ["node.example.test"], {
+        "upper": "T10.ACORN____MODEL____SERIAL123",
+        "lower": "t10.acorn____MODEL____SERIAL123",
+    })
+    check("sanitizer masks a t10 disk name case-insensitively like the lower-case form",
+          re.fullmatch(r"t10\.acorn____disk-[0-9a-f]{12}", t10_case["upper"])
+          and t10_case["upper"] == t10_case["lower"],
+          t10_case)
+
+    order = sanitize_case("order", ["corp", "node.corp.example.test"], {
+        "guest": "guest.corp.example.test",
+        "exact": "node.corp.example.test",
+        "exact_upper": "NODE.CORP.EXAMPLE.TEST",
+        "short": "corp",
+    })
+    check("sanitizer applies learned domains before known names, preserving exact names",
+          re.fullmatch(r"host-[0-9a-f]{8}\.lab\.invalid", order["guest"])
+          and order["exact"] == "esx02" and order["exact_upper"] == "esx02"
+          and order["short"] == "esx01",
+          order)
+
+    same = sanitize_case("same-mask", ["node.example.test"], {
+        "upper": "NODE.EXAMPLE.TEST",
+        "lower": "node.example.test",
+        "naa_upper": "NAA.1234567890ABCDEF",
+        "naa_lower": "naa.1234567890abcdef",
+    })
+    check("sanitizer gives a known name or naa id the same mask in either case",
+          same["upper"] == same["lower"] == "esx01"
+          and same["naa_upper"] == same["naa_lower"]
+          and re.fullmatch(r"naa\.[0-9a-f]{16}", same["naa_upper"]),
+          same)
+
+    partitioned = sanitize_case("t10-partition", ["node.example.test"], {
+        "plain": "t10.Acorn____MODEL____SERIAL123",
+        "part": "t10.Acorn____MODEL____SERIAL123:1",
+        "dot": "t10.Acorn____MODEL____SERIAL123.",
+    })
+    check("sanitizer gives a partitioned t10 disk one mask and keeps :1 or the final dot",
+          re.fullmatch(r"t10\.Acorn____disk-[0-9a-f]{12}", partitioned["plain"])
+          and partitioned["part"] == partitioned["plain"] + ":1"
+          and partitioned["dot"] == partitioned["plain"] + "."
+          and "MODEL" not in json.dumps(partitioned)
+          and "SERIAL123" not in json.dumps(partitioned),
+          partitioned)
+
+    not_device = sanitize_case("t10-log", ["node.example.test"], {
+        "log": "t10.log",
+        "sentence": "see t10.log here",
+    })
+    check("sanitizer leaves a t10 token without ____ unchanged",
+          not_device["log"] == "t10.log" and not_device["sentence"] == "see t10.log here",
+          not_device)
+
     cap = probe.Capture(os.path.join(work, "unit-cap"))
     result = cap.call(("methods", "Absent"), probe._MissingMo("vsanSystem").QueryHostStatus)
     check("a missing management object is recorded as a fault and the walk goes on",
